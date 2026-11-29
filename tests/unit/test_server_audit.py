@@ -677,6 +677,51 @@ def test_s12_worker_output_is_flushed_when_a_worker_exits(tmp_path):
     assert srv.output.count("printed-by") == 4, srv.output
 
 
+@posix_only
+def test_putting_the_stop_handlers_back_never_leaves_a_signal_at_its_default():
+    """_restore_stop_handlers went through remove_signal_handler(), which
+    resets to SIG_DFL, and then installed the previous handler, with the
+    signal blocked around the two calls -- in that thread. The kernel hands
+    a signal sent to the process to any thread that has it unblocked (an
+    executor's, anyio's), so a stop that arrived in between killed the
+    process all the same. Here one arrives after every change made."""
+    code = """
+        import os, signal, threading, time
+        from cadeloop import new_event_loop, server
+
+        heard = []
+        signal.signal(signal.SIGTERM, lambda signum, frame: heard.append(signum))  # the embedder's
+        loop = new_event_loop()
+
+        class Shutdown:
+            def on_signal(self, sig):
+                pass
+
+        prior = {}
+        installed = server._install_stop_handlers(loop, Shutdown(), prior)
+        assert signal.SIGTERM in installed
+        threading.Thread(target=time.sleep, args=(5,), daemon=True).start()  # has the signal unblocked
+
+        set_signal = signal.signal
+
+        def and_then_a_stop_arrives(sig, handler):
+            previous = set_signal(sig, handler)
+            if sig == signal.SIGTERM:
+                os.kill(os.getpid(), signal.SIGTERM)
+                time.sleep(0.05)
+            return previous
+
+        signal.signal = and_then_a_stop_arrives
+        server._restore_stop_handlers(loop, installed, prior)
+        signal.signal = set_signal
+        assert loop.remove_signal_handler(signal.SIGTERM) is False  # the loop has let go of it
+        loop.close()
+        print("heard", len(heard))
+    """
+    r = _run_py(code)
+    assert r.returncode == 0 and "heard 1" in r.stdout, (r.returncode, r.stdout, r.stderr)
+
+
 # A handler that ships its records somewhere takes a while to close, and
 # logging.shutdown() closes it on a worker's way out.
 SLOW_TO_CLOSE = """

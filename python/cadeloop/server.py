@@ -625,29 +625,35 @@ def _install_stop_handlers(loop, shutdown, prior: dict) -> list:
 
 def _restore_stop_handlers(loop, installed, prior: dict) -> None:
     """Put the embedder's handlers back -- after the drain and the lifespan
-    shutdown, never before (see _Shutdown) -- and without a window on the
-    way: remove_signal_handler() resets to SIG_DFL before the old handler
-    is reinstalled, and a signal in between used to kill the process."""
-    if not installed:
-        return
-    mask = getattr(_signal, "pthread_sigmask", None)
-    old_mask = mask(_signal.SIG_BLOCK, installed) if mask else None
-    try:
-        for sig in installed:
+    shutdown, never before (see _Shutdown) -- each in one step: the loop's
+    handler is swapped for the previous one, with no moment at the default
+    in between.
+
+    It used to go through remove_signal_handler(), which resets to SIG_DFL,
+    and then install the previous handler, with the signal blocked around
+    the two calls. That covered the calling thread. The kernel hands a
+    signal sent to the process to any thread that has it unblocked -- an
+    executor's, anyio's -- and a stop that arrived in between killed the
+    process.
+    """
+    for sig in installed:
+        previous = prior.get(sig)
+        swapped = False
+        if previous is not None:
             try:
-                loop.remove_signal_handler(sig)
-            except (NotImplementedError, RuntimeError, ValueError):
+                _signal.signal(sig, previous)
+                swapped = True
+            except (OSError, ValueError, TypeError):
                 pass
-            previous = prior.get(sig)
-            if previous is not None:
-                try:
-                    _signal.signal(sig, previous)
-                except (OSError, ValueError, TypeError):
-                    pass
-    finally:
-        if mask:
-            # A signal that arrived meanwhile reaches the restored handler now.
-            mask(_signal.SIG_SETMASK, old_mask)
+        if swapped:
+            # The loop forgets its handler; the disposition is already set.
+            loop._signal_handlers.pop(sig, None)
+            continue
+        # (None: a handler installed from C, which Python cannot put back.)
+        try:
+            loop.remove_signal_handler(sig)
+        except (NotImplementedError, RuntimeError, ValueError):
+            pass
 
 
 def _watch_lifeline(loop, fd, shutdown) -> None:
@@ -744,15 +750,15 @@ def _serve_single(
         # cleanly (uvicorn's order) instead of killing the worker with its
         # resources half built.
         installed_signals = _install_stop_handlers(loop, shutdown, prior_handlers)
-        if worker_id is not None:
-            # A pool worker is not handing the process back to anyone: it
-            # exits when this returns. So what follows the shutdown is
-            # "ignore", not the SIG_DFL it started with. A stop reaches a
-            # worker more than once -- the supervisor forwards it and says
-            # it again before it waits, a group-wide stop adds its own --
-            # and one that landed between the handlers coming off and the
-            # exit killed the worker with its buffered output unflushed
-            # and its logging handlers unclosed.
+        if lifeline_fd is not None:
+            # A forked worker is not handing the process back to anyone:
+            # it flushes and exits when this returns. So what follows the
+            # shutdown is "ignore", not the SIG_DFL it started with. A stop
+            # reaches a worker more than once -- the supervisor forwards it
+            # and says it again before it waits, a group-wide stop adds its
+            # own -- and one that landed between the handlers coming off
+            # and the exit killed the worker with its buffered output
+            # unflushed and its logging handlers unclosed.
             for sig in installed_signals:
                 prior_handlers[sig] = _signal.SIG_IGN
         if unblock_signals:
