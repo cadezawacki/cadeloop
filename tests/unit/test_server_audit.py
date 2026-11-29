@@ -783,7 +783,14 @@ def test_s13_one_off_crashes_on_healthy_workers_do_not_stop_the_pool(tmp_path):
             except Exception:  # noqa: BLE001 — the worker died mid-request
                 pass
         assert srv.proc.poll() is None, srv.output
-        assert _get(srv.port)
+        # Asked until answered, not once: a connection made the moment the
+        # client sees a worker die can land on that worker's listening
+        # socket, which outlives its connections by an instant, and the
+        # kernel resets what a closing socket had queued. Plain sockets, no
+        # cadeloop: 3 in 3,000 on a quiet machine, 234 on a busy one (none
+        # with net.ipv4.tcp_migrate_req=1). A single try here failed once in
+        # some fifty runs of the suite.
+        assert _wait_up(srv.port)
 
 
 def test_s13_the_restart_rule_resets_after_a_worker_served():

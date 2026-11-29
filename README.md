@@ -1372,6 +1372,15 @@ The supervisor restarts workers that crash. A worker that keeps dying right
 after starting is given up on after five tries. If the supervisor itself
 dies, the workers shut down gracefully.
 
+On Linux each worker's listening socket has its own queue of new
+connections, and the kernel discards that queue when the socket closes. A
+connection that lands on a worker's share of the port as that worker dies is
+therefore reset, not given to another worker: with two plain-socket
+processes sharing a port, 3 of 3,000 connections made the moment one died,
+and 234 of 3,000 on a busy machine. `sysctl net.ipv4.tcp_migrate_req=1`
+(Linux 5.14 and later) has the kernel move such connections to the
+remaining workers: 0 of 3,000.
+
 ### Shutdown
 
 `SIGTERM`, or Ctrl-C, starts a graceful drain: the server stops accepting
