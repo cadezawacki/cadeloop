@@ -272,6 +272,72 @@ def test_udp_close_is_idempotent_and_loses_connection(loop):
     loop.run_until_complete(main())
 
 
+def _oversized_send(loop, then):
+    """Send a datagram no socket can carry (the send fails with EMSGSIZE),
+    do `then(transport, calls)`, and return what the protocol was told."""
+    calls = []
+
+    class P(asyncio.DatagramProtocol):
+        def error_received(self, exc):
+            calls.append("error")
+
+        def connection_lost(self, exc):
+            calls.append("lost")
+
+    async def main():
+        transport, _ = await loop.create_datagram_endpoint(P, local_addr=("127.0.0.1", 0))
+        transport.sendto(b"x" * 70000, ("127.0.0.1", 9))
+        then(transport, calls)
+        await asyncio.sleep(0.1)
+        transport.abort()
+
+    loop.run_until_complete(main())
+    return calls
+
+
+def test_a_failed_send_is_reported(loop):
+    assert _oversized_send(loop, lambda transport, calls: None) == ["error", "lost"]
+
+
+@pytest.mark.parametrize("when", ["at once", "from the next callback"])
+def test_abort_silences_a_send_failure_not_yet_reported(loop, when):
+    """Nothing but connection_lost follows abort(). That held for a send
+    failure still in the event queue, which abort() clears -- but not for
+    one the running tick had already taken out of it to dispatch after the
+    ready callbacks: a callback among those that aborted the endpoint was
+    followed by error_received() on a protocol that had been told nothing
+    more was coming."""
+
+    def abort(transport, calls):
+        calls.append("abort")
+        transport.abort()
+
+    def then(transport, calls):
+        if when == "at once":
+            abort(transport, calls)
+        else:
+            # Runs in the next tick's ready batch -- after that tick's poll
+            # has reported the failed send, before its events are dispatched.
+            loop.call_soon(abort, transport, calls)
+
+    assert _oversized_send(loop, then) == ["abort", "lost"]
+
+
+@pytest.mark.parametrize("when", ["at once", "from the next callback"])
+def test_close_reports_a_send_failure_before_connection_lost(loop, when):
+    def close(transport, calls):
+        calls.append("close")
+        transport.close()
+
+    def then(transport, calls):
+        if when == "at once":
+            close(transport, calls)
+        else:
+            loop.call_soon(close, transport, calls)
+
+    assert _oversized_send(loop, then) == ["close", "error", "lost"]
+
+
 def test_datagram_write_buffer_size_is_reported(loop):
     """R-058: payloads are copied into the engine, but they still sit in
     its send queue behind the one in-flight datagram. Reporting zero made

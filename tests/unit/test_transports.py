@@ -402,6 +402,50 @@ def test_write_then_drain_both_ways_does_not_deadlock(loop):
     loop.run_until_complete(main())
 
 
+def test_write_buffer_limits_read_from_another_thread(loop):
+    """While the loop is parked in its poll its state is out of reach of
+    other threads. get_write_buffer_limits() raised RuntimeError then,
+    though the transport keeps the same kind of mirror
+    get_write_buffer_size() answers from. And a set_write_buffer_limits()
+    refused at that moment had already changed the mirror: the limits
+    reported once the connection was gone had never been in force."""
+
+    async def main():
+        a, peer = socket.socketpair()
+        t, _ = await loop.create_connection(asyncio.Protocol, sock=a)
+        t.set_write_buffer_limits(high=8000, low=2000)
+        seen = []
+
+        def probe():
+            time.sleep(0.2)  # the loop is parked by now, for a while yet
+            try:
+                seen.append(t.get_write_buffer_limits())
+            except Exception as exc:
+                seen.append(repr(exc))
+            try:
+                t.set_write_buffer_limits(high=100, low=10)
+                seen.append("set")
+            except RuntimeError:
+                seen.append("refused")
+
+        th = threading.Thread(target=probe)
+        th.start()
+        await asyncio.sleep(0.8)
+        th.join()
+        try:
+            assert seen == [(2000, 8000), "refused"]
+            assert t.get_write_buffer_limits() == (2000, 8000)
+            t.abort()
+            await asyncio.sleep(0.05)
+            # Gone: the mirror answers, with the limits that were in force.
+            assert t.get_write_buffer_limits() == (2000, 8000)
+        finally:
+            t.abort()
+            peer.close()
+
+    loop.run_until_complete(main())
+
+
 def test_abort_delivers_connection_lost(loop):
     async def main():
         done = loop.create_future()

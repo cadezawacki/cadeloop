@@ -72,6 +72,15 @@ off the loop's thread while it runs: a transport's `close`, `abort`,
 happens to run -- asyncio's `StreamWriter.__del__` closes its transport --
 so refusing them left connections open.
 
+A command handed over has not happened yet when the call returns.
+`is_closing()` already answers for a handed-over `close()` or `abort()`;
+everything else follows once the loop's thread has carried the command out:
+`get_write_buffer_size()` does not count bytes still on their way, so a
+thread producing output cannot throttle itself on it alone (the same as
+`call_soon_threadsafe(transport.write, data)` on any loop), and a `write()`
+handed over behind a `write_eof()` is refused when its turn comes, which
+the loop's exception handler hears about rather than the caller.
+
 ### Python-reference hygiene
 
 No Python reference is ever dropped inside the state critical section: a

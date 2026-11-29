@@ -26,7 +26,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rustc_hash::FxHashMap as HashMap;
@@ -454,7 +454,9 @@ pub(crate) struct DatagramEntry {
     pub closing: bool,
     /// Closed by abort(): nothing more is reported to the protocol but
     /// connection_lost, not even the failure of a send still in flight.
-    pub aborted: bool,
+    /// Shared with the send failures already waiting to be reported
+    /// (`SendFailure`), which can outlive the entry.
+    pub aborted: Arc<AtomicBool>,
     pub conn_lost: bool,
 }
 
@@ -781,6 +783,21 @@ impl NetState {
     }
 }
 
+/// Where the failure of a datagram send is reported once its endpoint is
+/// gone from the table (see `NetEvent::DgramError`).
+pub(crate) struct SendFailure {
+    error_received: Py<PyAny>,
+    /// The endpoint's own flag: abort() silences the failures already on
+    /// their way, wherever they are waiting.
+    aborted: Arc<AtomicBool>,
+}
+
+impl SendFailure {
+    fn of(py: Python<'_>, entry: &DatagramEntry) -> Self {
+        Self { error_received: entry.error_received.clone_ref(py), aborted: entry.aborted.clone() }
+    }
+}
+
 /// Phase-2 events: dispatched with the GIL, outside the state cell.
 pub(crate) enum NetEvent {
     /// Plain-protocol data: payload prebuilt, slot already re-posted.
@@ -815,7 +832,7 @@ pub(crate) enum NetEvent {
     DgramError {
         did: u64,
         err: u32,
-        callback: Option<Py<PyAny>>,
+        callback: Option<SendFailure>,
     },
     /// R-058: datagram endpoint torn down. `close_after`: its socket
     /// object, closed once connection_lost has run; `immediate` as for
@@ -1722,7 +1739,7 @@ pub(crate) fn udp_wire(
             queued_bytes: 0,
             recv_starved: false,
             closing: false,
-            aborted: false,
+            aborted: Arc::new(AtomicBool::new(false)),
             conn_lost: false,
         },
     );
@@ -1832,8 +1849,8 @@ fn on_dgram_send_done(
 ) {
     let Some(entry) = net.datagrams.get_mut(&did) else { return };
     entry.send_op = None;
-    if os_error != 0 && !is_cancelled_error(os_error) && !entry.aborted {
-        let callback = Some(entry.error_received.clone_ref(py));
+    if os_error != 0 && !is_cancelled_error(os_error) && !entry.aborted.load(Ordering::Relaxed) {
+        let callback = Some(SendFailure::of(py, entry));
         net.events.push(NetEvent::DgramError { did, err: os_error, callback });
     }
     dgram_pump_send(py, net, backend, did);
@@ -1885,7 +1902,7 @@ fn dgram_send_now(
             // Synchronous refusal: per-packet error, endpoint stays up.
             // The caller keeps draining -- no completion is coming for
             // this packet, so it must not be treated as "in flight".
-            let callback = Some(entry.error_received.clone_ref(py));
+            let callback = Some(SendFailure::of(py, entry));
             net.events.push(NetEvent::DgramError {
                 did,
                 err: e.raw_os_error().unwrap_or(0) as u32,
@@ -1921,7 +1938,7 @@ pub(crate) fn udp_sendto(
             // Deterministic overflow policy: drop and report. Growing
             // without bound is the alternative, and a producer that can
             // outrun the socket would take the process down with it.
-            let callback = Some(entry.error_received.clone_ref(py));
+            let callback = Some(SendFailure::of(py, entry));
             net.events.push(NetEvent::DgramError { did, err: ENOBUFS, callback });
             return Ok(());
         }
@@ -1969,15 +1986,18 @@ pub(crate) fn udp_close(py: Python<'_>, net: &mut NetState, backend: Backend<'_>
     }
     entry.closing = true;
     if abort {
-        entry.aborted = true;
-        entry.send_queue.clear();
         // Nothing more is reported after abort(): not the send failures
-        // already waiting to be dispatched, either.
+        // already waiting to be dispatched, either. The flag reaches the
+        // ones this tick has already taken out of the queue, which the
+        // loop below cannot (a callback that runs between the poll and
+        // their dispatch may be the one aborting).
+        entry.aborted.store(true, Ordering::Relaxed);
+        entry.send_queue.clear();
         for event in net.events.iter_mut() {
             if let NetEvent::DgramError { did: of, callback, .. } = event {
                 if *of == did {
-                    if let Some(callback) = callback.take() {
-                        net.graveyard_py.push(callback);
+                    if let Some(failure) = callback.take() {
+                        net.graveyard_py.push(failure.error_received);
                     }
                 }
             }
@@ -2030,6 +2050,15 @@ fn udp_teardown(
     if let Some(slot) = entry.recv_slot.take() {
         net.buffers.release(slot);
     }
+    // A failed send still waiting to be reported is reported first: the
+    // loss then stays behind it in the queue, where `schedule_pending_lost`
+    // would otherwise lift it out and schedule it ahead (a send refused
+    // outright, then close() from the same callback).
+    let immediate = immediate
+        || net
+            .events
+            .iter()
+            .any(|e| matches!(e, NetEvent::DgramError { did: of, callback: Some(_), .. } if *of == did));
     net.events.push(NetEvent::DgramLost {
         connection_lost: entry.connection_lost.clone_ref(py),
         err,
@@ -2969,8 +2998,9 @@ fn on_recv_done(
                 // pool by then and is the one that receive gets, so the
                 // connection keeps reading into the same warm buffer
                 // instead of alternating between two. (Nothing is lost by
-                // waiting: this backend reads only inside a poll, and the
-                // next poll comes after the dispatch either way.)
+                // waiting: at the earliest the bytes of a receive posted
+                // here would be delivered by the next tick's dispatch, and
+                // that is when the one posted after this delivery is too.)
                 entry.recv_slot = None; // ref now owned by the BufData event
                 repost_at_dispatch = large;
                 net.events.push(NetEvent::BufData { tid, slot, len: bytes as usize, repost: large });
@@ -3416,7 +3446,13 @@ fn deliver_slot(py: Python<'_>, core: &CoreLoop, tid: u64, slot: SlotId, len: us
     })?;
     match (payload, &route) {
         (Some(payload), _) => {
-            let payload = payload?;
+            // No memory for the bytes object: fatal for this connection, as
+            // a failed recv() is for asyncio's, not an error that leaves
+            // `run_forever` and takes every other connection with it.
+            let payload = match payload {
+                Ok(payload) => payload,
+                Err(e) => return fatal_protocol_error::<()>(py, core, tid, Err(e), FATAL_READ_ERROR),
+            };
             // (the slot is gone: `src` no longer points at anything)
             deliver_inbound(py, core, tid, route, Some(&payload), std::ptr::null(), 0)?;
         }
@@ -3563,13 +3599,14 @@ fn dispatch_one_event(py: Python<'_>, slf: &Bound<'_, CoreLoop>, event: NetEvent
                 // endpoint itself is gone (`callback`); an aborted one
                 // reports nothing.
                 let live = core.with_net(|net, _| {
-                    net.datagrams
-                        .get(&did)
-                        .map(|e| (!e.aborted && !e.conn_lost).then(|| e.error_received.clone_ref(py)))
+                    net.datagrams.get(&did).map(|e| {
+                        (!e.aborted.load(Ordering::Relaxed) && !e.conn_lost)
+                            .then(|| e.error_received.clone_ref(py))
+                    })
                 })?;
                 let error_received = match live {
                     Some(current) => current, // still there: its protocol as of now
-                    None => callback,
+                    None => callback.filter(|f| !f.aborted.load(Ordering::Relaxed)).map(|f| f.error_received),
                 };
                 if let Some(error_received) = error_received {
                     let exc_obj = os_err(py, err);
@@ -4548,13 +4585,16 @@ impl Transport {
                     }
                     _ => false,
                 })?;
-                if !kept {
+                if kept {
+                    sock
+                } else {
                     // Torn down meanwhile, its handle closed or about to be:
-                    // this object must not own it.
+                    // this object must not own it, and the same stand-in
+                    // answers as when the connection was already gone.
                     detach_socket_object(py, &sock);
-                    return Ok(None);
+                    let Some(sock) = self.closed_socket(py) else { return Ok(None) };
+                    sock
                 }
-                sock
             }
         };
         let ts = transport_socket(py, sock)?;
@@ -4644,6 +4684,7 @@ fn report_flow_control_error(
 }
 
 const DATA_RECEIVED_FAILED: &str = "Fatal error: protocol.data_received() call failed.";
+const FATAL_READ_ERROR: &str = "Fatal read error on socket transport";
 const EOF_RECEIVED_FAILED: &str = "Fatal error: protocol.eof_received() call failed.";
 const GET_BUFFER_FAILED: &str = "Fatal error: protocol.get_buffer() call failed.";
 const BUFFER_UPDATED_FAILED: &str = "Fatal error: protocol.buffer_updated() call failed.";
@@ -4971,8 +5012,11 @@ impl Transport {
 
     fn get_write_buffer_limits(&self, py: Python<'_>) -> PyResult<(usize, usize)> {
         let core = self.core_ref(py);
-        let live =
-            core.with_net(|net, _| net.transports.get(&self.tid).map(|e| (e.low_water, e.high_water)))?;
+        // The mirrors answer when the state is out of reach, as for
+        // `get_write_buffer_size()`, and once the connection is gone.
+        let live = core
+            .try_with_net(|net, _| net.transports.get(&self.tid).map(|e| (e.low_water, e.high_water)))
+            .flatten();
         Ok(live.unwrap_or_else(|| {
             (self.low_water.load(Ordering::Relaxed), self.high_water.load(Ordering::Relaxed))
         }))
@@ -5011,8 +5055,6 @@ impl Transport {
         // Compared against whole byte counts, `floor(limit)` decides
         // exactly as the limit itself does (uvloop truncates too).
         let (high, low) = (byte_limit(&high)?, byte_limit(&low)?);
-        self.high_water.store(high, Ordering::Relaxed);
-        self.low_water.store(low, Ordering::Relaxed);
         // The queue already has a depth, so the pause decision is re-taken
         // against the new mark, as asyncio's _maybe_pause_protocol does:
         // lowering `high` under an existing backlog pauses now. Raising
@@ -5025,6 +5067,11 @@ impl Transport {
             e.low_water = low;
             maybe_pause(py, net, reactor.backend_mut(), self.tid)
         })?;
+        // What `get_write_buffer_limits()` reports when it cannot ask the
+        // state: stored only now, so a call refused above (from another
+        // thread) leaves it reporting the limits actually in force.
+        self.high_water.store(high, Ordering::Relaxed);
+        self.low_water.store(low, Ordering::Relaxed);
         core.drain_graveyards(py)?;
         schedule_pending_lost(py, core)?;
         if let Some(pause_writing) = pause {
