@@ -1538,6 +1538,38 @@ def test_set_protocol_does_not_carry_a_pause_over(cade_loop):
     loop.run_until_complete(main())
 
 
+def _pin_buffers(sock):
+    """Fix the size of a socket's kernel buffers (a listener's are inherited
+    by the connections it accepts), so that how much a write fills does not
+    depend on how far this machine lets them grow on their own: the
+    receive side stops at 6 MiB on one host and at 32 MiB on the next,
+    where a write meant to overflow the socket simply fits."""
+    for option in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+        sock.setsockopt(socket.SOL_SOCKET, option, 1 << 18)
+
+
+async def _connect_pinned(loop, factory, listener):
+    sock = socket.socket()
+    _pin_buffers(sock)
+    sock.connect(listener.getsockname())
+    return await loop.create_connection(factory, sock=sock)
+
+
+async def _socket_takes(loop, listener):
+    """How many bytes of one write a connection to `listener` takes at once
+    while its peer reads nothing: what fits in the two pinned buffers,
+    which each system counts in its own way. Zero where the system holds
+    a write as one pending operation instead (Windows)."""
+    transport, _ = await _connect_pinned(loop, asyncio.Protocol, listener)
+    peer, _ = listener.accept()
+    size = 8 << 20
+    transport.write(b"x" * size)
+    taken = size - transport.get_write_buffer_size()
+    transport.abort()
+    peer.close()
+    return taken
+
+
 def test_resume_writing_comes_before_a_close_that_finds_the_queue_drained(loop):
     """What sslproto's shutdown does under backpressure, without TLS: a
     write large enough to pause the protocol, close() one callback later,
@@ -1554,8 +1586,8 @@ def test_resume_writing_comes_before_a_close_that_finds_the_queue_drained(loop):
     FIN, which a strict client reports as truncation -- one run in fifteen
     of test_tls_close_notify_survives_write_backpressure on a busy machine,
     every run here."""
-    size = 4 << 20
     listener = socket.socket()
+    _pin_buffers(listener)
     listener.bind(("127.0.0.1", 0))
     listener.listen()
     received = bytearray()
@@ -1592,11 +1624,17 @@ def test_resume_writing_comes_before_a_close_that_finds_the_queue_drained(loop):
             self.lost.set_result(exc)
 
     async def main():
-        transport, proto = await loop.create_connection(Sender, "127.0.0.1", listener.getsockname()[1])
+        # One write, half as much again as the socket takes: the protocol
+        # is paused, and what is left over is a single send that fits once
+        # the peer has read. (Several small writes would leave several
+        # sends, and close() would find the last of them still queued.)
+        taken = await _socket_takes(loop, listener)
+        size = taken + max(taken // 2, 100_000) if taken else 1 << 20
+        transport, proto = await _connect_pinned(loop, Sender, listener)
         peer, _ = listener.accept()
         peer.setblocking(False)
         transport.write(b"x" * size)
-        assert proto.events == ["pause"], "the write was meant to fill the socket"
+        assert proto.events == ["pause"], f"{size} bytes were meant to fill the socket ({taken})"
         drain(peer, 0.002)
         loop.call_soon(transport.close)  # as sslproto's _on_shutdown_complete does
         assert await asyncio.wait_for(proto.lost, 10) is None
@@ -1605,10 +1643,10 @@ def test_resume_writing_comes_before_a_close_that_finds_the_queue_drained(loop):
         while chunk := peer.recv(1 << 20):
             received.extend(chunk)
         peer.close()
-        return proto
+        return proto, size
 
     try:
-        proto = loop.run_until_complete(main())
+        proto, size = loop.run_until_complete(main())
     finally:
         listener.close()
     assert proto.events == ["pause", "resume", "lost"]
@@ -1664,12 +1702,13 @@ def test_a_write_between_a_queued_resume_and_its_delivery_does_not_pause_twice(l
             last = time.monotonic()
 
     listener = socket.socket()
+    _pin_buffers(listener)
     listener.bind(("127.0.0.1", 0))
     listener.listen()
 
     async def main():
         addr = listener.getsockname()
-        transport, made["sender"] = (await loop.create_connection(Sender, *addr))[0], None
+        transport, made["sender"] = (await _connect_pinned(loop, Sender, listener))[0], None
         sender_peer, _ = listener.accept()
         relay_transport, _relay = await loop.create_connection(Relay, *addr)
         relay_peer, _ = listener.accept()
