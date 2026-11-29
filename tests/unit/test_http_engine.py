@@ -5,6 +5,7 @@ are plain asyncio streams (which also exercises the M1 transport surface).
 """
 
 import asyncio
+import errno
 import json
 import os
 import re
@@ -1528,6 +1529,42 @@ def test_pathsend_does_not_read_the_file_for_a_response_without_a_body(loop, tmp
     loop._core.listener_close(lid)
     assert raised == []
     assert first.startswith(b"HTTP/1.1 %d " % status) and second.startswith(b"HTTP/1.1 %d " % status)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a FIFO")
+def test_pathsend_of_a_pipe_is_refused_without_stalling_the_loop(loop, tmp_path):
+    """Opening a FIFO for reading waits until something opens it for
+    writing. pathsend opened whatever path it was given on the loop's
+    thread, so one request naming a pipe nobody writes to stopped the
+    whole server, for good. (Starlette's FileResponse checks for a
+    regular file itself; a bare ASGI app need not.) It is now opened
+    without waiting and refused for not being a regular file."""
+    pipe = tmp_path / "pipe"
+    os.mkfifo(pipe)
+    raised = []
+
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        try:
+            await send({"type": "http.response.pathsend", "path": str(pipe)})
+        except OSError as exc:
+            raised.append(exc)
+            raise
+
+    lid, port = listen(loop, app)
+
+    async def main():
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n")
+        # The loop is still running to notice the failed response and
+        # close the connection: it used to sit in open() instead.
+        data = await asyncio.wait_for(reader.read(), 5)
+        writer.close()
+        return data
+
+    loop.run_until_complete(main())
+    loop._core.listener_close(lid)
+    assert len(raised) == 1 and raised[0].errno == errno.EINVAL and "regular file" in str(raised[0])
 
 
 def test_pathsend_of_a_missing_file_raises_in_the_application(loop, tmp_path):

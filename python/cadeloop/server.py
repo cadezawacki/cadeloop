@@ -24,6 +24,7 @@ import queue
 import re
 import signal as _signal
 import socket as _socket
+import stat
 import subprocess
 import sys
 import threading
@@ -1274,6 +1275,16 @@ def _file_reader():
     return _send_file_pool
 
 
+def _open_without_waiting(path, flags):
+    """open() for a file about to be sent, on the loop's thread. Opening a
+    FIFO for reading waits until something opens it for writing -- for
+    ever, if nothing does, and the whole loop with it. O_NONBLOCK makes
+    that open return at once (the caller then refuses anything that is
+    not a regular file) and changes nothing for a regular file. Where the
+    flag does not exist (Windows) there is no such open to guard."""
+    return os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
+
+
 async def _send_file(send, path, bodyless=False) -> None:
     """Send the file at ``path`` as the response body: what the engine's
     ``send`` does with an ``http.response.pathsend`` message.
@@ -1289,10 +1300,15 @@ async def _send_file(send, path, bodyless=False) -> None:
     if bodyless:
         await send({"type": "http.response.body", "body": b""})
         return
-    file = open(path, "rb", buffering=0)  # noqa: ASYNC230 - see _SEND_FILE_INLINE
+    file = open(path, "rb", buffering=0, opener=_open_without_waiting)  # noqa: ASYNC230 - see _SEND_FILE_INLINE
     reading = None
     try:
-        size = os.fstat(file.fileno()).st_size
+        status = os.fstat(file.fileno())
+        if not stat.S_ISREG(status.st_mode):
+            # A pipe, a device, a socket: nothing with a length to send,
+            # and nothing a read on the loop's thread may wait for.
+            raise OSError(errno.EINVAL, "http.response.pathsend: not a regular file", os.fspath(path))
+        size = status.st_size
         if size <= _SEND_FILE_INLINE:
             await send({"type": "http.response.body", "body": file.read(size) if size else b""})
             return
