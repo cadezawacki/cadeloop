@@ -93,6 +93,17 @@ jobs:
           pip install fastapi aiohttp websockets trustme
       - name: soak
         run: PYTHONPATH=python python tests/stress/soak_features.py --seconds ${{ github.event_name == 'schedule' && '600' || '60' }}
+      - name: protocol contract under random traffic
+        # tests/stress/contract_stress.py: a protocol that misbehaves on
+        # purpose against clients that stall, flood and reset, checked
+        # against what every loop owes a protocol (pause and resume in
+        # pairs, nothing delivered after close). Plain, over the standard
+        # library's TLS, and over the native TLS.
+        run: |
+          for tls in off stdlib native; do
+            PYTHONPATH=python python tests/stress/contract_stress.py --tls $tls \
+              --seconds ${{ github.event_name == 'schedule' && '120' || '20' }}
+          done
 
   properties:
     # The core crate's property tests (the HTTP and WebSocket parsers, the
