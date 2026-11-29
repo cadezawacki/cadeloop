@@ -156,6 +156,12 @@ struct Refs {
     a0: Option<Py<PyAny>>,
     a1: Option<Py<PyAny>>,
     source_tb: Option<Py<PyAny>>,
+    /// The scratch context a snapshot handle's callback ran in, kept only
+    /// when the callback raised: `get_context()` then answers with it, so
+    /// the exception handler sees what the callback had set before it
+    /// failed (3.12 runs the handler in the handle's context).
+    #[cfg(Py_3_12)]
+    ran_in: Option<Py<PyAny>>,
 }
 
 /// A private sentinel in `Refs::a1` meaning "`a0` is the argument tuple".
@@ -181,7 +187,15 @@ impl Refs {
             CallArgs::Two(a, b) => (Some(a), Some(b)),
             CallArgs::Many(t) => (Some(t.into_any()), Some(many_marker(py)?.clone_ref(py))),
         };
-        Ok(Refs { callback: Some(callback), context: Some(context), a0, a1, source_tb })
+        Ok(Refs {
+            callback: Some(callback),
+            context: Some(context),
+            a0,
+            a1,
+            source_tb,
+            #[cfg(Py_3_12)]
+            ran_in: None,
+        })
     }
 
     /// The arguments as asyncio's `Handle._args` tuple (None once released).
@@ -311,7 +325,11 @@ impl Handle {
         let taken = self.refs.with(py, |r| {
             r.context.as_ref()?; // released already
             let cb = std::mem::replace(&mut r.callback, repr);
-            Some((cb, r.context.take(), r.a0.take(), r.a1.take()))
+            #[cfg(Py_3_12)]
+            let ran_in = r.ran_in.take();
+            #[cfg(not(Py_3_12))]
+            let ran_in: Option<Py<PyAny>> = None;
+            Some((cb, r.context.take(), r.a0.take(), r.a1.take(), ran_in))
         });
         drop(taken);
     }
@@ -449,10 +467,18 @@ impl Handle {
     /// holding a shared snapshot's variables (`ctxsnap`), so what is
     /// returned for one is a copy of the snapshot: the same variables,
     /// and nothing the caller does in it reaches the other callbacks that
-    /// share the snapshot. None once the loop is done with the handle.
+    /// share the snapshot. Once such a callback has raised, it is the
+    /// very context it ran in, with whatever it set before failing --
+    /// which is what an exception handler is there to look at. None once
+    /// the loop is done with the handle.
     #[cfg(Py_3_12)]
     fn get_context(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        let context = self.refs.with(py, |r| r.context.as_ref().map(|c| c.clone_ref(py)));
+        let (ran_in, context) = self.refs.with(py, |r| {
+            (r.ran_in.as_ref().map(|c| c.clone_ref(py)), r.context.as_ref().map(|c| c.clone_ref(py)))
+        });
+        if ran_in.is_some() && context.is_some() {
+            return Ok(ran_in);
+        }
         match context {
             // SAFETY: a snapshot handle's context is a live Context.
             Some(snap) if self.snapshot => unsafe { crate::ctxsnap::own_copy(py, snap.as_ptr()) }.map(Some),
@@ -752,6 +778,17 @@ pub fn run_handle(py: Python<'_>, handle: &Handle, scratch: &mut Scratch) -> PyR
             }
         }
         if fresh {
+            // A failed callback's scratch context goes to the handle
+            // instead of back to the pool (see `Refs::ran_in`): the report
+            // that follows runs the exception handler in it.
+            #[cfg(Py_3_12)]
+            if res.is_err() {
+                let kept = Bound::from_owned_ptr(py, ctx).unbind();
+                handle.refs.with(py, |r| r.ran_in = Some(kept));
+            } else {
+                scratch.give_back(py, ctx);
+            }
+            #[cfg(not(Py_3_12))]
             scratch.give_back(py, ctx);
         } else {
             ffi::Py_DECREF(ctx);

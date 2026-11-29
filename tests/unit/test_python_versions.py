@@ -235,6 +235,39 @@ def test_handle_get_context(loop):
     lp.run_until_complete(asyncio.sleep(0))
 
 
+@pytest.mark.skipif(not PY312, reason="the handler runs in the handle's context from 3.12")
+def test_exception_handler_sees_what_the_failed_callback_had_set(loop):
+    """asyncio runs a callback in the handle's own context and, from 3.12,
+    the exception handler in that same context: a variable the callback
+    set before it raised is there for the handler to read. cadeloop runs
+    callbacks scheduled without ``context=`` in a scratch copy of a shared
+    snapshot and handed the handler another copy, so the handler saw the
+    value from when the callback was scheduled."""
+    var = contextvars.ContextVar("var", default="unset")
+    seen = []
+    loop.set_exception_handler(
+        lambda lp, context: seen.append((var.get(), context["handle"].get_context().get(var)))
+    )
+
+    def callback():
+        var.set("set by the callback")
+        raise RuntimeError("boom")
+
+    def quiet():
+        seen.append(("next callback", var.get()))
+
+    var.set("at scheduling time")
+    loop.call_soon(callback)
+    loop.call_soon(quiet)
+    var.set("later")
+    loop.run_until_complete(asyncio.sleep(0.01))
+    assert seen == [
+        ("set by the callback", "set by the callback"),
+        # ...and it stays the failed callback's own: the next one starts from the snapshot.
+        ("next callback", "at scheduling time"),
+    ]
+
+
 def test_exception_handler_runs_in_the_context_of_what_failed(loop):
     """3.12: a custom exception handler sees the context variables of the
     callback or task that failed. Before, those of whoever ran the loop."""
