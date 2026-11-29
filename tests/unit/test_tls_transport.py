@@ -438,6 +438,48 @@ def test_abort_from_another_thread(loop, contexts):
     loop.run_until_complete(main())
 
 
+@pytest.mark.parametrize("calls", [("abort", "close"), ("close", "abort")], ids=" then ".join)
+def test_abort_and_close_from_another_thread_still_close_the_connection(loop, contexts, calls):
+    """Both calls reach the loop's thread before it carries out either.
+    The abort marked the transport closed the moment it was handed over,
+    so the close -- whichever came first -- took itself for a second
+    close() and let go of the protocol, and the abort then had nothing to
+    abort: no close_notify, no FIN, no connection_lost, a connection open
+    until the peer gave up on it."""
+    server_ctx, client_ctx = contexts
+
+    async def main():
+        lost = loop.create_future()
+        server_lost = loop.create_future()
+
+        class Client(asyncio.Protocol):
+            def connection_lost(self, exc):
+                lost.set_result(exc)
+
+        class Server(_Echo):
+            def connection_lost(self, exc):
+                server_lost.set_result(None)
+
+        server, port = await _echo_server(loop, server_ctx, Server)
+        transport, _ = await _dial(loop, Client, port, client_ctx)
+
+        def both():
+            for name in calls:
+                getattr(transport, name)()
+
+        other = threading.Thread(target=both)
+        other.start()
+        other.join()  # the loop's thread is right here: neither call has run yet
+        assert transport.is_closing()
+        assert await asyncio.wait_for(lost, 5) is None
+        await asyncio.wait_for(server_lost, 5)  # the peer saw the connection end
+        server.close()
+        await server.wait_closed()
+
+    loop.set_exception_handler(lambda *_: None)  # the server's end may see a reset
+    loop.run_until_complete(main())
+
+
 def test_an_unclosed_transport_warns_when_collected(loop, contexts):
     _, client_ctx = contexts
 

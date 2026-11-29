@@ -1349,8 +1349,8 @@ pub struct SslTransport {
     loop_: Py<PyAny>,
     ssl_protocol: Mutex<Option<Py<SslProtocol>>>,
     closed: AtomicBool,
-    /// A close() made on another thread is on its way to the loop's:
-    /// `is_closing()` is true from then, as it is after any close().
+    /// A close() or abort() made on another thread is on its way to the
+    /// loop's: `is_closing()` is true from then, as it is after any close().
     close_handed: AtomicBool,
 }
 
@@ -1617,7 +1617,13 @@ impl SslTransport {
         let exc = exc.filter(|e| !e.is_none());
         let arg = Some(exc.as_ref().map_or_else(|| py.None(), |e| e.clone().unbind()));
         if Self::handed(slf, "_force_close", arg)? {
-            this.closed.store(true, Relaxed);
+            // Closing as far as anyone asking can tell -- but not `closed`,
+            // which says the close has been carried out. Set here, it made
+            // a close() that arrived before the loop's thread got to this
+            // abort take itself for a second close and let go of the
+            // protocol, and the abort then found nothing to abort: the
+            // connection stayed open until the peer closed it.
+            this.close_handed.store(true, Relaxed);
             return Ok(());
         }
         this.closed.store(true, Relaxed);
