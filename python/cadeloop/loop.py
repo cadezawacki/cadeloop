@@ -40,6 +40,21 @@ from asyncio.log import logger
 from . import _core
 from .tcp import _PY312, _PY313, TcpSurface, _DatagramTransport, _fileno, _seekable
 
+
+def _exception_of_its_own(exc):
+    """A copy of ``exc`` to raise in one of several tasks that all waited
+    for the same thing: same type, same arguments, the traceback of where
+    it was first raised. The original, when its type cannot be copied."""
+    import copy
+
+    try:
+        own = copy.copy(exc)
+    except Exception:
+        return exc
+    if type(own) is not type(exc):
+        return exc
+    return own.with_traceback(exc.__traceback__)
+
 __all__ = ["Loop"]
 
 _MILESTONES = {
@@ -605,8 +620,23 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
             else:
                 self._dns_coalesced += 1
             # shield: a caller that is cancelled leaves the lookup to the
-            # others waiting for it. Each gets a list of its own.
-            result = await asyncio.shield(shared)
+            # others waiting for it. Each gets a list of its own -- and, if
+            # the lookup failed, an exception of its own: one object raised
+            # in every waiting task would carry whichever task raised it
+            # last in its traceback, and keep that task's frames alive for
+            # as long as any of the others held on to the error.
+            failure = None
+            try:
+                result = await asyncio.shield(shared)
+            except Exception as exc:
+                if not shared.done() or shared.cancelled() or shared.exception() is not exc:
+                    raise
+                failure = _exception_of_its_own(exc)
+            if failure is not None:
+                try:
+                    raise failure
+                finally:
+                    failure = None  # not left in this frame, which its traceback references
             # (`type` is this function's own parameter.)
             return list(result) if isinstance(result, list) else result
         self._dns_lookups += 1

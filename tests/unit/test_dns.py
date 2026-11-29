@@ -252,6 +252,44 @@ def test_a_failed_lookup_fails_every_caller_and_is_not_remembered(loop_with, res
     assert unhandled == [], unhandled
 
 
+def test_every_caller_of_a_failed_shared_lookup_raises_an_exception_of_its_own(loop_with, resolver):
+    """Four tasks wait for one lookup, and it fails. They used to be
+    handed the same exception object: raised in each task in turn, its
+    traceback named whichever task raised it last, and held that task's
+    frames for as long as any of the four kept the error."""
+    r = resolver(hold=True, fail=socket.gaierror(socket.EAI_NONAME, "Name or service not known"))
+    lp = loop_with(resolver_threads=2)
+    caught = []
+
+    async def caller(i):
+        try:
+            await lp.getaddrinfo("nowhere.test", 80)
+        except socket.gaierror as exc:
+            caught.append(exc)
+            names = []
+            tb = exc.__traceback__
+            while tb is not None:
+                names.append(tb.tb_frame.f_code.co_name)
+                tb = tb.tb_next
+            return names
+
+    async def main():
+        tasks = [asyncio.ensure_future(caller(i)) for i in range(4)]
+        await _until(lambda: r.entered.is_set())
+        r.release.set()
+        return await asyncio.gather(*tasks)
+
+    frames = lp.run_until_complete(main())
+    assert len(r.calls) == 1
+    assert len({id(exc) for exc in caught}) == 4, "the callers were handed one exception between them"
+    assert all(type(exc) is socket.gaierror and exc.args == r.fail.args for exc in caught)
+    assert all(exc is not r.fail for exc in caught)
+    # Each traceback is that caller's own raise, on top of where the
+    # lookup failed (the resolver thread's frames).
+    for names in frames:
+        assert names.count("caller") == 1 and "__call__" in names, names
+
+
 def test_a_lookup_nobody_waits_for_any_more_makes_no_noise(loop_with, resolver, caplog):
     """Every caller was cancelled, then the lookup failed: nobody is left
     to raise it to, and that is not an error to report."""
