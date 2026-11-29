@@ -1010,6 +1010,25 @@ mod tests {
     }
 
     #[test]
+    fn a_back_reference_cannot_reach_an_earlier_message() {
+        // One inflater serves every connection of a worker, so what it
+        // remembers of one message must be gone before the next: DEFLATE
+        // lets a stream copy from "earlier output", and a stream that
+        // copies from before its own start would otherwise be handed
+        // another connection's bytes. The window is zeroed by the reset
+        // (`InflateState::reset`); this holds the library to it.
+        let secret = vec![0xAAu8; 40_000]; // more than the whole 32 KiB window
+        let mut inflater = Inflater::new();
+        assert_eq!(inflater.message(&Deflater::new().message(&secret), 1 << 20).unwrap(), secret);
+        // A final block, fixed codes: copy 20 bytes from distance 1, with
+        // nothing written yet. (zlib: "invalid distance too far back".)
+        match inflater.message(&[0xC3, 0x06, 0x00], 1 << 20) {
+            Ok(data) => assert!(data.iter().all(|&b| b == 0), "{data:x?}"),
+            Err((code, _)) => assert_eq!(code, 1007),
+        }
+    }
+
+    #[test]
     fn inflate_stops_at_the_limit_and_rejects_garbage() {
         let mut d = Deflater::new();
         let mut i = Inflater::new();
