@@ -81,6 +81,9 @@ extern "C" {
 }
 
 const HTTP_REQUEST: c_int = 1;
+/// llhttp's number for CONNECT (`llhttp_method_t`), whose upgrade is the
+/// method itself, not an offer in a header.
+const HTTP_CONNECT: u8 = 5;
 const HPE_OK: c_int = 0;
 const HPE_PAUSED_UPGRADE: c_int = 22;
 /// Our limit violations (callbacks return -1 == HPE_USER... actually
@@ -297,11 +300,52 @@ unsafe extern "C" fn on_message_begin(p: *mut Llhttp) -> c_int {
     0
 }
 
+/// Is `token` one of the members of a comma-separated header value?
+fn has_token(value: &[u8], token: &[u8]) -> bool {
+    value.split(|&b| b == b',').any(|t| t.trim_ascii().eq_ignore_ascii_case(token))
+}
+
 unsafe extern "C" fn on_headers_complete(p: *mut Llhttp) -> c_int {
-    let minor = unsafe { (*p).http_minor };
+    let (major, minor) = unsafe { ((*p).http_major, (*p).http_minor) };
     let a = unsafe { acc(p) };
     a.commit_header();
     a.in_head = false;
+    // RFC 9112 6.1. Transfer codings belong to HTTP/1.1: a message of any
+    // other version that carries Transfer-Encoding has faulty framing --
+    // whoever relayed it as 1.0 need not have understood the coding, and
+    // then read the end of the body somewhere else. llhttp decodes such a
+    // body as chunked and keeps the connection, so the two disagree about
+    // where the next request starts: what one took for this request's
+    // body the other takes for a request. Refused.
+    //
+    // And of the codings only chunked is implemented. llhttp requires it
+    // to be the last one; "gzip, chunked" was un-chunked and handed to the
+    // application still compressed. That is a 501 (same section).
+    let mut codings =
+        a.headers.iter().filter(|(n, _)| n.as_slice() == b"transfer-encoding").map(|(_, v)| v.as_slice());
+    if let Some(first) = codings.next() {
+        if major != 1 || minor == 0 {
+            return a.fail(400, "Transfer-Encoding in a request that is not HTTP/1.1");
+        }
+        if codings.next().is_some() || !first.trim_ascii().eq_ignore_ascii_case(b"chunked") {
+            return a.fail(501, "transfer coding not implemented");
+        }
+    }
+    // RFC 9110 7.8: a server may ignore an Upgrade it has no use for, and
+    // the request is then the plain request it also is. WebSocket is the
+    // one protocol upgraded to here. For anything else -- `h2c`, which
+    // some HTTP clients offer on every cleartext request -- llhttp's flag
+    // is cleared, so it reads the message like any other and carries on
+    // with the connection instead of stopping after the head for a
+    // protocol nobody is going to speak. (Such a request was answered
+    // 400: those clients could not use the server at all.)
+    if unsafe { (*p).upgrade } != 0 {
+        let websocket =
+            a.headers.iter().any(|(n, v)| n.as_slice() == b"upgrade" && has_token(v, b"websocket"));
+        if !websocket && unsafe { (*p).method } != HTTP_CONNECT {
+            unsafe { (*p).upgrade = 0 };
+        }
+    }
     // RFC 7230 5.4: an HTTP/1.1 request MUST carry exactly one Host.
     // llhttp validates syntax only, so without this a request with none
     // (or two disagreeing ones) reaches the application and the authority
@@ -627,6 +671,78 @@ mod tests {
         let mut p = HttpParser::new(Limits { max_body: Some(4), ..Default::default() });
         let err = p.feed(b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\n0123456789").unwrap_err();
         assert_eq!(err.status, 413);
+    }
+
+    #[test]
+    fn transfer_encoding_is_http_1_1s_and_only_chunked() {
+        // RFC 9112 6.1: in an HTTP/1.0 message it is faulty framing. This
+        // one was read as a POST whose body was the "request" inside the
+        // chunk, with the connection kept for the next -- where a relay
+        // that speaks 1.0 sees a POST without a body and then that request.
+        let smuggle = b"POST /a HTTP/1.0\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n\
+                        1c\r\nGET /smuggled HTTP/1.1\r\n\r\n\r\n0\r\n\r\n";
+        let mut p = HttpParser::new(Limits::default());
+        let err = p.feed(smuggle).unwrap_err();
+        assert_eq!(err.status, 400);
+        assert!(p.next_request().is_none());
+        // Codings other than chunked are not implemented: the body would
+        // reach the application still encoded. (llhttp itself refuses
+        // anything after chunked, a second chunked included.)
+        for (coding, status) in [
+            ("gzip, chunked", 501),
+            ("gzip\r\nTransfer-Encoding: chunked", 501),
+            ("chunked, gzip", 400),
+            ("chunked\r\nTransfer-Encoding: chunked", 400),
+        ] {
+            let head = format!("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: {coding}\r\n\r\n0\r\n\r\n");
+            let mut p = HttpParser::new(Limits::default());
+            assert_eq!(p.feed(head.as_bytes()).unwrap_err().status, status, "{coding}");
+        }
+        // The token is case-insensitive.
+        let r = parse_one(
+            b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: Chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+        );
+        assert_eq!(r.body, b"ok");
+    }
+
+    #[test]
+    fn an_upgrade_to_anything_but_websocket_is_ignored() {
+        // What an HTTP client that would rather speak HTTP/2 sends on a
+        // cleartext connection. The request is served as HTTP/1.1, and so
+        // is the one after it: the parser does not stop for a protocol
+        // nobody is going to switch to.
+        let mut p = HttpParser::new(Limits::default());
+        let fed = p
+            .feed(
+                b"GET /one HTTP/1.1\r\nHost: h\r\nConnection: Upgrade, HTTP2-Settings\r\n\
+                  Upgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\n\r\n\
+                  GET /two HTTP/1.1\r\nHost: h\r\n\r\n",
+            )
+            .unwrap();
+        assert_eq!(fed, None, "the parser stopped as if for an upgrade");
+        let one = p.next_request().unwrap();
+        assert_eq!((one.url.as_slice(), one.upgrade, one.keep_alive), (b"/one".as_slice(), false, true));
+        assert_eq!(p.next_request().unwrap().url, b"/two");
+        // One with a body is read to the end of it.
+        let mut p = HttpParser::new(Limits::default());
+        p.feed(
+            b"POST /up HTTP/1.1\r\nHost: h\r\nConnection: upgrade\r\nUpgrade: h2c\r\n\
+              Content-Length: 4\r\n\r\nbodyGET /next HTTP/1.1\r\nHost: h\r\n\r\n",
+        )
+        .unwrap();
+        let up = p.next_request().unwrap();
+        assert_eq!((up.body.as_slice(), up.upgrade), (b"body".as_slice(), false));
+        assert_eq!(p.next_request().unwrap().url, b"/next");
+        // WebSocket, alone or among others, still hands the stream over.
+        for offer in ["websocket", "h2c, WebSocket"] {
+            let head =
+                format!("GET /ws HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: {offer}\r\n\r\n");
+            let mut input = head.clone().into_bytes();
+            input.extend_from_slice(b"\x81\x80frames");
+            let mut p = HttpParser::new(Limits::default());
+            assert_eq!(p.feed(&input).unwrap(), Some(head.len()), "{offer}");
+            assert!(p.next_request().unwrap().upgrade);
+        }
     }
 
     #[test]

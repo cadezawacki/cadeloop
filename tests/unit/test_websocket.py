@@ -733,11 +733,17 @@ def test_empty_frames_still_count_against_the_inbox_budget(loop):
         # This order is the one that caught the overwrite: the later
         # field used to replace an earlier matching one outright.
         (b"upgrade: websocket\r\nupgrade: h2c\r\n", True),
+        # No websocket among the offers: not an upgrade this server makes,
+        # so the request is the plain HTTP request it also is.
         (b"upgrade: h2c\r\n", False),
     ],
 )
 def test_upgrade_is_parsed_as_a_token_list(loop, extra, expect_101):
     async def app(scope, receive, send):
+        if scope["type"] == "http":
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"plain"})
+            return
         assert (await receive())["type"] == "websocket.connect"
         await send({"type": "websocket.accept"})
 
@@ -758,8 +764,8 @@ def test_upgrade_is_parsed_as_a_token_list(loop, extra, expect_101):
 
     head = loop.run_until_complete(main())
     loop._core.listener_close(lid)
-    got_101 = b"101" in head.split(b"\r\n", 1)[0]
-    assert got_101 is expect_101, head[:80]
+    status = head.split(b"\r\n", 1)[0]
+    assert status == (b"HTTP/1.1 101 Switching Protocols" if expect_101 else b"HTTP/1.1 200 OK"), head[:80]
 
 
 # ---- concurrent sends under write backpressure ------------------------- #

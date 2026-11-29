@@ -2015,6 +2015,15 @@ fn process_send(py: Python<'_>, core: &CoreLoop, tid: u64, message: &Bound<'_, P
                     "http.response.body after the body completed; send http.response.trailers",
                 )),
                 RespPhase::Started => {
+                    // A message the declared length refuses leaves the
+                    // response as it was. Checked after the head had been
+                    // taken, the refusal dropped the head: an application
+                    // that caught the error and sent a body that did fit
+                    // put that body on the wire with no status line or
+                    // headers in front of it.
+                    if let Some(e) = length_mismatch(conn, body.len() as u64, !more) {
+                        return Err(e);
+                    }
                     // First body chunk decides the framing (R-084).
                     let mut out = std::mem::take(&mut conn.resp_head);
                     // Framing headers and the chunk-size line need < 64.
@@ -2054,9 +2063,6 @@ fn process_send(py: Python<'_>, core: &CoreLoop, tid: u64, message: &Bound<'_, P
                             }
                         }
                         conn.resp_body_sent = if head_req { 0 } else { body.len() as u64 };
-                        if let Some(e) = length_mismatch(conn, !more) {
-                            return Err(e);
-                        }
                         if more {
                             conn.raw_stream = true;
                             conn.resp = RespPhase::Streaming;
@@ -2083,9 +2089,6 @@ fn process_send(py: Python<'_>, core: &CoreLoop, tid: u64, message: &Bound<'_, P
                             }
                         }
                         conn.resp_body_sent = body.len() as u64;
-                        if let Some(e) = length_mismatch(conn, false) {
-                            return Err(e);
-                        }
                         conn.raw_stream = true;
                         conn.resp = RespPhase::Streaming;
                     } else {
@@ -2112,6 +2115,12 @@ fn process_send(py: Python<'_>, core: &CoreLoop, tid: u64, message: &Bound<'_, P
                     Ok(())
                 }
                 RespPhase::Streaming => {
+                    // (Before anything is counted, as above: a refused
+                    // message is not part of the body.)
+                    let sent = conn.resp_body_sent.saturating_add(body.len() as u64);
+                    if let Some(e) = length_mismatch(conn, sent, !more) {
+                        return Err(e);
+                    }
                     let raw = conn.raw_stream;
                     let head_req = conn.active_head || conn.resp_bodyless || conn.resp_empty;
                     let mut out = Vec::with_capacity(if retain.is_some() { 16 } else { body.len() + 16 });
@@ -2128,10 +2137,7 @@ fn process_send(py: Python<'_>, core: &CoreLoop, tid: u64, message: &Bound<'_, P
                     } else if !body.is_empty() {
                         push_chunk(&mut out, body);
                     }
-                    conn.resp_body_sent = conn.resp_body_sent.saturating_add(body.len() as u64);
-                    if let Some(e) = length_mismatch(conn, !more) {
-                        return Err(e);
-                    }
+                    conn.resp_body_sent = sent;
                     if !more {
                         if !raw && !head_req && conn.resp_trailers {
                             // Terminator withheld: it and the trailer
@@ -2195,6 +2201,16 @@ fn process_send(py: Python<'_>, core: &CoreLoop, tid: u64, message: &Bound<'_, P
         core.with_net(|net, reactor| {
             let backend = reactor.backend_mut();
             let Some(conn) = net.http_conn_mut(tid) else { return Err(SendErr::Gone) };
+            if conn.resp == RespPhase::Done && conn.resp_trailers {
+                // Promised in http.response.start and sent as the extension
+                // requires, on a response that has no place for them: to a
+                // HEAD request, to an HTTP/1.0 client, or behind a declared
+                // content-length (trailers ride in the chunked terminator
+                // and nowhere else). The response is complete; they are
+                // dropped. Refusing them raised in an application that had
+                // done nothing wrong.
+                return Ok(());
+            }
             if conn.resp != RespPhase::AwaitingTrailers {
                 return Err(SendErr::Proto(
                     "http.response.trailers without a preceding body that promised them",
@@ -2310,7 +2326,9 @@ fn announce_keep_alive_10(conn: &HttpConn, out: &mut Vec<u8>) {
 /// client read the start of the NEXT response as this one's body, and a
 /// long one makes the surplus look like a new response. Either way the
 /// stream is desynchronized, which is the request-smuggling shape.
-fn length_mismatch(conn: &HttpConn, final_message: bool) -> Option<SendErr> {
+///
+/// `sent`: the body's length with the message being checked.
+fn length_mismatch(conn: &HttpConn, sent: u64, final_message: bool) -> Option<SendErr> {
     if conn.active_head || conn.resp_bodyless || conn.resp_empty {
         // No body goes on the wire, and for these the declared length
         // legitimately describes a body that is not being sent: a HEAD
@@ -2319,7 +2337,6 @@ fn length_mismatch(conn: &HttpConn, final_message: bool) -> Option<SendErr> {
         return None;
     }
     let declared = conn.resp_declared_length?;
-    let sent = conn.resp_body_sent;
     if sent > declared {
         return Some(SendErr::Proto("response body exceeded the declared content-length"));
     }

@@ -233,6 +233,82 @@ def test_connection_close_honored(loop):
 # --------------------------------------------------------------------- #
 
 
+def test_transfer_encoding_in_an_http10_request_is_refused(loop):
+    """RFC 9112 6.1: faulty framing. The body below was decoded as chunked
+    and the connection kept, so this server and a relay that speaks
+    HTTP/1.0 -- which sees a POST without a body, then whatever follows --
+    disagreed about where the next request began: the request inside the
+    chunk was a body here and a request there."""
+    seen = []
+
+    async def app(scope, receive, send):
+        seen.append((scope["method"], scope["path"], (await receive())["body"]))
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    lid, port = listen(loop, app)
+    inner = b"GET /smuggled HTTP/1.1\r\nHost: h\r\n\r\n"
+    raw = (
+        b"POST /a HTTP/1.0\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n"
+        + b"%x\r\n" % len(inner) + inner + b"\r\n0\r\n\r\n"
+        + b"GET /next HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"
+    )
+    resp = loop.run_until_complete(_request(port, raw, read_all=True))
+    loop._core.listener_close(lid)
+    assert resp.startswith(b"HTTP/1.0 400 "), resp
+    assert resp.count(b"\r\nserver: ") == 1, resp  # one answer, and the connection closed
+    assert seen == []
+
+
+def test_a_transfer_coding_other_than_chunked_is_not_implemented(loop):
+    """`gzip, chunked` was un-chunked and handed to the application still
+    compressed, with nothing to say so but a header."""
+    seen = []
+
+    async def app(scope, receive, send):
+        seen.append(await receive())
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    lid, port = listen(loop, app)
+    raw = b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: gzip, chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+    resp = loop.run_until_complete(_request(port, raw, read_all=True))
+    loop._core.listener_close(lid)
+    assert resp.startswith(b"HTTP/1.1 501 "), resp
+    assert seen == []
+
+
+def test_an_upgrade_to_another_protocol_is_served_as_plain_http(loop):
+    """What `curl --http2` and Java's HttpClient send on every cleartext
+    request: an offer to switch to HTTP/2. A server with no use for the
+    offer ignores it (RFC 9110 7.8) and answers the request. It was
+    answered 400 "bad websocket upgrade", so those clients could not use
+    the server at all."""
+    lid, port = listen(loop, echo_scope_app)
+    offer = (
+        b"GET /one HTTP/1.1\r\nHost: h\r\nConnection: Upgrade, HTTP2-Settings\r\n"
+        b"Upgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\n\r\n"
+    )
+
+    async def main():
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(offer)
+        first = await asyncio.wait_for(_read_one_response(reader), 5)
+        # Still HTTP/1.1 on the same connection.
+        writer.write(b"GET /two HTTP/1.1\r\nHost: h\r\n\r\n")
+        second = await asyncio.wait_for(_read_one_response(reader), 5)
+        writer.close()
+        return first, second
+
+    first, second = loop.run_until_complete(main())
+    loop._core.listener_close(lid)
+    assert first.startswith(b"HTTP/1.1 200 OK"), first
+    assert b"connection: close" not in first.lower()
+    one, two = json.loads(_body(first)), json.loads(_body(second))
+    assert (one["path"], two["path"]) == ("/one", "/two")
+    assert ["upgrade", "h2c"] in one["headers"]
+
+
 def test_streaming_response_chunked(loop):
     async def app(scope, receive, send):
         await send({"type": "http.response.start", "status": 200, "headers": []})
@@ -1945,6 +2021,47 @@ def test_declared_content_length_is_enforced(loop, chunks, label):
     loop._core.listener_close(lid)
 
 
+@pytest.mark.parametrize("streamed", [False, True], ids=["first message", "later message"])
+def test_a_body_message_the_declared_length_refuses_changes_nothing(loop, streamed):
+    """The refusal is an exception the application may catch. Its first
+    message refused, the response's head had already been taken off the
+    connection: a body that did fit, sent next, went out with no status
+    line and no headers in front of it -- `\\r\\nok` on a connection the
+    client keeps for its next request. And a later message refused was
+    still counted, so nothing could follow it."""
+    refused = []
+
+    async def app(scope, receive, send):
+        await receive()
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-length", b"4")]})
+        if streamed:
+            await send({"type": "http.response.body", "body": b"ok", "more_body": True})
+        try:
+            await send({"type": "http.response.body", "body": b"far too long"})
+        except RuntimeError as exc:
+            refused.append(str(exc))
+        await send({"type": "http.response.body", "body": b"ok" if streamed else b"okok"})
+
+    lid, port = listen(loop, app)
+
+    async def main():
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n")
+        first = await asyncio.wait_for(_read_one_response(reader), 5)
+        # The connection is still in step: a second request gets a response.
+        writer.write(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n")
+        second = await asyncio.wait_for(_read_one_response(reader), 5)
+        writer.close()
+        return first, second
+
+    first, second = loop.run_until_complete(main())
+    loop._core.listener_close(lid)
+    assert len(refused) == 2 and all("exceeded the declared content-length" in r for r in refused)
+    for resp in (first, second):
+        assert resp.startswith(b"HTTP/1.1 200 OK\r\n"), resp
+        assert _body(resp) == b"okok"
+
+
 def test_conflicting_content_length_headers_are_rejected(loop):
     async def app(scope, receive, send):
         await receive()
@@ -2832,6 +2949,66 @@ def test_trailers_can_arrive_in_several_messages(loop):
     body = resp.split(b"\r\n\r\n", 1)[1]
     assert body.endswith(b"0\r\nx-a: 1\r\nx-b: 2\r\n\r\n"), body
     loop._core.listener_close(lid)
+
+
+@pytest.mark.parametrize(
+    "request_head, declared",
+    [
+        (b"HEAD / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n", False),
+        (b"GET / HTTP/1.0\r\n\r\n", False),
+        (b"GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n", True),
+    ],
+    ids=["HEAD", "HTTP/1.0", "declared length"],
+)
+def test_trailers_a_response_cannot_carry_are_dropped(loop, request_head, declared):
+    """An application that promised trailers has to send them, whoever is
+    asking. Where the response has no place for them -- no body at all, a
+    client that does not know chunked, a body framed by content-length --
+    the message was refused with a RuntimeError, in an application that
+    had followed the extension to the letter."""
+    outcome = []
+
+    async def app(scope, receive, send):
+        await receive()
+        headers = [(b"content-length", b"2")] if declared else []
+        await send({"type": "http.response.start", "status": 200, "headers": headers, "trailers": True})
+        await send({"type": "http.response.body", "body": b"ok"})
+        try:
+            await send(
+                {"type": "http.response.trailers", "headers": [(b"x-a", b"1")], "more_trailers": True}
+            )
+            await send({"type": "http.response.trailers", "headers": [(b"x-b", b"2")]})
+            outcome.append("sent")
+        except Exception as exc:
+            outcome.append(repr(exc))
+
+    lid, port = listen(loop, app)
+    resp = loop.run_until_complete(_request(port, request_head, read_all=True))
+    loop.run_until_complete(asyncio.sleep(0.05))
+    loop._core.listener_close(lid)
+    assert outcome == ["sent"]
+    assert resp.split(b"\r\n", 1)[0].endswith(b"200 OK")
+    assert b"x-a" not in resp and b"x-b" not in resp
+    assert resp.endswith(b"\r\n\r\n" if request_head.startswith(b"HEAD") else b"ok")
+
+
+def test_trailers_nobody_promised_are_still_refused(loop):
+    outcome = []
+
+    async def app(scope, receive, send):
+        await receive()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+        try:
+            await send({"type": "http.response.trailers", "headers": [(b"x-a", b"1")]})
+        except RuntimeError as exc:
+            outcome.append(str(exc))
+
+    lid, port = listen(loop, app)
+    loop.run_until_complete(_request(port, b"GET / HTTP/1.1\r\nHost: h\r\n\r\n"))
+    loop.run_until_complete(asyncio.sleep(0.05))
+    loop._core.listener_close(lid)
+    assert outcome and "http.response.trailers" in outcome[0]
 
 
 def test_a_response_without_trailers_is_unchanged(loop):
