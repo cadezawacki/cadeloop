@@ -249,6 +249,9 @@ pub struct SslProtocol {
     app_state: AtomicU8,
     conn_lost: AtomicUsize,
     eof_received: AtomicBool,
+    /// The peer's EOF arrived with the application's reading paused: the
+    /// flush waits for `resume_reading()`, or for a `close()`.
+    flush_parked: AtomicBool,
     ssl_writing_paused: AtomicBool,
     app_reading_paused: AtomicBool,
     ssl_reading_paused: AtomicBool,
@@ -479,6 +482,20 @@ fn on_handshake_complete(slf: Proto<'_, '_>, handshake_exc: Option<PyErr>) -> Py
 fn start_shutdown(slf: Proto<'_, '_>) -> PyResult<()> {
     let py = slf.py();
     let this = slf.get();
+    // The flush is waiting for resume_reading() (the peer's EOF arrived
+    // while reading was paused), and the application closes instead: it
+    // will not resume, so finish now, without what it chose not to read.
+    // sslproto returns here as it does for a shutdown already under way,
+    // and then nothing ever ends the connection: no connection_lost, and
+    // a socket that stays open -- until the collector finds asyncio's
+    // transport, and for the life of the loop when the loop owns it
+    // (CPython 3.11-3.13).
+    if this.state() == FLUSHING && this.flush_parked.swap(false, Relaxed) {
+        if let Some(t) = this.app_transport(py) {
+            t.get().closed.store(true, Relaxed);
+        }
+        return do_flush(slf);
+    }
     if matches!(this.state(), FLUSHING | SHUTDOWN | UNWRAPPED) {
         return Ok(());
     }
@@ -501,6 +518,14 @@ fn start_shutdown(slf: Proto<'_, '_>) -> PyResult<()> {
 
 fn do_flush(slf: Proto<'_, '_>) -> PyResult<()> {
     do_read(slf)?;
+    // The read hands the application what was left, and the application
+    // may end the session from there: abort() in that data_received leaves
+    // nothing to shut down. sslproto asks for SHUTDOWN regardless, which
+    // from UNWRAPPED is a RuntimeError in the loop's exception handler for
+    // a connection that was closed as asked (CPython 3.11-3.13).
+    if slf.get().state() != FLUSHING {
+        return Ok(());
+    }
     slf.get().set_state(SHUTDOWN)?;
     do_shutdown(slf)
 }
@@ -1037,6 +1062,7 @@ impl SslProtocol {
             app_state: AtomicU8::new(if call_connection_made { APP_INIT } else { APP_CON_MADE }),
             conn_lost: AtomicUsize::new(0),
             eof_received: AtomicBool::new(false),
+            flush_parked: AtomicBool::new(false),
             ssl_writing_paused: AtomicBool::new(false),
             app_reading_paused: AtomicBool::new(false),
             ssl_reading_paused: AtomicBool::new(false),
@@ -1150,6 +1176,7 @@ impl SslProtocol {
                 WRAPPED => {
                     this.set_state(FLUSHING)?;
                     if this.app_reading_paused.load(Relaxed) {
+                        this.flush_parked.store(true, Relaxed);
                         return Ok(Some(true));
                     }
                     do_flush(slf)?;
@@ -1488,6 +1515,8 @@ impl SslTransport {
         let proto = self.protocol(py, "_resume_reading")?;
         let this = proto.get();
         if this.app_reading_paused.swap(false, Relaxed) {
+            // A parked flush is now the queued _resume's to carry out.
+            this.flush_parked.store(false, Relaxed);
             this.loop_
                 .bind(py)
                 .call_method1(intern!(py, "call_soon"), (proto.getattr(intern!(py, "_resume"))?,))?;

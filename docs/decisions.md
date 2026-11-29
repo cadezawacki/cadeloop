@@ -848,6 +848,10 @@ Where it differs from sslproto, on purpose:
   that is a copy, so every record after the first of a read is lost and
   the application is told stale bytes are its data (CPython 3.11-3.13,
   found by the generated scenarios). The port slices a memoryview.
+- It does not have sslproto's two faults around an EOF that arrives while
+  the application has reading paused: a `close()` that is never acted
+  on, and a RuntimeError after an `abort()`. Neither does sslproto as
+  this loop runs it (ADR-49).
 
 Result: 111k messages/s at 1 KiB (+47%, and 35% ahead of uvloop), 37k at
 16 KiB (+22%; uvloop is still ahead there, where what is left is the
@@ -1332,3 +1336,77 @@ inbox and inflating in `receive()`). It bounds memory the same way but
 moves every failure (bad DEFLATE, too large once inflated, not UTF-8)
 out of the one place that fails a connection and into both paths that
 hand a message to the application.
+
+## ADR-49: An EOF into a paused read: sslproto's two faults are fixed on both TLS paths
+When the peer's EOF arrives while the application has reading paused,
+sslproto moves to FLUSHING, returns True from `eof_received` so the
+transport underneath stays open, and waits for `resume_reading()` to hand
+over what the incoming BIO still holds and finish the shutdown. CPython
+3.11, 3.12 and 3.13 get two things wrong from there:
+
+- `close()` is not acted on. `_start_shutdown` returns at once in
+  FLUSHING, as it does for a shutdown already under way; no timer was
+  armed, and nothing is expected from a peer that has already left.
+  `connection_lost` is never called, `StreamWriter.wait_closed()` never
+  returns, and the socket stays open.
+- `abort()` from the `data_received` which the resumed flush delivers
+  leaves `_do_flush` asking for SHUTDOWN from the UNWRAPPED the abort
+  left: "cannot switch state from SSLProtocolState.UNWRAPPED to
+  SSLProtocolState.SHUTDOWN", a RuntimeError in the loop's exception
+  handler for a connection that was closed as asked.
+
+On asyncio the first has a floor under it: once the application lets go,
+nothing refers to the selector transport, the collector finds the cycle
+and `__del__` closes the socket with a ResourceWarning. Here the loop
+owns the transport, which is therefore never garbage, and the descriptor
+was gone for the life of the loop. Thirty connections closed this way:
+asyncio held 38 descriptors and 8 after a collection; cadeloop 40 and
+40, on sslproto and on the port alike, which had copied the fault along
+with everything else. It does not take an unusual program. aiohttp over
+HTTPS pauses its transport with 512 KiB of a response unread; if the
+server then finishes and closes its side without a close_notify, and
+the caller leaves the response unread, releasing it is that `close()`:
+twenty requests, twenty descriptors.
+
+The second was what gave both away: two of the nine 60-second runs of
+`tests/stress/contract_stress.py` in the last verification before a
+release reported it, on sslproto and on the port. Stock asyncio reports
+the same under the same traffic.
+
+Both are fixed, on both paths, the same way:
+
+- where `eof_received` parks the flush it says so (`flush_parked`), and
+  `resume_reading()` takes that back, the flush being the queued
+  resume's from then on;
+- `_start_shutdown` on a parked flush carries it out. Reading is paused,
+  so nothing more is read or delivered: the application closed, and
+  "no more data will be received" is what `close()` promises. The rest
+  is sslproto's own flush after an EOF: `eof_received` to the
+  application, no close_notify (it sends none once the peer's EOF is
+  in), the transport underneath closed once its writes are out;
+- `_do_flush` stops after its read if the session is no longer FLUSHING.
+
+In the port that is a flag and two conditions (`crates/pyshim/src/
+tls.rs`). On the default path it is `tcp._SSLProtocol`, a subclass of
+`sslproto.SSLProtocol` with four short overrides. That leans on six
+private names of sslproto's. The functions involved are the same source
+in 3.11, 3.12 and 3.13; an asyncio without those names gets sslproto's
+own class, untouched; and three tests in `test_tls_transport.py` run on
+every supported interpreter over both paths, each failing on what was
+there before.
+
+Rejected:
+
+- Leaving sslproto alone because it is what asyncio does. What asyncio
+  does includes getting the socket back. Matching its callbacks while
+  keeping the descriptor is worse than either behavior.
+- Reclaiming transports nothing refers to, as the collector does for
+  asyncio. The transport table would have to hold protocols weakly, or
+  the extension take part in collection: a change to who owns every
+  transport, for one caller, and `connection_lost` would still never
+  come.
+- A timer on the parked state. An application may keep reading paused
+  for as long as it likes; that is what pausing is for.
+
+The stress script now closes without resuming, too, so the count of
+connections never told their client had gone covers this.

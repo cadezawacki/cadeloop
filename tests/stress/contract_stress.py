@@ -27,9 +27,13 @@ nothing with another loop. It checks what every loop owes a protocol:
     python tests/stress/contract_stress.py --loop cadeloop --tls native --seconds 60
 
 exits non-zero and prints the violations if there are any. Running it
-with --loop asyncio checks the checker (asyncio's selector transport
-does report one failure of its own under this traffic, on 3.11: a second
-_call_connection_lost after the socket has been let go).
+with --loop asyncio checks the checker, and asyncio does report failures
+of its own under this traffic: from its selector transport, a second
+_call_connection_lost after the socket has been let go; and over TLS,
+sslproto's two around an EOF that arrives while reading is paused --
+connections never told their client had gone (a close() it does not act
+on), and "cannot switch state from ...UNWRAPPED to ...SHUTDOWN" after an
+abort(). This loop's TLS has neither: tcp._SSLProtocol, and the port.
 """
 
 from __future__ import annotations
@@ -117,7 +121,13 @@ class Checked(asyncio.Protocol):
         if roll < 0.06:
             transport.pause_reading()
             self.reading_paused = True
-            self.loop.call_later(rng.uniform(0, 0.02), self.resume)
+            if rng.random() < 0.2:
+                # Leave without reading the rest, as a client done with a
+                # response does. Over TLS, with the peer's EOF already in,
+                # this is the close() asyncio's sslproto never acts on.
+                self.loop.call_later(rng.uniform(0, 0.05), self.finish)
+            else:
+                self.loop.call_later(rng.uniform(0, 0.02), self.resume)
         elif roll < 0.08:
             self.closed = True
             transport.close()
@@ -242,8 +252,12 @@ def run(kind="cadeloop", tls="off", seconds=10.0, clients=8, seed=1) -> list[str
     errors: list[str] = []
 
     async def main():
+        # A TLS close() waits for the peer's close_notify, and a peer that
+        # is gone sends none: two seconds of that, not sslproto's thirty,
+        # so the wait is over before the count of what is left is taken.
+        patience = {} if server_ctx is None else {"ssl_shutdown_timeout": 2.0}
         server = await loop.create_server(
-            lambda: Checked(loop, rng, report, tls != "off"), "127.0.0.1", 0, ssl=server_ctx
+            lambda: Checked(loop, rng, report, tls != "off"), "127.0.0.1", 0, ssl=server_ctx, **patience
         )
         port = server.sockets[0].getsockname()[1]
         threads = [

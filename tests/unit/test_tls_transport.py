@@ -537,6 +537,204 @@ def test_a_protocol_that_never_connected_is_collected(loop, contexts):
 
 
 # --------------------------------------------------------------------- #
+# the peer's EOF with reading paused: two faults of sslproto's          #
+# --------------------------------------------------------------------- #
+#
+# sslproto answers an EOF that arrives while the application has reading
+# paused by waiting in FLUSHING for resume_reading(). Two things go wrong
+# from there on CPython 3.11 to 3.13, and neither does here: not on the
+# port, and not on sslproto as this loop runs it (tcp._SSLProtocol).
+
+
+@pytest.fixture(params=[False, True], ids=["sslproto", "native"])
+def either_loop(request):
+    lp = cadeloop.Loop(native_tls=request.param)
+    asyncio.set_event_loop(lp)
+    yield lp
+    asyncio.set_event_loop(None)
+    if not lp.is_closed():
+        lp.close()
+
+
+def _tls_state(transport):
+    state = transport._ssl_protocol._state
+    return getattr(state, "name", state)  # sslproto's is an enum
+
+
+async def _reaches(transport, state):
+    for _ in range(1000):
+        if _tls_state(transport) == state:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"TLS state {_tls_state(transport)}, not {state}")
+
+
+def _see_it_close(sock, verdict):
+    """After this end's FIN: does the other end ever close?"""
+    try:
+        while sock.recv(65536):
+            pass
+    except TimeoutError:
+        verdict.append("left open")
+    except OSError:
+        verdict.append("closed")  # with a reset
+    else:
+        verdict.append("closed")
+
+
+class _PausedAtEof(asyncio.Protocol):
+    """Pauses reading at its first byte, which is how the peer's EOF finds it."""
+
+    def __init__(self, loop, paused, on_more):
+        self.events, self.paused, self.on_more = [], paused, on_more
+        self.lost = loop.create_future()
+
+    def connection_made(self, transport):
+        self.transport = transport
+
+    def data_received(self, data):
+        self.events.append(len(data))
+        if not self.paused.is_set():
+            self.transport.pause_reading()
+            self.paused.set()
+        elif self.on_more is not None:
+            self.on_more(self.transport)
+
+    def eof_received(self):
+        self.events.append("eof")
+
+    def connection_lost(self, exc):
+        self.events.append("lost")
+        self.lost.set_result(exc)
+
+
+def _half_closing_peer(port, client_ctx, paused, verdict):
+    """A byte; once that has paused the other side, a hundred more and a
+    FIN with no close_notify ahead of it, the way plenty of servers end a
+    response."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
+            tls = client_ctx.wrap_socket(raw, server_hostname="localhost")
+            tls.sendall(b"a")
+            paused.wait(10)
+            tls.sendall(b"b" * 100)
+            tls.shutdown(socket.SHUT_WR)
+            _see_it_close(tls, verdict)
+    except Exception as exc:  # noqa: BLE001 -- the test reads it
+        verdict.append(repr(exc))
+
+
+async def _paused_at_eof(loop, contexts, on_more=None):
+    """A served connection whose peer has sent its EOF into a paused read:
+    (its protocol, the server, the peer's thread, the peer's verdict)."""
+    server_ctx, client_ctx = contexts
+    paused, verdict = threading.Event(), []
+    proto = _PausedAtEof(loop, paused, on_more)
+    server = await loop.create_server(lambda: proto, "127.0.0.1", 0, ssl=server_ctx)
+    port = server.sockets[0].getsockname()[1]
+    peer = threading.Thread(target=_half_closing_peer, args=(port, client_ctx, paused, verdict), daemon=True)
+    peer.start()
+    await loop.run_in_executor(None, paused.wait, 10)
+    await _reaches(proto.transport, "FLUSHING")
+    assert proto.events == [1]
+    return proto, server, peer, verdict
+
+
+def test_close_with_reading_paused_at_the_peers_eof_closes_the_connection(either_loop, contexts):
+    """sslproto takes this close() for one made while a shutdown is already
+    under way, and returns. Nothing ends the connection after that: no
+    connection_lost, and a socket that stays open -- until the collector
+    finds asyncio's transport, and for the life of the loop when the loop
+    owns the transport, which is what happened here."""
+    loop = either_loop
+    reported = []
+    loop.set_exception_handler(lambda _loop, context: reported.append(context))
+
+    async def main():
+        proto, server, peer, verdict = await _paused_at_eof(loop, contexts)
+        proto.transport.close()
+        assert await asyncio.wait_for(proto.lost, 5) is None
+        await loop.run_in_executor(None, peer.join, 15)
+        assert verdict == ["closed"]
+        # What it chose not to read is not handed over on the way out.
+        assert proto.events == [1, "eof", "lost"]
+        server.close()
+        await server.wait_closed()
+
+    loop.run_until_complete(main())
+    assert reported == []
+
+
+def test_abort_from_the_data_a_resumed_flush_delivers_reports_nothing(either_loop, contexts):
+    """resume_reading() lets the waiting flush hand over what it held, and
+    the application aborts from that data_received. sslproto's flush goes
+    on to ask for SHUTDOWN from the UNWRAPPED the abort left: 'cannot
+    switch state from SSLProtocolState.UNWRAPPED to SSLProtocolState.
+    SHUTDOWN', a RuntimeError in the loop's exception handler for a
+    connection that was closed as asked."""
+    loop = either_loop
+    reported = []
+    loop.set_exception_handler(lambda _loop, context: reported.append(context))
+
+    async def main():
+        proto, server, peer, verdict = await _paused_at_eof(loop, contexts, on_more=lambda t: t.abort())
+        proto.transport.resume_reading()
+        assert await asyncio.wait_for(proto.lost, 5) is None
+        await loop.run_in_executor(None, peer.join, 15)
+        assert verdict == ["closed"]
+        assert proto.events == [1, 100, "lost"]
+        server.close()
+        await server.wait_closed()
+
+    loop.run_until_complete(main())
+    assert [repr(context.get("exception")) for context in reported] == []
+
+
+def test_a_stream_left_unread_can_still_be_closed(either_loop, contexts):
+    """The first of the two, where it is easiest to walk into: a
+    StreamReader over its limit pauses the transport, the server finishes
+    and closes its side, and the client closes without reading the rest.
+    `await writer.wait_closed()` never returned. aiohttp gets there over
+    HTTPS with half a megabyte of a response left unread."""
+    loop = either_loop
+    server_ctx, client_ctx = contexts
+    verdict = []
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def serve():
+        try:
+            raw, _ = listener.accept()
+            with raw:
+                raw.settimeout(10)
+                tls = server_ctx.wrap_socket(raw, server_side=True)
+                tls.recv(1)
+                tls.sendall(bytes(1 << 16))
+                tls.shutdown(socket.SHUT_WR)
+                _see_it_close(tls, verdict)
+        except Exception as exc:  # noqa: BLE001 -- the test reads it
+            verdict.append(repr(exc))
+
+    async def main():
+        peer = threading.Thread(target=serve, daemon=True)
+        peer.start()
+        port = listener.getsockname()[1]
+        kw = {"ssl": client_ctx, "server_hostname": "localhost", "limit": 1024}
+        reader, writer = await asyncio.open_connection("127.0.0.1", port, **kw)
+        writer.write(b"?")
+        await _reaches(writer.transport, "FLUSHING")
+        assert not writer.transport.is_reading()
+        writer.close()
+        await asyncio.wait_for(writer.wait_closed(), 5)
+        await loop.run_in_executor(None, peer.join, 15)
+        assert verdict == ["closed"]
+
+    try:
+        loop.run_until_complete(main())
+    finally:
+        listener.close()
+
+
+# --------------------------------------------------------------------- #
 # the libraries people put on it                                        #
 # --------------------------------------------------------------------- #
 

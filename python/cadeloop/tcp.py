@@ -38,6 +38,69 @@ __all__ = ["TcpSurface", "Server"]
 _PY312 = sys.version_info >= (3, 12)
 _PY313 = sys.version_info >= (3, 13)
 
+_SSL_STATE = getattr(sslproto, "SSLProtocolState", None)
+
+
+class _SSLProtocol(sslproto.SSLProtocol):
+    """asyncio's SSLProtocol without two faults in how it shuts down.
+
+    Both start in the same place. When the peer's EOF arrives while the
+    application has reading paused, sslproto goes to FLUSHING and waits
+    for resume_reading() to hand over what it still holds and finish.
+
+    * An application that calls close() instead is ignored -- FLUSHING
+      reads as a shutdown already under way -- and nothing ends the
+      connection after that: no connection_lost, and the socket stays
+      open. asyncio's own transport is found by the garbage collector in
+      the end and closed with a ResourceWarning; one this loop owns is
+      not garbage, so here the descriptor was gone for the life of the
+      loop. aiohttp over HTTPS gets there by leaving a large response
+      unread after the server has closed its side.
+    * abort() from the data_received which the resumed flush delivers
+      leaves _do_flush asking for SHUTDOWN from UNWRAPPED: a RuntimeError
+      in the loop's exception handler for a connection closed as asked.
+
+    CPython 3.11, 3.12 and 3.13 alike. The native port carries the same
+    two changes (crates/pyshim/src/tls.rs; ADR-38).
+    """
+
+    _flush_parked = False
+
+    def eof_received(self):
+        keep_open = super().eof_received()
+        # True comes from one place: the branch that parks the flush.
+        self._flush_parked = keep_open is True
+        return keep_open
+
+    def _resume_reading(self):
+        # A parked flush is now the queued resume()'s to carry out.
+        self._flush_parked = False
+        super()._resume_reading()
+
+    def _start_shutdown(self):
+        if self._flush_parked and self._state == _SSL_STATE.FLUSHING:
+            # It will not resume: finish, without what it chose not to read.
+            self._flush_parked = False
+            self._do_flush()
+        else:
+            super()._start_shutdown()
+
+    def _do_flush(self):
+        self._do_read()
+        if self._state == _SSL_STATE.FLUSHING:
+            self._set_state(_SSL_STATE.SHUTDOWN)
+            self._do_shutdown()
+
+
+# The overrides lean on sslproto's private names, which 3.11 to 3.13 share.
+# An asyncio that has moved on from them gets its own class, untouched.
+_LEANS_ON = ("_do_flush", "_do_read", "_do_shutdown", "_resume_reading", "_set_state", "_start_shutdown")
+_STDLIB_SSL_PROTOCOL = (
+    _SSLProtocol
+    if _SSL_STATE is not None and all(hasattr(sslproto.SSLProtocol, name) for name in _LEANS_ON)
+    else sslproto.SSLProtocol
+)
+
 
 def _fileno(fd):
     """selectors' _fileobj_to_fd: an int, or an object with fileno();
@@ -746,7 +809,7 @@ class TcpSurface:
             extra["ssl_handshake_timeout"] = timeout
         if shutdown is not None and sys.version_info >= (3, 11):
             extra["ssl_shutdown_timeout"] = shutdown
-        cls = _core.SSLProtocol if self._native_tls else sslproto.SSLProtocol
+        cls = _core.SSLProtocol if self._native_tls else _STDLIB_SSL_PROTOCOL
         return cls(self, app_protocol, sslcontext, waiter, **kwargs, **extra)
 
     # -- serving ----------------------------------------------------------
