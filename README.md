@@ -981,6 +981,12 @@ One behavior is deliberately different: a `BufferedProtocol` whose
 `get_buffer()` returns a `bytearray` receives correct data. On CPython
 3.11 to 3.13, asyncio hands such a protocol stale bytes over TLS.
 
+And one is different on both paths, the default included. When the other
+side has closed while your code had reading paused -- a large HTTPS
+response you stopped reading is enough -- asyncio's `sslproto` does not act
+on `close()`: `connection_lost` never comes and `wait_closed()` never
+returns (CPython 3.11 to 3.13). Here the connection closes.
+
 Apart from these, a `Loop` is an ordinary asyncio event loop. It supports
 `run_forever`, `run_until_complete`, `call_soon`, `call_later`, `call_at`,
 `call_soon_threadsafe`, `create_task`, `create_future`, `run_in_executor`,
