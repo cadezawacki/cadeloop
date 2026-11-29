@@ -18,7 +18,8 @@ maturin build --release --out dist
 pip install --no-index --find-links dist cadeloop
 ```
 
-Windows wheels (`cp311-win_amd64`, R-110) must be built on Windows; CI
+Windows wheels (`win_amd64`, one each for CPython 3.11, 3.12 and 3.13; R-110)
+must be built on Windows; CI
 builds them on every push and uploads them as run artifacts (see the
 `build-windows` job in `.github/workflows/ci.yml`).
 
