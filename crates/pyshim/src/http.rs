@@ -3102,8 +3102,7 @@ fn ws_admit(py: Python<'_>, net: &mut NetState, backend: crate::net::Backend<'_>
     let mut enqueues: Vec<Vec<u8>> = Vec::new();
     let mut close_after = false;
     let mut wake = false;
-    loop {
-        let Some(wsc) = net.http_conn_mut(tid).and_then(|c| c.ws.as_mut()) else { break };
+    while let Some(wsc) = net.http_conn_mut(tid).and_then(|c| c.ws.as_mut()) {
         if wsc.inbox_bytes >= WS_MAX_INBOX {
             break;
         }
