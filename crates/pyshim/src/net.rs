@@ -1053,6 +1053,20 @@ fn maybe_pause(py: Python<'_>, net: &mut NetState, backend: Backend<'_>, tid: u6
         return None;
     }
     e.proto_paused = true;
+    if e.resume_pending {
+        // The protocol is still paused as far as it knows: the resume it
+        // is owed is queued, not yet delivered (asyncio makes that call
+        // from the write that drained the buffer; here it is an event).
+        // A write that fills the queue again in between must not pause it
+        // a second time and then let the stale resume through -- that
+        // told the protocol to carry on with megabytes queued, and
+        // nothing paused it again until the queue had emptied: a
+        // producer that only awaits drain() was no longer held back at
+        // all. (asyncio's own protocols assert on the second pause.) The
+        // owed resume is withdrawn instead, and the protocol stays paused.
+        e.resume_pending = false;
+        return None;
+    }
     match &e.proto {
         ProtoKind::Py(p) => Some(p.pause_writing.clone_ref(py)),
         ProtoKind::Http(_) => None,
@@ -3576,11 +3590,16 @@ fn dispatch_one_event(py: Python<'_>, slf: &Bound<'_, CoreLoop>, event: NetEvent
                 // and not to a protocol set_protocol() installed since,
                 // which starts unpaused. (A closing transport still gets
                 // it while its output drains, as in asyncio.)
+                // ...and only if it is still owed: a write that filled the
+                // queue again since has withdrawn it (`maybe_pause`). The
+                // flag is taken by the event of the protocol it was set
+                // for, so a stale event of a replaced protocol cannot
+                // use up the resume its successor is waiting for.
                 let owed = core.with_net(|net, _| match net.transports.get_mut(&tid) {
                     Some(e) => {
-                        e.resume_pending = false;
-                        !e.conn_lost
-                            && matches!(&e.proto, ProtoKind::Py(p) if p.resume_writing.is(&resume_writing))
+                        let current = !e.conn_lost
+                            && matches!(&e.proto, ProtoKind::Py(p) if p.resume_writing.is(&resume_writing));
+                        current && std::mem::take(&mut e.resume_pending)
                     }
                     None => false,
                 })?;
@@ -5192,8 +5211,10 @@ impl Transport {
                 // the new one the resume owed to the old one's pause
                 // broke start_tls (sslproto's resume_writing asserts it
                 // was paused). If the queue is still over the mark, the
-                // next write pauses the new protocol properly.
+                // next write pauses the new protocol properly. A resume
+                // still queued for the old protocol is owed to nobody now.
                 entry.proto_paused = false;
+                entry.resume_pending = false;
                 match old {
                     ProtoKind::Py(old) => {
                         net.graveyard_py.push(old.protocol);

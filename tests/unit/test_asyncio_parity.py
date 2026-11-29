@@ -1616,6 +1616,106 @@ def test_resume_writing_comes_before_a_close_that_finds_the_queue_drained(loop):
     assert bytes(received[-7:]) == b"TRAILER"
 
 
+def test_a_write_between_a_queued_resume_and_its_delivery_does_not_pause_twice(loop):
+    """pause_writing and resume_writing alternate. asyncio calls
+    resume_writing from the very send that drained the buffer; cadeloop
+    queues it and makes the call a moment later, and a write made in that
+    moment -- by another connection's data_received in the same loop
+    iteration, here -- that filled the queue again was answered with a
+    second pause_writing, after which the queued resume_writing went
+    through. The protocol was then told to carry on with megabytes
+    queued and nothing paused it again until the queue had emptied: a
+    producer that only awaits drain() ran unthrottled. asyncio's own
+    FlowControlMixin and SSLProtocol assert on the second pause.
+
+    Two connections, so the order inside one iteration is fixed: the
+    relay's socket becomes readable first, then the sender's becomes
+    writable."""
+    flow = []
+    made = {}
+
+    class Sender(asyncio.Protocol):
+        def connection_made(self, transport):
+            self.transport = transport
+
+        def pause_writing(self):
+            flow.append("pause")
+
+        def resume_writing(self):
+            flow.append("resume")
+
+    class Relay(asyncio.Protocol):
+        """Answers whatever arrives by writing a great deal to the sender."""
+
+        def data_received(self, data):
+            flow.append("write")
+            made["sender"].write(b"z" * (16 << 20))
+
+    def drain(peer, quiet=0.003):
+        last = time.monotonic()
+        while time.monotonic() - last < quiet:
+            try:
+                chunk = peer.recv(1 << 20)
+            except BlockingIOError:
+                time.sleep(0.0002)
+                continue
+            if not chunk:
+                return
+            last = time.monotonic()
+
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+
+    async def main():
+        addr = listener.getsockname()
+        transport, made["sender"] = (await loop.create_connection(Sender, *addr))[0], None
+        sender_peer, _ = listener.accept()
+        relay_transport, _relay = await loop.create_connection(Relay, *addr)
+        relay_peer, _ = listener.accept()
+        made["sender"] = transport
+        sender_peer.setblocking(False)
+        # Fill the kernel, then a little more: paused, with a small queue
+        # that one send will empty.
+        for _ in range(400):
+            transport.write(b"y" * 100_000)
+            if flow:
+                break
+        assert flow == ["pause"]
+
+        def poke():
+            relay_peer.send(b"go")  # the relay's socket is readable first...
+            drain(sender_peer)  # ...then the sender's is writable again
+
+        loop.call_soon(poke)
+        await asyncio.sleep(0.1)
+        seen = list(flow)
+        still_queued = transport.get_write_buffer_size()
+        # Let it all through.
+        for _ in range(2000):
+            drain(sender_peer, 0.001)
+            await asyncio.sleep(0.001)
+            if transport.get_write_buffer_size() == 0 and flow[-1] == "resume":
+                break
+        transport.abort()
+        relay_transport.abort()
+        sender_peer.close()
+        relay_peer.close()
+        return seen, still_queued
+
+    try:
+        seen, still_queued = loop.run_until_complete(main())
+    finally:
+        listener.close()
+    calls = [e for e in flow if e != "write"]
+    assert all(a != b for a, b in zip(calls, calls[1:], strict=False)), flow
+    # While megabytes were queued behind the relay's write, the sender was
+    # paused -- whether it had been resumed and paused again, or never resumed.
+    assert "write" in seen and still_queued > (1 << 20)
+    assert [e for e in seen if e != "write"][-1] == "pause", seen
+    assert calls[-1] == "resume", flow
+
+
 # --------------------------------------------------------------------- #
 # 17. resolution                                                        #
 # --------------------------------------------------------------------- #
