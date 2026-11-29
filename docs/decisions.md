@@ -1256,3 +1256,79 @@ validated, benchmarked or maintained honestly. So:
 If a Windows release fixes RIO, the gate is what it always was: the full
 test sweep and the benchmarks on real hardware, before `auto` changes.
 
+
+## ADR-47: A resume owed to a protocol is state, not just an event
+asyncio's selector transport calls `resume_writing` from the very send
+that drained its buffer, so nothing can come between the buffer emptying
+and the protocol hearing of it. cadeloop translates completions inside
+its state cell and calls into Python afterwards, so `resume_writing` is a
+queued event, delivered a moment later, and other code runs in that
+moment: callbacks scheduled earlier, and the events queued ahead of it in
+the same iteration. Two bugs came from treating the transport as settled
+during it:
+
+- A `close()` found the queue empty, took the transport for idle and tore
+  it down. The protocol was never resumed, and what it writes on resume
+  was never sent. sslproto writes its `close_notify` exactly there, so a
+  TLS connection closed after a large write to a fast reader ended with a
+  bare FIN.
+- A write that filled the queue again found the transport marked
+  unpaused, called `pause_writing` a second time, and then the queued
+  `resume_writing` went through: the protocol carried on with megabytes
+  queued and was not paused again until the queue had emptied. A producer
+  that only awaits `drain()` had no backpressure.
+
+The transport now records that a resume is owed (`resume_pending`), from
+the moment the event is queued until it is delivered. While it is owed:
+
+- the transport is not idle: a close or half-close that the drain would
+  complete waits for the delivery, and what the protocol writes then goes
+  out ahead of it, as in asyncio;
+- a write that crosses the high-water mark again withdraws the resume
+  instead of pausing twice. The protocol never heard it, so it is still
+  paused, which is the state asyncio ends in too (its sequence is pause,
+  resume, pause; ours is pause);
+- `set_protocol()` drops it, since it was owed to the protocol being
+  replaced, and the event of a replaced protocol cannot use up the resume
+  its successor is waiting for.
+
+Rejected: calling `resume_writing` synchronously from the completion
+path. It would run protocol code inside the state cell, which every
+re-entrant transport call would then have to be handed around (ADR-36);
+the deferral is what keeps the cell simple, and the flag is what it
+costs.
+
+Both bugs were invisible to the differential scenarios, which let the
+loop settle between steps. `tests/stress/contract_stress.py` exists for
+what happens inside one iteration: it holds the loop to the contract
+(pairs, order, nothing after close) under random traffic, with no second
+loop to compare with.
+
+## ADR-48: WebSocket frames are admitted to the inbox, not poured into it
+The inbox of a WebSocket connection is bounded (4 MiB of undelivered
+messages, each at most 1 MiB), and reading stops while it is over
+budget. The budget was checked once per read, after everything in the
+read had become messages. That was sound while a message was no larger
+than the bytes it arrived in. permessage-deflate breaks the assumption by
+three orders of magnitude: a megabyte of one byte value is a kilobyte on
+the wire, so one 48 KiB read held 48 messages of 1 MiB, all inflated on
+the loop's thread before anything was held back.
+
+The parser's output now passes through an admission step
+(`ws_admit`): events enter the inbox in order while it is under budget,
+and what is left of a read waits in `held` as it arrived, compressed
+messages still compressed, until `receive()` has taken enough out. At
+most the budget plus the message that crossed it is ever inflated and
+waiting; what one read can leave in `held` is bounded by the size of the
+read; reading stays paused while anything is held.
+
+Control frames wait in order with the data around them. A ping behind a
+megabyte the application has not taken is answered when that megabyte
+has been taken, which is also when it would have been read off the
+socket had the read been smaller.
+
+Rejected: inflating on delivery (keeping compressed messages in the
+inbox and inflating in `receive()`). It bounds memory the same way but
+moves every failure (bad DEFLATE, too large once inflated, not UTF-8)
+out of the one place that fails a connection and into both paths that
+hand a message to the application.

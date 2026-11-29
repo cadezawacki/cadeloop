@@ -631,7 +631,11 @@ Files are where granian led: 1.51 K requests per second against cadeloop's
 intervals only just separate. Both servers implement the ASGI path-send
 extension, so Starlette hands them the path instead of reading the file
 itself. uvicorn and hypercorn do not, read the file through worker threads,
-and served a quarter to a fifth as many.
+and served a quarter to a fifth as many. granian's lead here is bought with
+more of the machine: its one worker moves file data on threads of its own
+and used 1.5 and 1.8 cores on these two rows, where cadeloop used 1.0 and
+1.2. Per second of CPU, cadeloop served more (2.8 K requests against 2.4 K
+at 64 KiB, 940 against 840 at 1 MiB).
 
 #### With the access log on
 
@@ -719,7 +723,9 @@ CPU), and cadeloop led narrowly: 1.33 K requests per second against
 granian's 1.20 K. Under an ECDSA P-256 key the signature is cheap, what each
 server does around the handshake shows instead, and granian led clearly:
 4.26 K against cadeloop's 2.58 K, at 0.22 ms of CPU per request against
-0.39 ms.
+0.39 ms. That gap is the TLS library more than the server: profiled on this
+test, about two thirds of cadeloop's CPU is inside OpenSSL, which Python's
+`ssl` module hands the handshake to, and granian's TLS is rustls.
 
 #### TLS on the loop's own connections
 
@@ -1269,7 +1275,10 @@ Files up to 256 KiB are read in one piece on the loop thread; larger ones
 are read 1 MiB at a time on a small thread pool of their own, so a file
 that is not in the page cache, or sits on a slow disk, does not stall other
 requests. It works the same over HTTPS and on Windows. Range requests are
-still answered by the framework.
+still answered by the framework. A response with no body (a `HEAD` request,
+a 204, a 304) does not open the file, and a path that is not a regular file
+(a pipe, a device) is refused with an error in your app, as a missing file
+is.
 
 Without a framework, send the message yourself after the response start:
 

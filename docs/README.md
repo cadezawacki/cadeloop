@@ -17,6 +17,20 @@ methodology: [benchmarks.md](benchmarks.md).*
 > items land. Newest first. (A row's commit id is filled in by the next
 > commit — a commit cannot contain its own hash.)
 >
+> **Pre-release pass (on `claude/sleepy-ride-p2rndm`): an independent review of the release diff, then edge cases**
+>
+> | Area | Fix | Commit |
+> |---|---|---|
+> | WS | With `ws_compression`, one read from the network could hold dozens of messages that each inflate to the 1 MiB limit, and the inbox budget was only looked at after the whole read had been inflated: 48 KiB from a client became 30 to 48 MiB held by the server, inflated on the loop's thread, per connection and per read. Frames are now admitted to the inbox one at a time while it has room; the rest of a read waits still compressed (ADR-48). Found by the review | `602ce55` |
+> | Net | A write that refilled the queue between a `resume_writing` being queued and delivered called `pause_writing` a second time, and then the stale resume went through: the protocol carried on with megabytes queued and nothing paused it again until the queue had emptied, so a producer that only awaits `drain()` had no backpressure (and asyncio's streams and TLS layer logged an AssertionError). The owed resume is withdrawn instead (ADR-47). Not new on this branch; a probe hit it in 5 of 30 rounds and the new parity test every time | `46e70a0` |
+> | HTTP | `http.response.pathsend` opened whatever path it was given on the loop's thread. A FIFO nobody writes to blocks in `open()`: one such request stopped the whole server for good. Opened without waiting now, and anything that is not a regular file is refused in the application | `5c11d43` |
+> | HTTP | A pathsend for a response without a body (HEAD, 204, 304) read the whole file from disk and dropped it. The file is not opened. Found by the review | `38cb7c5` |
+> | Compat | 3.12+: asyncio runs the exception handler in the context the failed callback ran in, so it sees what the callback set before raising; cadeloop handed it a copy of the context from when the callback was scheduled. A failed callback's context now goes to its handle. Found by the review | `66cac17` |
+> | Net | With `resolver_threads`, every caller of a shared lookup that failed raised the same exception object, so its traceback named whichever task raised it last and kept that task's frames alive. Each caller gets its own. Found by the review | `0140bf9` |
+> | Tests | `tests/stress/contract_stress.py`: a protocol that misbehaves on purpose against clients that flood, stall and reset, checked against what a loop owes a protocol (pause and resume in pairs, order, nothing after close, nothing in the exception handler) with no second loop to compare with -- for what happens inside one iteration, which the differential scenarios cannot see. Catches the double pause on the build before the fix within ten seconds; plain, stdlib TLS and native TLS | `c44f90b` |
+> | Packaging | The sdist could not be built. Its file list comes from the crates' manifests, and `crates/core/build.rs` compiles the vendored llhttp from `vendor/llhttp`, outside every crate: a source install -- the only route on aarch64, musl or macOS -- stopped at `llhttp.c: No such file or directory`, in every sdist up to 1.1.4. `vendor/llhttp` is now named in `[tool.maturin] include`; CI and the release workflow build a wheel from the sdist, install it and serve a request with it (`tools/smoke_installed.py`) | |
+> | Review | Two review findings needed no change: the 3.12 "caller froze the heap" threshold (2,048 objects) cannot be undercut by a real `gc.freeze()`, which takes over 4,000 objects in a bare interpreter; and behavior that CPython changed in a patch release follows the latest patch of each minor version, which compatibility.md already states | |
+>
 > **Benchmark confidence (on `claude/sleepy-ride-p2rndm`; Linux, [method](benchmarks.md#how-sure-the-numbers-are))**
 >
 > | Area | Fix | Commit |
