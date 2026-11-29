@@ -296,6 +296,22 @@ jobs:
               )
           print(f"sdist {sdists[0]}: all {len(declared)} declared license file(s) present {declared}")
           EOF
+      - name: the sdist must build
+        shell: bash
+        run: |
+          # The file list of the sdist comes from the crates' own manifests
+          # and cannot see what lives outside them. crates/core/build.rs
+          # compiles the vendored llhttp from vendor/llhttp, which was
+          # therefore missing from every sdist up to 1.1.4: a source
+          # install stopped at "llhttp.c: No such file or directory".
+          # Nothing here noticed, because nothing here built from the
+          # sdist. Build a wheel from it, install that, and serve a
+          # request with it, from outside the checkout.
+          pip wheel --no-deps -w "$RUNNER_TEMP/from-sdist" dist/*.tar.gz
+          pip install "$RUNNER_TEMP"/from-sdist/*.whl
+          cp tools/smoke_installed.py "$RUNNER_TEMP/smoke_installed.py"
+          (cd "$RUNNER_TEMP" && python smoke_installed.py)
+          pip uninstall -y cadeloop
       # Built inside the manylinux2014 container (glibc 2.17), not against
       # the runner's own glibc. A plain `maturin build` on ubuntu-latest
       # links 2.39 and gets tagged manylinux_2_39, which pip then refuses
