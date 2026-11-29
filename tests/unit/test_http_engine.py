@@ -1499,6 +1499,37 @@ def test_pathsend_takes_a_path_object_and_answers_head_without_a_body(loop, tmp_
     loop._core.listener_close(lid)
 
 
+@pytest.mark.parametrize("request_line, status", [(b"HEAD", 200), (b"GET", 304), (b"GET", 204)])
+def test_pathsend_does_not_read_the_file_for_a_response_without_a_body(loop, tmp_path, request_line, status):
+    """HEAD, 204 and 304 put no body on the wire. A pathsend for one of
+    them used to read the whole file from disk -- megabyte by megabyte on
+    the file threads -- and then drop every byte. The file is not opened
+    now: this one does not even exist."""
+    raised = []
+
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": status, "headers": [(b"etag", b'"v1"')]})
+        try:
+            await send({"type": "http.response.pathsend", "path": str(tmp_path / "never-opened.bin")})
+        except Exception as exc:  # reported below
+            raised.append(exc)
+
+    lid, port = listen(loop, app)
+
+    async def main():
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write((request_line + b" / HTTP/1.1\r\nhost: x\r\n\r\n") * 2)
+        first = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+        second = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)  # nothing between the two heads
+        writer.close()
+        return first, second
+
+    first, second = loop.run_until_complete(main())
+    loop._core.listener_close(lid)
+    assert raised == []
+    assert first.startswith(b"HTTP/1.1 %d " % status) and second.startswith(b"HTTP/1.1 %d " % status)
+
+
 def test_pathsend_of_a_missing_file_raises_in_the_application(loop, tmp_path):
     seen = []
 

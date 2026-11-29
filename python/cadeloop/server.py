@@ -1274,7 +1274,7 @@ def _file_reader():
     return _send_file_pool
 
 
-async def _send_file(send, path) -> None:
+async def _send_file(send, path, bodyless=False) -> None:
     """Send the file at ``path`` as the response body: what the engine's
     ``send`` does with an ``http.response.pathsend`` message.
 
@@ -1282,7 +1282,13 @@ async def _send_file(send, path) -> None:
     through the same ``send``, so framing, the check against a declared
     content-length, write backpressure and TLS are the ones every body
     gets; each piece is queued by reference, not copied.
+
+    ``bodyless``: the response has no body on the wire (a HEAD request, a
+    204 or a 304), so the file is not read at all.
     """
+    if bodyless:
+        await send({"type": "http.response.body", "body": b""})
+        return
     file = open(path, "rb", buffering=0)  # noqa: ASYNC230 - see _SEND_FILE_INLINE
     reading = None
     try:

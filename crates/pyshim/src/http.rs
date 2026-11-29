@@ -2255,7 +2255,14 @@ fn pathsend(py: Python<'_>, send: &Bound<'_, HttpSend>, message: &Bound<'_, PyDi
         .ok_or_else(|| PyRuntimeError::new_err("http.response.pathsend missing 'path'"))?;
     let helper = SEND_FILE
         .get_or_try_init(py, || py.import("cadeloop.server")?.getattr("_send_file").map(Bound::unbind))?;
-    helper.call1(py, (send, path))
+    // A response that carries no body (HEAD, 204, 304, a 1xx) would have
+    // every byte of the file read from disk and then dropped: the helper
+    // is told, and ends the response without opening it.
+    let this = send.get();
+    let bodyless = this.core.bind(py).get().with_net(|net, _| {
+        net.http_conn_mut(this.tid).is_some_and(|c| c.active_head || c.resp_bodyless || c.resp_empty)
+    })?;
+    helper.call1(py, (send, path, bodyless))
 }
 
 /// Fields RFC 7230 4.1.2 forbids in a trailer section.
