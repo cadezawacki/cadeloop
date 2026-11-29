@@ -103,6 +103,14 @@ build, the other two the distribution's).
   finds the buffer still over the mark. cadeloop keeps the two calls in
   pairs per protocol, which is also what `start_tls()` on a busy transport
   needs (sslproto's `resume_writing()` asserts that it was paused).
+- **A transport that is forgotten without being closed stays open.**
+  asyncio's selector loop stops referring to a transport once it has
+  stopped watching its socket -- reading paused, or the peer's EOF answered
+  with `eof_received()` returning true -- so one the application drops in
+  that state is closed when the collector finds it, with a
+  `ResourceWarning`. The loop here owns every transport until it is
+  closed: 20 connections left that way were 20 descriptors held until
+  `loop.close()`. (A transport still reading is kept by both loops.)
 
 Full requirement-by-requirement map:
 [requirements-traceability.md](requirements-traceability.md).

@@ -744,6 +744,17 @@ def _serve_single(
         # cleanly (uvicorn's order) instead of killing the worker with its
         # resources half built.
         installed_signals = _install_stop_handlers(loop, shutdown, prior_handlers)
+        if worker_id is not None:
+            # A pool worker is not handing the process back to anyone: it
+            # exits when this returns. So what follows the shutdown is
+            # "ignore", not the SIG_DFL it started with. A stop reaches a
+            # worker more than once -- the supervisor forwards it and says
+            # it again before it waits, a group-wide stop adds its own --
+            # and one that landed between the handlers coming off and the
+            # exit killed the worker with its buffered output unflushed
+            # and its logging handlers unclosed.
+            for sig in installed_signals:
+                prior_handlers[sig] = _signal.SIG_IGN
         if unblock_signals:
             # Held since before the fork (see _spawn_worker): one that
             # arrived in between is delivered now, to the handler above.

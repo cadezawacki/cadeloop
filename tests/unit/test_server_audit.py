@@ -677,6 +677,51 @@ def test_s12_worker_output_is_flushed_when_a_worker_exits(tmp_path):
     assert srv.output.count("printed-by") == 4, srv.output
 
 
+# A handler that ships its records somewhere takes a while to close, and
+# logging.shutdown() closes it on a worker's way out.
+SLOW_TO_CLOSE = """
+    import logging, time
+    import cadeloop
+    from auditapp import app, mark
+
+    class SlowToClose(logging.Handler):
+        def emit(self, record):
+            pass
+
+        def close(self):
+            mark("closing")
+            time.sleep(1.0)
+            super().close()
+
+    logging.getLogger().addHandler(SlowToClose())
+    cadeloop.serve(app, port=PORT, workers=2)
+"""
+
+
+@posix_only
+@needs_fork
+def test_a_stop_signal_repeated_while_a_worker_exits_does_not_cost_its_output(tmp_path):
+    """A pool worker put SIGTERM back to SIG_DFL once it had drained, with
+    its buffered output still to flush. A stop reaches a worker more than
+    once: the supervisor forwards the signal and says it again before it
+    waits (up to 50 ms later), and a group-wide stop -- systemd's default
+    KillMode, Ctrl-C at a terminal -- adds its own. One that landed in
+    between killed the worker and everything it had printed: the test
+    above saw 1 line of 4 in 3 of 120 stops of an idle 2-worker pool."""
+    with _Server(tmp_path, code=SLOW_TO_CLOSE, env={"PYTHONUNBUFFERED": ""}) as srv:
+        workers = _wait_all_serving(srv, 2)
+        for _ in range(4):
+            _get(srv.port, "/print")
+        srv.proc.send_signal(signal.SIGTERM)
+        end = time.monotonic() + 20
+        while {int(p.rsplit("-", 1)[1]) for p in glob.glob(str(srv.marks / "closing-*"))} < workers:
+            assert time.monotonic() < end, f"workers {workers} never got as far as closing\n{srv.output}"
+            time.sleep(0.01)
+        os.killpg(srv.proc.pid, signal.SIGTERM)  # both are on their way out
+        assert srv.wait() == 0, srv.output
+    assert srv.output.count("printed-by") == 4, srv.output
+
+
 @posix_only
 @needs_fork
 @needs_proc

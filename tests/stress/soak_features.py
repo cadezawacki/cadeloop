@@ -13,9 +13,10 @@ and connections dropped without warning.
 
 It fails if, between the end of warm-up and the end of the run, either
 process's memory grew by more than --max-growth (and --slack-bytes), if
-the server ends with more descriptors or threads than it had when it was
-warm, if any request failed, if the access log or the tap lost a record,
-or if a connection is still counted after every client has gone.
+the server ends with more descriptors than it had when it was warm, with
+more threads outside its pools (or more native ones), or with a pool over
+its limit, if any request failed, if the access log or the tap lost a
+record, or if a connection is still counted after every client has gone.
 
 Linux and Windows; descriptor counts are checked where /proc has them.
 """
@@ -57,6 +58,15 @@ def prepare(directory: str) -> None:
     with open(os.path.join(directory, "large.bin"), "wb") as f:
         f.write(os.urandom(700 * 1024))  # over it: read in pieces on the file pool
 
+
+# The server's thread pools, as soak_app's /_soak names them, and the most
+# threads each may hold.
+THREAD_POOLS = {
+    "cadeloop-dns_N": 16,  # Config.resolver_threads, serve()'s default
+    "cadeloop-file_N": 4,  # reads large files being sent
+    "cadeloop_N": min(32, (os.cpu_count() or 1) + 4),  # the loop's default executor
+    "AnyIO worker thread": 40,  # anyio's own limit: FileResponse's stat() and reads, sync routes
+}
 
 SERVER = r"""
 import os, ssl, sys
@@ -277,9 +287,31 @@ def main() -> int:
         if final["fds"] > first["fds"]:
             problems.append(f"the server holds more descriptors at rest ({final['fds']}) than under load "
                             f"({first['fds']})")
-    lines.append(f"server threads: {first['threads']} when warm, {final['threads']} at the end")
-    if final["threads"] > first["threads"] + 2:
-        problems.append(f"server threads grew from {first['threads']} to {final['threads']}")
+    # A pool starts a thread when work finds the others busy, and anyio's
+    # leave again after ten idle seconds, so a pool's size wanders (11 to 14
+    # of anyio's over one run): each is held to its own limit, in every
+    # sample. What no pool accounts for may not grow at all.
+    def outside_pools(sample):
+        return sum(n for family, n in sample["thread_families"].items() if family not in THREAD_POOLS)
+
+    sizes = []
+    for family, limit in THREAD_POOLS.items():
+        most = max(s["thread_families"].get(family, 0) for s in [*samples, final])
+        if most:
+            sizes.append(f"{most} of {limit} {family.removesuffix('_N')}")
+        if most > limit:
+            problems.append(f"{most} {family!r} threads at once, in a pool of {limit}")
+    lines.append(f"server threads: {first['threads']} when warm, {final['threads']} at the end; "
+                 f"{outside_pools(final)} outside the pools (at most {', '.join(sizes) or 'none'} in them)")
+    if outside_pools(final) > outside_pools(first):
+        problems.append(f"server threads outside the pools grew from {outside_pools(first)} to "
+                        f"{outside_pools(final)}: {final['thread_families']}")
+    if first.get("os_threads") is not None:
+        # The ones Python did not start: the extension's own.
+        native = [sample["os_threads"] - sample["threads"] for sample in (first, final)]
+        lines[-1] += f"; {native[1]} native"
+        if native[1] > native[0]:
+            problems.append(f"the server's native threads grew from {native[0]} to {native[1]}")
     stats = final["loop"]
     lines.append(f"access log: {logged} lines, {final['tapped']['records']} records through the tap in "
                  f"{final['tapped']['batches']} batches, {stats['access_log_dropped']} dropped")

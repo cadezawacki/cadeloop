@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import ssl
 import sys
 import threading
@@ -129,6 +130,24 @@ async def ws(sock: WebSocket):
         return
 
 
+def _thread_families():
+    """Threads by what started them: a pool's `cadeloop-dns_3` and
+    `cadeloop-dns_7` are one family, counted."""
+    families = {}
+    for thread in threading.enumerate():
+        family = re.sub(r"\d+", "N", thread.name)
+        families[family] = families.get(family, 0) + 1
+    return families
+
+
+def _os_threads():
+    """Every thread of the process, the ones Python did not start too."""
+    try:
+        return len(os.listdir("/proc/self/task"))
+    except OSError:
+        return None
+
+
 @app.get("/_soak")
 async def soak():
     """What the driver samples: this process as it sees itself."""
@@ -143,6 +162,8 @@ async def soak():
         "rss": rss_bytes(),
         "fds": fds,
         "threads": threading.active_count(),
+        "thread_families": _thread_families(),
+        "os_threads": _os_threads(),
         "tapped": TAPPED,
         "gc": watch.snapshot() if watch is not None else None,
         "loop": {k: stats.get(k) for k in (

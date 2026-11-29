@@ -37,9 +37,11 @@ import ssl
 import struct
 import sys
 import zlib
+from unittest import mock
 
 import cadeloop
 import pytest
+from cadeloop import tcp as cadeloop_tcp
 
 SEEDS = int(os.environ.get("CADELOOP_DIFF_SEEDS", "100"))
 ONLY = os.environ.get("CADELOOP_DIFF_SEED")
@@ -899,11 +901,49 @@ def _run_on(kind, sc, tls_ctxs=None):
     asyncio.set_event_loop(loop)
     errors = []
     loop.set_exception_handler(lambda _loop, ctx: errors.append(str(ctx.get("message"))))
+    # asyncio looks the class up in the module each time it wraps a socket.
+    protocol = _SslprotoAsCadeloopRunsIt if kind == "asyncio-adr49" else asyncio.sslproto.SSLProtocol
     try:
-        return loop.run_until_complete(asyncio.wait_for(run_scenario(loop, sc, tls_ctxs), 120))
+        with mock.patch.object(asyncio.sslproto, "SSLProtocol", protocol):
+            return loop.run_until_complete(asyncio.wait_for(run_scenario(loop, sc, tls_ctxs), 120))
     finally:
         asyncio.set_event_loop(None)
         loop.close()
+
+
+class _SslprotoAsCadeloopRunsIt(cadeloop_tcp._SSLProtocol):
+    """asyncio's SSLProtocol with ADR-49's corrections -- the class cadeloop
+    puts on its own transports -- counting the close() calls that found the
+    flush parked: the one situation in which a trace can differ for it."""
+
+    closed_while_parked = 0
+
+    def _start_shutdown(self):
+        if self._flush_parked and self._state == cadeloop_tcp._SSL_STATE.FLUSHING:
+            _SslprotoAsCadeloopRunsIt.closed_while_parked += 1
+        super()._start_shutdown()
+
+
+def _assert_matches_over_tls(kind, sc, tls_ctxs):
+    """cadeloop's trace equals asyncio's -- or, for a script that closes a
+    transport whose reading was paused when the peer's EOF came in, the
+    trace of asyncio with that close() made to work (ADR-49: stock asyncio
+    tells the protocol nothing more, until something aborts the transport).
+
+    The second reference is consulted only after a mismatch, and counts
+    only if its run did close a transport in that state; everything else
+    about the trace still has to be equal, callback for callback.
+    """
+    raw = _run_on(kind, sc, tls_ctxs)
+    ours, theirs = _reconcile(list(raw), _run_on("asyncio", sc, tls_ctxs))
+    reference = "asyncio"
+    if ours != theirs and cadeloop_tcp._STDLIB_SSL_PROTOCOL is cadeloop_tcp._SSLProtocol:
+        _SslprotoAsCadeloopRunsIt.closed_while_parked = 0
+        corrected = _run_on("asyncio-adr49", sc, tls_ctxs)
+        if _SslprotoAsCadeloopRunsIt.closed_while_parked:
+            ours, theirs = _reconcile(list(raw), corrected)
+            reference = "asyncio with ADR-49's close()"
+    assert ours == theirs, f"\n{describe(sc)}\nreference: {reference}\n{_diff(ours, theirs)}"
 
 
 def _diff(a, b):
@@ -946,9 +986,7 @@ def test_tls_scenario_matches_asyncio(seed, tls_contexts):
     """The same scripts over TLS, the peer speaking it through an
     SSLObject it pumps by hand -- so it can also leave without a
     close_notify, or reset mid-record."""
-    sc = generate(seed, tls=True)
-    ours, theirs = _reconcile(_run_on("cadeloop", sc, tls_contexts), _run_on("asyncio", sc, tls_contexts))
-    assert ours == theirs, f"\n{describe(sc)}\n{_diff(ours, theirs)}"
+    _assert_matches_over_tls("cadeloop", generate(seed, tls=True), tls_contexts)
 
 
 @pytest.mark.parametrize("seed", _seeds()[: max(1, len(_seeds()) // 2)])
@@ -957,7 +995,4 @@ def test_native_tls_scenario_matches_asyncio(seed, tls_contexts):
     port of sslproto, `Loop(native_tls=True)`) on cadeloop's side and the
     standard library's still on asyncio's: the port is held to the
     original, callback for callback."""
-    sc = generate(seed, tls=True)
-    ours = _run_on("cadeloop-native-tls", sc, tls_contexts)
-    ours, theirs = _reconcile(ours, _run_on("asyncio", sc, tls_contexts))
-    assert ours == theirs, f"\n{describe(sc)}\n{_diff(ours, theirs)}"
+    _assert_matches_over_tls("cadeloop-native-tls", generate(seed, tls=True), tls_contexts)
