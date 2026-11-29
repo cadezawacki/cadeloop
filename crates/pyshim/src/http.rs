@@ -234,6 +234,11 @@ pub(crate) struct WsConn {
     pub(crate) inbox: std::collections::VecDeque<WsMsg>,
     /// Bytes held by `inbox`, against WS_MAX_INBOX.
     pub(crate) inbox_bytes: usize,
+    /// Frames parsed off the wire and not yet admitted to `inbox`,
+    /// because it was full when they arrived (see `ws_admit`). A
+    /// compressed message waits here still compressed, so what one read
+    /// can leave behind is bounded by the size of the read.
+    pub(crate) held: std::collections::VecDeque<cadeloop_core::ws::WsEvent>,
     /// Reading was stopped because the inbox budget was spent.
     pub(crate) inbox_paused: bool,
     /// App accepted the connection (101 sent).
@@ -3043,7 +3048,6 @@ pub(crate) fn ws_ingest(
     tid: u64,
     data: &[u8],
 ) {
-    use cadeloop_core::ws::{self, WsEvent};
     let Some(conn) = net.http_conn_mut(tid) else { return };
     let Some(wsc) = conn.ws.as_mut() else { return };
     if !wsc.accepted {
@@ -3069,10 +3073,34 @@ pub(crate) fn ws_ingest(
     }
     let mut evs = Vec::new();
     wsc.rx.push(data, &mut evs);
+    wsc.held.extend(evs);
+    ws_admit(py, net, backend, tid);
+}
+
+/// Move what the parser produced into the inbox, in order, for as long as
+/// the inbox has room, then settle whether the connection should be
+/// reading. Called when frames arrive and whenever receive() takes a
+/// message out. In-cell.
+///
+/// The budget is looked at before every message, not once per read. It
+/// used to be checked after a whole read had been turned into messages,
+/// which was sound while a message was no larger than the bytes it came
+/// in. With permessage-deflate it can be a thousand times larger: a read
+/// of 48 KiB held 48 messages of 1 MiB each, all inflated -- on the loop's
+/// thread -- before anything was held back. Now at most the budget plus
+/// the one message that crossed it is ever inflated and waiting, and the
+/// rest of the read waits in `held` as it arrived.
+fn ws_admit(py: Python<'_>, net: &mut NetState, backend: crate::net::Backend<'_>, tid: u64) {
+    use cadeloop_core::ws::{self, WsEvent};
     let mut enqueues: Vec<Vec<u8>> = Vec::new();
     let mut close_after = false;
     let mut wake = false;
-    for ev in evs {
+    loop {
+        let Some(wsc) = net.http_conn_mut(tid).and_then(|c| c.ws.as_mut()) else { break };
+        if wsc.inbox_bytes >= WS_MAX_INBOX {
+            break;
+        }
+        let Some(ev) = wsc.held.pop_front() else { break };
         // A compressed message becomes the message it holds, or the
         // reason the connection fails: too big once inflated (the limit
         // is on what comes out), not DEFLATE, or text that is not UTF-8.
@@ -3091,13 +3119,13 @@ pub(crate) fn ws_ingest(
             other => other,
         };
         let failed = matches!(ev, WsEvent::Fail(..));
-        let Some(conn) = net.http_conn_mut(tid) else { return };
-        let wsc = conn.ws.as_mut().unwrap();
+        let Some(wsc) = net.http_conn_mut(tid).and_then(|c| c.ws.as_mut()) else { break };
         if failed {
             // A failure the parser did not see (a message that would not
             // inflate) leaves it parsing; nothing behind a failed message
             // is to be delivered, from this read or a later one.
             wsc.rx.end();
+            wsc.held.clear();
         }
         match ev {
             WsEvent::Text(s) => {
@@ -3168,10 +3196,11 @@ pub(crate) fn ws_ingest(
     ws_sync_read_pause(py, net, backend, tid);
 }
 
-/// R-087: re-post the recv the inbox budget suppressed, once receive()
-/// has drained it far enough. In-cell.
+/// R-087: receive() took a message out of the inbox. Admit what was held
+/// back for want of room, and re-post the recv the budget suppressed once
+/// it has drained far enough. In-cell.
 pub(crate) fn ws_resume_reading(py: Python<'_>, net: &mut NetState, backend: net::Backend<'_>, tid: u64) {
-    ws_sync_read_pause(py, net, backend, tid);
+    ws_admit(py, net, backend, tid);
 }
 
 /// Decide, from EVERY reason at once, whether this WebSocket should be
@@ -3191,12 +3220,17 @@ pub(crate) fn ws_resume_reading(py: Python<'_>, net: &mut NetState, backend: net
 pub(crate) fn ws_sync_read_pause(py: Python<'_>, net: &mut NetState, backend: net::Backend<'_>, tid: u64) {
     let Some((queued, high, low)) = net::write_pressure(net, tid) else { return };
     let Some(wsc) = net.http_conn_mut(tid).and_then(|c| c.ws.as_mut()) else { return };
-    let want_pause = if wsc.inbox_paused {
-        // Already paused: hold until BOTH pressures have properly eased.
-        wsc.inbox_bytes * 2 >= WS_MAX_INBOX || queued > low
-    } else {
-        wsc.inbox_bytes >= WS_MAX_INBOX || queued > high
-    };
+    // Frames held back for want of room are input not yet dealt with:
+    // nothing more is read while any are. (They are only ever left behind
+    // by a full inbox, so this adds no pause the budget would not ask
+    // for; it keeps the two from being decided apart.)
+    let want_pause = !wsc.held.is_empty()
+        || if wsc.inbox_paused {
+            // Already paused: hold until BOTH pressures have properly eased.
+            wsc.inbox_bytes * 2 >= WS_MAX_INBOX || queued > low
+        } else {
+            wsc.inbox_bytes >= WS_MAX_INBOX || queued > high
+        };
     if want_pause == wsc.inbox_paused {
         return;
     }
@@ -3356,6 +3390,7 @@ pub(crate) fn pump_requests(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64)
                             rx: cadeloop_core::ws::WsRx::new(WS_MAX_MESSAGE),
                             inbox: std::collections::VecDeque::new(),
                             inbox_bytes: 0,
+                            held: std::collections::VecDeque::new(),
                             inbox_paused: false,
                             accepted: false,
                             closing: false,

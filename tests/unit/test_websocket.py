@@ -1445,6 +1445,74 @@ def test_a_bad_compressed_message_fails_the_connection(loop, make, code):
     loop._core.listener_close(lid)
 
 
+def _rss_bytes():
+    """Resident memory of this process, where /proc says (Linux)."""
+    try:
+        with open("/proc/self/statm") as f:
+            return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def test_compressed_messages_are_inflated_only_as_fast_as_the_app_takes_them(loop):
+    """A megabyte of one byte value deflates to about a kilobyte, so a
+    single read from the network can hold dozens of messages that each
+    inflate to the 1 MiB limit. The inbox budget (4 MiB of undelivered
+    messages) used to be looked at once per read, after every message in
+    it had been inflated: 48 KiB from the client became 48 MiB in the
+    server before anything was held back, with the loop's thread busy
+    inflating all the while -- per connection, and again for every read
+    the client could get in. Messages are now inflated only while the
+    inbox has room; the rest of a read waits, still compressed, and is
+    admitted as the application takes what is ahead of it. Nothing is
+    lost or reordered by the wait."""
+    loop._core.set_ws_compression(True)
+    count, size = 48, 1 << 20
+    go = asyncio.Event()
+    took = []
+
+    async def app(scope, receive, send):
+        assert (await receive())["type"] == "websocket.connect"
+        await send({"type": "websocket.accept"})
+        await go.wait()  # a slow application: nothing is taken while the client sends
+        while True:
+            message = await receive()
+            if message["type"] != "websocket.receive":
+                break
+            data = message["bytes"]
+            took.append((len(data), data[0], data[-1]))
+
+    lid, port = listen(loop, app)
+    grown = []
+
+    async def main():
+        reader, writer, _key, head = await handshake(port, extra=OFFER)
+        assert ACCEPTED in head.lower(), head
+        frames = [_rsv1(client_frame(0x2, _deflate(bytes([i]) * size))) for i in range(count)]
+        assert max(map(len, frames)) < 1400, "a megabyte of one value is about a kilobyte on the wire"
+        await asyncio.sleep(0.05)
+        before = _rss_bytes()
+        writer.write(b"".join(frames))
+        await writer.drain()
+        await asyncio.sleep(0.5)  # the server has read all of it, or all it is going to
+        if before is not None:
+            grown.append(_rss_bytes() - before)
+        go.set()
+        for _ in range(500):
+            if len(took) == count:
+                break
+            await asyncio.sleep(0.01)
+        writer.write(client_frame(0x8, struct.pack(">H", 1000)))
+        await asyncio.wait_for(_read_until_close(reader), 5)
+        writer.close()
+
+    loop.run_until_complete(main())
+    loop._core.listener_close(lid)
+    assert took == [(size, i, i) for i in range(count)]
+    # 4 MiB of budget and the message that crossed it, not all 48.
+    assert not grown or grown[0] < 12 * size, f"{grown[0] / size:.0f} MiB held for {count} KiB received"
+
+
 def test_the_websockets_library_negotiates_and_exchanges_compressed_messages(loop):
     """A real client, which offers permessage-deflate by default and
     compresses everything it sends."""
