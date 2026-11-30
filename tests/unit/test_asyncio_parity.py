@@ -1555,11 +1555,21 @@ async def _connect_pinned(loop, factory, listener):
     return await loop.create_connection(factory, sock=sock)
 
 
+# Windows takes one write of any size at once, whatever the buffers are set
+# to and however little the peer reads (8 MiB of 8 MiB in CI); only a second
+# write waits. And which of two connections a loop iteration serves first
+# is not the test's to arrange there. The two tests below build their
+# moment out of exactly those things -- asyncio's own loop fails them on
+# Windows as well -- and what they hold is logic every platform shares.
+needs_a_socket_that_fills = pytest.mark.skipif(
+    sys.platform == "win32", reason="one write of any size is taken at once on Windows"
+)
+
+
 async def _socket_takes(loop, listener):
     """How many bytes of one write a connection to `listener` takes at once
     while its peer reads nothing: what fits in the two pinned buffers,
-    which each system counts in its own way. Zero where the system holds
-    a write as one pending operation instead (Windows)."""
+    which each system counts in its own way."""
     transport, _ = await _connect_pinned(loop, asyncio.Protocol, listener)
     peer, _ = listener.accept()
     size = 8 << 20
@@ -1570,6 +1580,7 @@ async def _socket_takes(loop, listener):
     return taken
 
 
+@needs_a_socket_that_fills
 def test_resume_writing_comes_before_a_close_that_finds_the_queue_drained(loop):
     """What sslproto's shutdown does under backpressure, without TLS: a
     write large enough to pause the protocol, close() one callback later,
@@ -1629,7 +1640,7 @@ def test_resume_writing_comes_before_a_close_that_finds_the_queue_drained(loop):
         # the peer has read. (Several small writes would leave several
         # sends, and close() would find the last of them still queued.)
         taken = await _socket_takes(loop, listener)
-        size = taken + max(taken // 2, 100_000) if taken else 1 << 20
+        size = taken + max(taken // 2, 100_000)
         transport, proto = await _connect_pinned(loop, Sender, listener)
         peer, _ = listener.accept()
         peer.setblocking(False)
@@ -1654,6 +1665,7 @@ def test_resume_writing_comes_before_a_close_that_finds_the_queue_drained(loop):
     assert bytes(received[-7:]) == b"TRAILER"
 
 
+@needs_a_socket_that_fills
 def test_a_write_between_a_queued_resume_and_its_delivery_does_not_pause_twice(loop):
     """pause_writing and resume_writing alternate. asyncio calls
     resume_writing from the very send that drained the buffer; cadeloop
@@ -2199,6 +2211,125 @@ def test_datagram_connection_lost_runs_in_call_soon_order(loop):
 # --------------------------------------------------------------------- #
 
 
+def _stream_through_pauses(loop, seed, total=400_000):
+    """Read `total` random bytes from a peer while reading is paused and
+    resumed at every point of an iteration -- inside data_received,
+    between iterations, from timers -- and while other transports are
+    closed with output still to send, which makes the loop apply whatever
+    I/O has finished in the middle of a callback. Returns (sent, received)."""
+    import random
+    import threading
+
+    rng = random.Random(seed)
+    payload = os.urandom(total)
+    got = bytearray()
+    state = {"x": None, "done": False}
+    spare = []
+
+    def act():
+        x = state["x"]
+        r = rng.random()
+        if r < 0.30:
+            x.pause_reading()
+        elif r < 0.60:
+            x.resume_reading()
+        elif r < 0.70:
+            x.resume_reading()
+            x.pause_reading()
+        elif r < 0.80:
+            x.pause_reading()
+            x.resume_reading()
+        elif r < 0.95 and spare:
+            other = spare.pop()
+            other.write(b"x")
+            other.close()
+
+    class Reader(asyncio.Protocol):
+        def data_received(self, data):
+            got.extend(data)
+            if rng.random() < 0.5:
+                act()
+
+    def between_iterations():
+        if not state["done"]:
+            if rng.random() < 0.5:
+                act()
+            loop.call_soon(between_iterations)
+
+    def from_a_timer():
+        if not state["done"]:
+            act()
+            loop.call_later(rng.uniform(0, 0.002), from_a_timer)
+
+    def feed(sock):
+        sizes = random.Random(seed + 1)
+        view, sent = memoryview(payload), 0
+        try:
+            while sent < total:
+                n = sizes.choice([1, 100, 4096, 5000, 16384, 20000, 65536, 100_000])
+                sock.sendall(view[sent : sent + n])
+                sent += n
+        except OSError:
+            pass  # the test gave up and closed the socket
+
+    async def main():
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(8)
+        ends = []
+        for _ in range(60):
+            ours, theirs = socket.socketpair()
+            transport, _ = await loop.create_connection(asyncio.Protocol, sock=ours)
+            spare.append(transport)
+            ends.append(theirs)
+        x, _ = await loop.create_connection(Reader, *listener.getsockname())
+        state["x"] = x
+        peer, _ = listener.accept()
+        feeder = threading.Thread(target=feed, args=(peer,), daemon=True)
+        feeder.start()
+        loop.call_soon(between_iterations)
+        loop.call_soon(from_a_timer)
+        try:
+            deadline = loop.time() + 30
+            while len(got) < total and loop.time() < deadline:
+                if not feeder.is_alive():
+                    x.resume_reading()  # everything is sent: only a pause can be holding it
+                await asyncio.sleep(0.002)
+        finally:
+            state["done"] = True
+            x.abort()
+            peer.close()
+            listener.close()
+            for transport in spare:
+                transport.abort()
+            for end in ends:
+                end.close()
+            await asyncio.sleep(0.01)
+        feeder.join(5)
+
+    loop.run_until_complete(main())
+    return payload, bytes(got)
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_a_stream_read_through_pauses_arrives_in_order(loop, seed):
+    """Bytes held by a pause, and bytes already on their way to the
+    protocol when it paused, were kept in two places and joined in the
+    order the loop happened to reach them. A read that completed during
+    the pause went into the held bytes at once; a read taken off the socket
+    before the pause joined them when its turn to be delivered came --
+    behind it. resume_reading() then put the held bytes at the back of the
+    queue, behind reads that followed them. The protocol was handed every
+    byte, in the wrong order: 16 of 30 of these streams on Linux, and on
+    Windows -- where every large write applies the receives that finished
+    meanwhile -- each 5 MiB TLS echo, which ended in "bad record mac"."""
+    sent, received = _stream_through_pauses(loop, seed)
+    assert len(received) == len(sent), f"{len(received)} of {len(sent)} bytes arrived"
+    if received != sent:
+        first = next(i for i, (a, b) in enumerate(zip(received, sent, strict=True)) if a != b)
+        raise AssertionError(f"the stream is out of order from byte {first} of {len(sent)}")
+
+
 async def _peer_reads(loop, on_data):
     """Run `on_data(transport)` in a server's data_received; return what
     the peer reads until EOF."""
@@ -2237,7 +2368,11 @@ def test_write_then_abort_delivers_the_write(loop):
 
     async def main():
         assert await _peer_reads(loop, write_abort) == b"reply"
-        assert await _peer_reads(loop, writelines_abort) == b"ab"
+        # asyncio's selector transport sends a list with sendmsg(); where
+        # there is none (Windows) it sends the first piece and buffers the
+        # rest, which abort() then throws away: b"a" on 3.13 in CI.
+        stock_on_windows = sys.platform == "win32" and not isinstance(loop, cadeloop.Loop)
+        assert await _peer_reads(loop, writelines_abort) in ((b"a", b"ab") if stock_on_windows else (b"ab",))
 
         got = bytearray()
         lost = loop.create_future()

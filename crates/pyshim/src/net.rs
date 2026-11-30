@@ -865,11 +865,20 @@ pub(crate) enum NetEvent {
     TlsFlush {
         tid: u64,
     },
-    /// The bytes a paused transport held (`paused_recv`), delivered by
-    /// `resume_reading`: an owned copy, with no pool slot of its own.
+    /// A read that completed while its transport was paused: an owned
+    /// copy, with no pool slot of its own. Queued like any other read, so
+    /// that it keeps its place behind the ones already on their way to the
+    /// protocol; when its turn comes it joins the held bytes
+    /// (`paused_recv`), or is delivered if reading has resumed by then.
     HeldData {
         tid: u64,
         data: Vec<u8>,
+    },
+    /// `resume_reading()` on a transport holding bytes from its pause: they
+    /// are delivered when this is dispatched -- or ahead of whichever read
+    /// of the transport is dispatched first, if one was queued before it.
+    Resumed {
+        tid: u64,
     },
     /// A protocol transport's receive could not be re-posted (the peer
     /// reset it, typically): torn down when dispatched, so the data and
@@ -2963,12 +2972,17 @@ fn on_recv_done(
         // resume_reading. (Cancelling instead would race the completion
         // and the slot reuse, and on Windows the bytes have already left
         // the kernel buffer, so they would simply be lost.)
+        //
+        // Held when its turn comes, not here. Reads translated before the
+        // pause may still be queued for dispatch (several, where a write's
+        // settle translated receives the backend had finished inline),
+        // and they join the held bytes as they are dispatched: appended
+        // here, this later read went in ahead of them. Every 5 MiB TLS
+        // echo on Windows ended in "bad record mac" for it, and a plain
+        // protocol was simply handed its stream out of order.
         let ptr = net.buffers.slot_ptr(slot);
         let data = unsafe { std::slice::from_raw_parts(ptr, bytes as usize) };
-        match &mut entry.paused_recv {
-            Some(held) => held.extend_from_slice(data),
-            None => entry.paused_recv = Some(data.to_vec()),
-        }
+        net.events.push(NetEvent::HeldData { tid, data: data.to_vec() });
         entry.recv_slot = None;
         net.buffers.release(slot);
         return;
@@ -3122,8 +3136,12 @@ fn flush_paused_recv(net: &mut NetState, tid: u64) -> bool {
         return false;
     }
     let eof = std::mem::take(&mut entry.paused_eof);
-    if let Some(data) = entry.paused_recv.take() {
-        net.events.push(NetEvent::HeldData { tid, data });
+    if entry.paused_recv.is_some() {
+        // They stay where they are until this is dispatched: a read of
+        // this transport queued ahead of it takes them along (see
+        // `route_inbound`), where an event carrying them from here would
+        // have been delivered after that read.
+        net.events.push(NetEvent::Resumed { tid });
     }
     if eof {
         net.events.push(NetEvent::Eof { tid });
@@ -3360,29 +3378,52 @@ enum Inbound {
 }
 
 /// Route `len` bytes at `src` that arrived on `tid` (in-cell; copies them
-/// only to hold them).
-fn route_inbound(py: Python<'_>, net: &mut NetState, tid: u64, src: *const u8, len: usize) -> Inbound {
-    let Some(entry) = net.transports.get_mut(&tid) else { return Inbound::Discard };
+/// only to hold them). `len` may be zero: a `Resumed`, which brings
+/// nothing of its own.
+///
+/// The second value, when there is one, is what to deliver in their
+/// place: the bytes a pause held -- earlier in the stream -- with these
+/// behind them. That is how held bytes leave: at the first dispatch for
+/// the transport after reading resumed, whichever event that is, so
+/// nothing that was queued while they were held can overtake them.
+fn route_inbound(
+    py: Python<'_>,
+    net: &mut NetState,
+    tid: u64,
+    src: *const u8,
+    len: usize,
+) -> (Inbound, Option<Vec<u8>>) {
+    let Some(entry) = net.transports.get_mut(&tid) else { return (Inbound::Discard, None) };
     if entry.conn_lost || entry.closing {
-        return Inbound::Discard;
+        return (Inbound::Discard, None);
     }
-    let ProtoKind::Py(p) = &entry.proto else { return Inbound::Discard };
+    let ProtoKind::Py(p) = &entry.proto else { return (Inbound::Discard, None) };
+    // SAFETY: the caller's event owns the bytes for this call.
+    let data: &[u8] = if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(src, len) } };
     if entry.reading_paused {
-        // SAFETY: the caller's event owns the bytes for this call.
-        let data = unsafe { std::slice::from_raw_parts(src, len) };
-        match &mut entry.paused_recv {
-            Some(held) => held.extend_from_slice(data),
-            None => entry.paused_recv = Some(data.to_vec()),
+        if !data.is_empty() {
+            match &mut entry.paused_recv {
+                Some(held) => held.extend_from_slice(data),
+                None => entry.paused_recv = Some(data.to_vec()),
+            }
         }
-        return Inbound::Held;
+        return (Inbound::Held, None);
     }
-    match (&p.data_received, &p.get_buffer, &p.buffer_updated) {
+    let to = match (&p.data_received, &p.get_buffer, &p.buffer_updated) {
         (Some(data_received), _, _) => Inbound::Plain(data_received.clone_ref(py)),
         (None, Some(get_buffer), Some(buffer_updated)) => {
             Inbound::Buffered(get_buffer.clone_ref(py), buffer_updated.clone_ref(py))
         }
-        _ => Inbound::Discard,
+        _ => return (Inbound::Discard, None),
+    };
+    let rejoined = entry.paused_recv.take().map(|mut held| {
+        held.extend_from_slice(data);
+        held
+    });
+    if rejoined.is_none() && data.is_empty() {
+        return (Inbound::Discard, None);
     }
+    (to, rejoined)
 }
 
 /// Hand routed bytes to the protocol: `payload` when they are already a
@@ -3429,21 +3470,25 @@ fn deliver_inbound(
 /// the read, which can then give the slot back at once, before the
 /// protocol runs.
 fn deliver_slot(py: Python<'_>, core: &CoreLoop, tid: u64, slot: SlotId, len: usize) -> PyResult<()> {
-    let (route, src, payload) = core.with_net(|net, _| {
+    let (route, src, payload, rejoined) = core.with_net(|net, _| {
         let src = net.buffers.slot_ptr(slot).cast_const();
-        let route = route_inbound(py, net, tid, src, len);
-        let payload = matches!(route, Inbound::Plain(_)).then(|| {
+        let (route, rejoined) = route_inbound(py, net, tid, src, len);
+        let payload = (rejoined.is_none() && matches!(route, Inbound::Plain(_))).then(|| {
             // SAFETY: `src` is the slot's `len` received bytes;
             // bytes objects are not GC-tracked, so allocating
             // one in the cell runs no Python.
             let obj = unsafe { ffi::PyBytes_FromStringAndSize(src.cast(), len as ffi::Py_ssize_t) };
             unsafe { Bound::from_owned_ptr_or_err(py, obj) }.map(Bound::unbind)
         });
-        if !matches!(route, Inbound::Buffered(..)) {
+        // (rejoined: the slot's bytes were copied in behind the held ones)
+        if rejoined.is_some() || !matches!(route, Inbound::Buffered(..)) {
             net.buffers.release(slot);
         }
-        (route, src, payload)
+        (route, src, payload, rejoined)
     })?;
+    if let Some(all) = rejoined {
+        return deliver_inbound(py, core, tid, route, None, all.as_ptr(), all.len());
+    }
     match (payload, &route) {
         (Some(payload), _) => {
             // No memory for the bytes object: fatal for this connection, as
@@ -3524,12 +3569,24 @@ fn dispatch_one_event(py: Python<'_>, slf: &Bound<'_, CoreLoop>, event: NetEvent
                         ffi::PyBytes_Size(payload.as_ptr()) as usize,
                     )
                 };
-                let route = core.with_net(|net, _| route_inbound(py, net, tid, src, len))?;
-                deliver_inbound(py, core, tid, route, Some(&payload), src, len)?;
+                let (route, rejoined) = core.with_net(|net, _| route_inbound(py, net, tid, src, len))?;
+                match rejoined {
+                    Some(all) => deliver_inbound(py, core, tid, route, None, all.as_ptr(), all.len())?,
+                    None => deliver_inbound(py, core, tid, route, Some(&payload), src, len)?,
+                }
             }
             NetEvent::HeldData { tid, data } => {
-                let route = core.with_net(|net, _| route_inbound(py, net, tid, data.as_ptr(), data.len()))?;
+                let (route, rejoined) =
+                    core.with_net(|net, _| route_inbound(py, net, tid, data.as_ptr(), data.len()))?;
+                let data = rejoined.unwrap_or(data);
                 deliver_inbound(py, core, tid, route, None, data.as_ptr(), data.len())?;
+            }
+            NetEvent::Resumed { tid } => {
+                let (route, held) =
+                    core.with_net(|net, _| route_inbound(py, net, tid, std::ptr::null(), 0))?;
+                if let Some(held) = held {
+                    deliver_inbound(py, core, tid, route, None, held.as_ptr(), held.len())?;
+                }
             }
             NetEvent::RecvFailed { tid, os_error } => {
                 // A no-op if the callbacks that took its data aborted it;

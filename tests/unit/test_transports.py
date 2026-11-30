@@ -2086,6 +2086,63 @@ def test_get_extra_info_socket_is_live_and_non_owning(loop):
     loop.run_until_complete(main())
 
 
+def test_a_read_taken_before_a_pause_stays_ahead_of_one_held_during_it(loop):
+    """The smallest case of test_a_stream_read_through_pauses_arrives_in_order.
+    The peer's bytes are in the socket; the loop takes the first 4 KiB,
+    queues it for the protocol and reads the next 16 KiB straight away.
+    Before the 4 KiB is delivered a callback pauses reading, and another
+    transport's write applies the read that has just finished: paused, so
+    it was put with the held bytes -- and the 4 KiB joined them a moment
+    later, behind it."""
+    payload = os.urandom(4096 + 16384 + 8000)
+    received = bytearray()
+
+    class Reader(asyncio.Protocol):
+        def data_received(self, data):
+            received.extend(data)
+
+    async def main():
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(4)
+        addr = listener.getsockname()
+        x, _ = await loop.create_connection(Reader, *addr)
+        peer, _ = listener.accept()
+        z, _ = await loop.create_connection(asyncio.Protocol, *addr)
+        stalled, _ = listener.accept()  # reads nothing
+        await asyncio.sleep(0.02)
+        taken = loop.stats()["bytes_received"]
+
+        def once_the_first_read_is_in():
+            # Run before the iteration's I/O callbacks: the loop counts a
+            # read when it takes it off the socket, ahead of delivering it.
+            if loop.stats()["bytes_received"] == taken:
+                loop.call_soon(once_the_first_read_is_in)
+                return
+            x.pause_reading()
+            z.write(b"\0" * (16 << 20))  # more than the socket takes
+
+        def go():
+            peer.sendall(payload)
+            loop.call_soon(once_the_first_read_is_in)
+
+        loop.call_soon(go)
+        await asyncio.sleep(0.1)
+        assert not received, "reading was paused before anything was delivered"
+        x.resume_reading()
+        deadline = loop.time() + 5
+        while len(received) < len(payload) and loop.time() < deadline:
+            await asyncio.sleep(0.005)
+        for transport in (x, z):
+            transport.abort()
+        for sock in (peer, stalled, listener):
+            sock.close()
+        await asyncio.sleep(0.01)
+
+    loop.run_until_complete(main())
+    assert bytes(received) == payload
+
+
 def test_ipv6_addresses_keep_flowinfo_and_scope_id(loop):
     """Python represents an IPv6 address as (host, port, flowinfo,
     scope_id). Flattening it to two elements loses the interface scope,
@@ -2096,7 +2153,12 @@ def test_ipv6_addresses_keep_flowinfo_and_scope_id(loop):
         pass
 
     async def main():
-        server = await asyncio.start_server(lambda r, w: None, "::1", 0)
+        # The callback closes its side. One that keeps the writer open and
+        # forgets it leaves the connection to the interpreter: 3.11's
+        # wait_closed() does not wait for it and 3.13 drops the writer at
+        # once, but on 3.12 the protocol holds the writer and
+        # wait_closed() waits for good -- on asyncio's own loop as well.
+        server = await asyncio.start_server(lambda r, w: w.close(), "::1", 0)
         try:
             addr = server.sockets[0].getsockname()
             transport, _ = await loop.create_connection(P, "::1", addr[1])

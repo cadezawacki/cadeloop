@@ -66,6 +66,21 @@ loop312 = _fixture(asyncio_from=(3, 12))
 loop313 = _fixture(asyncio_from=(3, 13))
 
 
+async def _fill(transport):
+    """Write until output stays queued. The first write the kernel does
+    not take whole is not that moment everywhere: a receiving side that is
+    still growing its buffer absorbs the rest a few milliseconds later
+    (Windows Server 2022 in CI), and the transport has nothing left to
+    hold back."""
+    for _ in range(64):
+        while transport.get_write_buffer_size() == 0:
+            transport.write(b"x" * (1 << 20))
+        await asyncio.sleep(0.05)
+        if transport.get_write_buffer_size():
+            return
+    raise AssertionError("the peer's socket never filled")
+
+
 async def _server_with_clients(lp, n=2, **kwargs):
     accepted = []
 
@@ -399,8 +414,7 @@ def test_server_abort_clients_drops_what_was_buffered(loop313):
         for c in clients:
             c.pause_reading()
         for a in accepted:
-            while a.transport.get_write_buffer_size() == 0:
-                a.transport.write(b"x" * (1 << 20))
+            await _fill(a.transport)
         server.close()
         server.close_clients()  # has output to flush first: not lost yet
         await asyncio.sleep(0.05)

@@ -1410,3 +1410,74 @@ Rejected:
 
 The stress script now closes without resuming, too, so the count of
 connections never told their client had gone covers this.
+
+## ADR-50: Reads reach a protocol in the order they left the socket, whatever pauses in between
+A stream transport's inbound bytes were kept in two places. A read the
+loop had taken off the socket was an event, queued for the protocol and
+routed when dispatched (ADR-32): delivered, or -- if reading had been
+paused meanwhile -- added to the transport's held bytes. A read that
+completed while the transport was already paused never became an event;
+it was added to the held bytes at once. And `resume_reading()` turned the
+held bytes into an event at the back of the queue.
+
+Three places, then, where order was whatever the loop's phases made it:
+
+- A read queued before the pause, and a later read completing during it:
+  the later one was held first, the queued one joined it when dispatched
+  -- behind it.
+- `resume_reading()` with reads still queued: those were delivered, and
+  the held bytes -- earlier in the stream -- after them.
+- `resume_reading()` and `pause_reading()` again before the flush was
+  dispatched: the next read was held ahead of the flush it followed.
+
+Each needs a read applied between another read's translation and its
+dispatch. A tick translates before it dispatches, so on its own that does
+not happen; but a write that leaves its transport over the high-water
+mark, and a `close()` with output still corked, apply whatever I/O the
+backend has finished in user space (`settle_inline`), in the
+middle of a callback, and a receive re-posted with data already waiting
+is such I/O. On Linux only reads under 32 KiB are re-posted at
+translation, and a full read after them; on Windows every read is, and
+every write over the mark settles (IOCP has no `take_staged_op`).
+
+- Linux: a protocol that pauses and resumes from more than one kind of
+  callback while other transports close with output pending was handed
+  16 of 30 1.5 MB streams with every byte present and out of order. The
+  smallest case is one pause between a 4 KiB read being taken and its
+  delivery.
+- Windows: the first time this branch ran there, every 5 MiB TLS echo
+  ended in `DECRYPTION_FAILED_OR_BAD_RECORD_MAC`, at the same byte in
+  every job. TLS is what notices; a plain protocol is handed the stream
+  out of order and nothing says so.
+
+Both pieces are in 1.1.4.
+
+**Decision.** One order: the event queue's. A read that completes while
+its transport is paused is queued like any other (`HeldData`) and joins
+the held bytes when its turn comes -- or is delivered, if reading has
+resumed by then. `resume_reading()` leaves the held bytes where they are
+and queues a marker (`Resumed`). Whichever event of that transport is
+dispatched next, once reading is on, delivers the held bytes first, with
+its own bytes behind them in the same call; if that is the marker, it
+delivers them alone. At every moment, what has been delivered, then the
+held bytes, then the queued events in order, is the stream.
+
+**Rejected.**
+- Keeping receives out of `settle_inline`. It removes the trigger, not
+  the two-places design: the resume-then-pause case needs no settle, and
+  the next thing to translate early would bring it all back. On Windows
+  it also puts back the pause and resume around every large write that
+  the kernel took whole, which the settle is there to prevent.
+- A count of queued reads per transport, holding directly only at zero.
+  It keeps the fast path and needs the count to be right on every path
+  that drops an event; a paused read costs one event either way.
+- Delivering the held bytes and the event's own as two calls. A
+  KeyboardInterrupt in the first would lose the second's bytes for a loop
+  that is run again; one call has no such moment.
+
+Two tests hold it for all three loops and both TLS modes: the smallest
+case, and eight seeded streams read through pauses made at every point
+of an iteration. Run with every read re-posted at translation on Linux
+(a temporary switch, not in the tree), 60 of 60 streams arrived intact
+and the transport, TLS, parity, generated-scenario and stress suites
+passed.
