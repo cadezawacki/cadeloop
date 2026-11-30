@@ -338,6 +338,50 @@ def test_close_reports_a_send_failure_before_connection_lost(loop, when):
     assert _oversized_send(loop, then) == ["close", "error", "lost"]
 
 
+def test_a_port_unreachable_report_waiting_on_the_socket_does_not_stop_the_endpoint(loop):
+    """A UDP socket that sent to a port nobody listens on is told so by
+    its next receive on Windows: WSARecvFrom fails at once with
+    WSAECONNRESET. cadeloop makes that first receive when the socket
+    becomes an endpoint, and raised the error out of
+    create_datagram_endpoint(sock=...). It is a report about one datagram:
+    error_received, and the endpoint goes on receiving. (CPython's test for gh-127057, which only 3.13's
+    suite carries; other systems report nothing on an unconnected socket.)"""
+    received = loop.create_future()
+    errors = []
+
+    class Protocol(asyncio.DatagramProtocol):
+        def error_received(self, exc):
+            errors.append(exc)
+
+        def datagram_received(self, data, addr):
+            if not received.done():
+                received.set_result(data)
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setblocking(False)
+    sock.bind(("127.0.0.1", 0))
+    nobody = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    nobody.bind(("127.0.0.1", 0))
+    dead = nobody.getsockname()
+    nobody.close()
+    sock.sendto(b"x", dead)  # before the socket is an endpoint: the report is waiting for it
+
+    async def main():
+        transport, _ = await loop.create_datagram_endpoint(Protocol, sock=sock)
+        try:
+            transport.sendto(b"ping", sock.getsockname())
+            assert await asyncio.wait_for(received, 10) == b"ping"
+        finally:
+            transport.close()
+        await asyncio.sleep(0.01)
+
+    loop.run_until_complete(main())
+    if sys.platform == "win32":
+        assert [type(e) for e in errors] == [ConnectionResetError]
+    else:
+        assert errors == []
+
+
 def test_datagram_write_buffer_size_is_reported(loop):
     """R-058: payloads are copied into the engine, but they still sit in
     its send queue behind the one in-flight datagram. Reporting zero made

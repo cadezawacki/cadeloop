@@ -1752,7 +1752,7 @@ pub(crate) fn udp_wire(
             conn_lost: false,
         },
     );
-    if let Err(e) = dgram_post_recv(net, backend, did) {
+    if let Err(e) = dgram_rearm(net, backend, did) {
         // The socket is registered and the endpoint is in the map, but no
         // id reaches the caller -- so nothing could ever close it. Roll the
         // whole thing back before reporting the failure.
@@ -1804,6 +1804,56 @@ fn dgram_post_recv(net: &mut NetState, backend: Backend<'_>, did: u64) -> io::Re
     }
 }
 
+/// How many failed receives in a row `dgram_rearm` reports before it
+/// leaves the rest to the next tick: each uses up one report, and a socket
+/// that has sent to many dead ports has that many waiting.
+const DGRAM_REPORTS_PER_REARM: usize = 64;
+
+/// Is this receive failure news about a datagram the socket SENT -- an
+/// ICMP "unreachable" or "time exceeded" coming back -- rather than about
+/// the socket itself? Windows hands such a report to the next WSARecvFrom,
+/// which fails with it at once; other systems deliver it as a completion.
+fn dgram_error_is_a_report(e: &io::Error) -> bool {
+    use io::ErrorKind as K;
+    #[cfg(windows)]
+    if e.raw_os_error() == Some(10052) {
+        return true; // WSAENETRESET: for a datagram socket, TTL expired in transit
+    }
+    matches!(
+        e.kind(),
+        K::ConnectionReset
+            | K::ConnectionRefused
+            | K::ConnectionAborted
+            | K::HostUnreachable
+            | K::NetworkUnreachable
+    )
+}
+
+/// Post the endpoint's receive (`dgram_post_recv`), telling the protocol
+/// about each report that comes back instead of a receive in flight and
+/// posting again: `error_received`, and the endpoint goes on receiving,
+/// as it does when the same report arrives as a completion.
+///
+/// A socket that had sent to a closed port before it was made an endpoint
+/// could not become one -- `create_datagram_endpoint(sock=...)` raised
+/// ConnectionResetError on Windows -- and one that met the report later
+/// went deaf until the next tick re-armed it, with the protocol never
+/// told (CPython's own test for gh-127057, on its first run here).
+fn dgram_rearm(net: &mut NetState, backend: Backend<'_>, did: u64) -> io::Result<()> {
+    let mut last = None;
+    for _ in 0..DGRAM_REPORTS_PER_REARM {
+        match dgram_post_recv(net, backend, did) {
+            Err(e) if dgram_error_is_a_report(&e) => {
+                let err = e.raw_os_error().unwrap_or(0) as u32;
+                net.events.push(NetEvent::DgramError { did, err, callback: None });
+                last = Some(e);
+            }
+            other => return other,
+        }
+    }
+    Err(last.unwrap_or_else(|| io::ErrorKind::ConnectionReset.into()))
+}
+
 fn on_dgram_recv_done(
     py: Python<'_>,
     net: &mut NetState,
@@ -1835,7 +1885,7 @@ fn on_dgram_recv_done(
     } else {
         return; // cancelled: teardown owns the endpoint
     }
-    if dgram_post_recv(net, backend, did).is_err() {
+    if dgram_rearm(net, backend, did).is_err() {
         // Transient (descriptor or kernel-resource exhaustion). With no
         // recv outstanding no completion can ever retry this, so the
         // endpoint would stay open and silently deaf; flag it and let the
@@ -2663,7 +2713,7 @@ pub(crate) fn retry_starved_listeners(net: &mut NetState, backend: Backend<'_>, 
         post_accepts(net, backend, lid);
     }
     for did in starved_dgrams {
-        match dgram_post_recv(net, backend, did) {
+        match dgram_rearm(net, backend, did) {
             Ok(()) => {
                 if let Some(e) = net.datagrams.get_mut(&did) {
                     e.recv_starved = false;
