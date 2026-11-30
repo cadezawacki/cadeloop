@@ -24,6 +24,7 @@ import queue
 import re
 import signal as _signal
 import socket as _socket
+import stat
 import subprocess
 import sys
 import threading
@@ -390,6 +391,7 @@ def serve(
     ssl=None,
     latency_mode: str = "balanced",
     access_log: bool = False,
+    access_log_tap=None,
     **cfg,
 ):
     """Serve an ASGI 3.0 application on the native HTTP engine (R-101).
@@ -398,7 +400,22 @@ def serve(
     handler). ``app`` may be a callable or a ``"module:attribute"`` spec.
     ``workers`` > 1 forks a supervised worker pool (§8, R-090..R-093);
     ``workers=0`` means one per CPU the process may run on.
+
+    ``access_log_tap``: a callable (or its ``"module:callable"`` spec)
+    given, once per loop tick, the list of requests that finished in it
+    as ``(client, method, target, status, duration_ms)`` tuples.
     """
+    tap = None
+    if access_log_tap is not None:
+        if isinstance(access_log_tap, str):
+            cfg["access_log_tap"] = access_log_tap
+        elif callable(access_log_tap):
+            tap = access_log_tap
+        else:
+            raise TypeError(
+                "access_log_tap must be a callable or a 'module:callable' string, "
+                f"got {type(access_log_tap).__name__}"
+            )
     config = Config(
         workers=workers,
         backend=backend,
@@ -406,6 +423,17 @@ def serve(
         access_log=access_log,
         **cfg,
     )
+    if tap is not None:
+        # Carried on the Config object, which every worker entry point is
+        # handed: a forked worker inherits the callable as it is. It is
+        # not a field, so it is not in what a spawned worker is sent (see
+        # the spawn-model check below).
+        config._access_log_tap = tap
+    if config.access_log_file not in (None, "-"):
+        # Fail here, before any worker starts or the application's
+        # startup runs, if the log cannot be written where it was asked.
+        with open(config.access_log_file, "ab"):
+            pass
     if ssl is not None:
         import ssl as _ssl_mod
 
@@ -440,6 +468,12 @@ def serve(
                 "workers > 1 with ssl requires the fork worker model "
                 "(an SSLContext cannot cross a spawn boundary); run one "
                 "worker or terminate TLS upstream"
+            )
+        if tap is not None:
+            raise ValueError(
+                f"workers={n} on this platform needs access_log_tap as a "
+                "'module:callable' string, not a callable -- spawned workers "
+                "import it, as they import the app"
             )
         if app_spec is not None:
             # Fork-free model (R-090): the supervisor owns the listener and
@@ -591,29 +625,35 @@ def _install_stop_handlers(loop, shutdown, prior: dict) -> list:
 
 def _restore_stop_handlers(loop, installed, prior: dict) -> None:
     """Put the embedder's handlers back -- after the drain and the lifespan
-    shutdown, never before (see _Shutdown) -- and without a window on the
-    way: remove_signal_handler() resets to SIG_DFL before the old handler
-    is reinstalled, and a signal in between used to kill the process."""
-    if not installed:
-        return
-    mask = getattr(_signal, "pthread_sigmask", None)
-    old_mask = mask(_signal.SIG_BLOCK, installed) if mask else None
-    try:
-        for sig in installed:
+    shutdown, never before (see _Shutdown) -- each in one step: the loop's
+    handler is swapped for the previous one, with no moment at the default
+    in between.
+
+    It used to go through remove_signal_handler(), which resets to SIG_DFL,
+    and then install the previous handler, with the signal blocked around
+    the two calls. That covered the calling thread. The kernel hands a
+    signal sent to the process to any thread that has it unblocked -- an
+    executor's, anyio's -- and a stop that arrived in between killed the
+    process.
+    """
+    for sig in installed:
+        previous = prior.get(sig)
+        swapped = False
+        if previous is not None:
             try:
-                loop.remove_signal_handler(sig)
-            except (NotImplementedError, RuntimeError, ValueError):
+                _signal.signal(sig, previous)
+                swapped = True
+            except (OSError, ValueError, TypeError):
                 pass
-            previous = prior.get(sig)
-            if previous is not None:
-                try:
-                    _signal.signal(sig, previous)
-                except (OSError, ValueError, TypeError):
-                    pass
-    finally:
-        if mask:
-            # A signal that arrived meanwhile reaches the restored handler now.
-            mask(_signal.SIG_SETMASK, old_mask)
+        if swapped:
+            # The loop forgets its handler; the disposition is already set.
+            loop._signal_handlers.pop(sig, None)
+            continue
+        # (None: a handler installed from C, which Python cannot put back.)
+        try:
+            loop.remove_signal_handler(sig)
+        except (NotImplementedError, RuntimeError, ValueError):
+            pass
 
 
 def _watch_lifeline(loop, fd, shutdown) -> None:
@@ -678,8 +718,11 @@ def _serve_single(
         rio_rq_send=config.rio_rq_send,
         dns_cache=config.dns_cache,
         dns_cache_ttl=config.dns_cache_ttl,
+        resolver_threads=config.resolver_threads,
         tfo=config.tfo,
         loopback_fast_path=config.loopback_fast_path,
+        # False means "not asked for": the environment may still turn it on.
+        native_tls=True if config.native_tls else None,
     )
     # Restored on the way out: serve() is an ordinary callable, and setting
     # None left an embedder's own current loop gone after it returned.
@@ -691,6 +734,7 @@ def _serve_single(
     lids = []
     stats_lid = None
     access_log = None
+    native_log = False
     hook = None
     installed_signals = []
     prior_handlers: dict = {}
@@ -699,12 +743,24 @@ def _serve_single(
     # can put it back exactly -- and only what WE changed.
     gc_was_enabled = gc.isenabled()
     gc_froze = False
+    gc_watch = None
     try:
         # Stop signals are handled from the start, so one that lands during
         # lifespan startup lets the startup finish and then shuts down
         # cleanly (uvicorn's order) instead of killing the worker with its
         # resources half built.
         installed_signals = _install_stop_handlers(loop, shutdown, prior_handlers)
+        if lifeline_fd is not None:
+            # A forked worker is not handing the process back to anyone:
+            # it flushes and exits when this returns. So what follows the
+            # shutdown is "ignore", not the SIG_DFL it started with. A stop
+            # reaches a worker more than once -- the supervisor forwards it
+            # and says it again before it waits, a group-wide stop adds its
+            # own -- and one that landed between the handlers coming off
+            # and the exit killed the worker with its buffered output
+            # unflushed and its logging handlers unclosed.
+            for sig in installed_signals:
+                prior_handlers[sig] = _signal.SIG_IGN
         if unblock_signals:
             # Held since before the fork (see _spawn_worker): one that
             # arrived in between is delivered now, to the handler above.
@@ -739,14 +795,19 @@ def _serve_single(
                 )
             if config.immediate_flush:
                 loop._core.set_immediate_flush(True)
+            if config.ws_compression:
+                loop._core.set_ws_compression(True)
             hook = _RequestHook(loop)
             if config.access_log:
                 access_log = _AccessLog(logging.getLogger("cadeloop.access"))
                 hook.attach_access_log(access_log)
+            native_log = _open_native_access_log(loop, config)
             if config.stats_endpoint is not None and worker_id in (None, 0):
                 stats_lid, _ = _start_stats_endpoint(loop, config.stats_endpoint, worker_id)
             _arm_timeout_sweep(loop, config)
             gc_froze = _gc_after_startup(config, inherited=gc_inherited)
+            gc_watch = _GcWatch(loop, refreeze=gc_froze and config.gc_mode == "refreeze")
+            loop._gc_watch = gc_watch
             if gc_froze and config.warmup > 0:
                 hook.count_requests(config.warmup, _freeze_warm_heap)
             hook.start()
@@ -808,6 +869,8 @@ def _serve_single(
                 hook.stop()
             if access_log is not None:
                 access_log.close()
+            if native_log:
+                _close_native_access_log(loop)
             shutdown.phase = "closing"
             if not shutdown.abandoned:
                 # Whatever is left of `grace`: a fixed 10s cut a slow hook
@@ -827,6 +890,8 @@ def _serve_single(
             # every object alive at startup permanently uncollectable for
             # the rest of that process -- including the caller's, and
             # including cycles created before serve() and dropped after it.
+            if gc_watch is not None:
+                gc_watch.close()
             if gc_froze:
                 gc.unfreeze()
             if gc_was_enabled and not gc.isenabled():
@@ -867,6 +932,22 @@ def _serve_in_root_task(loop) -> None:
         root.remove_done_callback(_run_until_complete_cb)
 
 
+# What `gc.get_freeze_count()` can read without anybody having called
+# `gc.freeze()`. CPython 3.12's collector moves immortal objects -- the
+# constants of the interpreter's built-in frozen modules, 375 tuples in
+# 3.12.3 and 3.12.13 alike -- into the permanent generation on every full
+# collection, so there the count is never zero for long; 3.11 and 3.13
+# keep nothing there. A real freeze is of another size: `gc.freeze()` as
+# the first statement of a bare interpreter takes more than 4,000 objects.
+_FROZEN_BY_THE_INTERPRETER = 2048 if sys.version_info[:2] == (3, 12) else 0
+
+
+def _caller_froze_the_heap() -> bool:
+    """Has somebody other than the interpreter itself put objects in the
+    permanent generation?"""
+    return gc.get_freeze_count() > _FROZEN_BY_THE_INTERPRETER
+
+
 def _gc_after_startup(config: Config, *, inherited: bool) -> bool:
     """R-075: tune the collector once startup is done. True when this froze
     the heap, which the caller must unfreeze on the way out.
@@ -877,16 +958,16 @@ def _gc_after_startup(config: Config, *, inherited: bool) -> bool:
     already in the permanent generation, the collection here only walks
     what the worker allocated itself.
     """
-    if config.gc_mode == "freeze":
+    if config.gc_mode in ("freeze", "refreeze"):
         gc.collect()
         # gc.unfreeze() is all-or-nothing, so it cannot separate our
         # startup heap from a permanent generation the caller built
         # themselves. Freezing anyway and skipping the unfreeze -- which
         # is what this did when the restore was first added -- just moves
         # the leak: our objects join theirs and stay there. With no way to
-        # undo it, the honest choice is not to do it: skip the optimisation
+        # undo it, the honest choice is not to do it: skip the optimization
         # and leave the caller's policy alone.
-        if inherited or gc.get_freeze_count() == 0:
+        if inherited or not _caller_froze_the_heap():
             gc.freeze()
             return True
         logger.info(
@@ -898,6 +979,104 @@ def _gc_after_startup(config: Config, *, inherited: bool) -> bool:
         gc.collect()
         gc.disable()
     return False
+
+
+class _GcWatch:
+    """Times every garbage collection of the process, and with
+    ``gc_mode="refreeze"`` keeps the old generation out of the next ones.
+
+    What it is for, in numbers measured on this server (ADR-43; one
+    worker, a handler building 5,000 records per request, 100 requests/s):
+
+    * A handler that allocates and frees -- the ordinary case -- hardly
+      involves the collector at all: 100,000 FastAPI requests ran two
+      generation-0 passes, because reference counting frees what a
+      request made and the collector's counter never climbs.
+    * A handler that builds thousands of objects runs young collections
+      (about 5% of its time), and a full one about ten times a second. A
+      full collection walks every tracked object that is not frozen.
+      With 400,000 objects built *after* startup -- a cache, a loaded
+      dataset -- each took 70-95 ms: half the CPU in the collector, and a
+      median latency of 115 ms where it should be 7.
+
+    ``freeze`` (the default) freezes what exists at startup and after
+    ``warmup`` requests, which covers state built by then. ``refreeze``
+    also freezes after any full collection that took longer than
+    ``SLOW``: what survived a full collection is live, so it joins the
+    permanent generation and the next full collection walks only what
+    was made since. Same workload: median 7.1 ms, 6% of time in the
+    collector. The price is the one ``gc.freeze()`` always has, paid
+    again each time: a reference cycle among frozen objects that later
+    dies is never reclaimed (objects freed by reference counting -- most
+    -- still are). That is why it is a choice and not the default.
+
+    The timings are kept in every mode and served with the stats; a full
+    collection slower than ``WARN`` is also logged, at most once a
+    minute, since it is a pause of the whole worker that nothing else
+    reports.
+    """
+
+    SLOW = 0.010
+    WARN = 0.050
+    WARN_EVERY = 60.0
+
+    def __init__(self, loop, *, refreeze: bool):
+        self._loop = loop
+        self._refreeze = refreeze
+        self._started = 0.0
+        self._warned = float("-inf")  # time.monotonic() of the last warning
+        self.collections = [0, 0, 0]
+        self.seconds = [0.0, 0.0, 0.0]
+        self.longest = [0.0, 0.0, 0.0]
+        self.refreezes = 0
+        gc.callbacks.append(self._on_gc)
+
+    def close(self) -> None:
+        with contextlib.suppress(ValueError):
+            gc.callbacks.remove(self._on_gc)
+
+    def _on_gc(self, phase, info) -> None:
+        # Runs on whichever thread's allocation started the collection,
+        # inside it: keep to arithmetic, and hand anything else to the
+        # loop's thread.
+        if phase == "start":
+            self._started = time.perf_counter()
+            return
+        took = time.perf_counter() - self._started
+        gen = info["generation"]
+        self.collections[gen] += 1
+        self.seconds[gen] += took
+        if took > self.longest[gen]:
+            self.longest[gen] = took
+        if gen == 2 and took >= self.SLOW:
+            with contextlib.suppress(RuntimeError):  # the loop is closed
+                self._loop.call_soon_threadsafe(self._after_slow_full_collection, took)
+
+    def _after_slow_full_collection(self, took: float) -> None:
+        if self._refreeze:
+            # Everything that survived it is live: out of the collector's
+            # way, so the next full collection does not walk it again.
+            gc.freeze()
+            self.refreezes += 1
+            return
+        now = time.monotonic()
+        if took >= self.WARN and now - self._warned >= self.WARN_EVERY:
+            self._warned = now
+            logger.warning(
+                "a full garbage collection paused this worker for %.0f ms. It walks every "
+                "tracked object created since startup; gc_mode='refreeze' keeps what survives "
+                "one out of the next (see the README on garbage collection)",
+                took * 1e3,
+            )
+
+    def snapshot(self) -> dict:
+        return {
+            "collections": list(self.collections),
+            "pause_ms_total": [round(s * 1e3, 3) for s in self.seconds],
+            "pause_ms_longest": [round(s * 1e3, 3) for s in self.longest],
+            "refreezes": self.refreezes,
+            "frozen_objects": gc.get_freeze_count(),
+        }
 
 
 def _freeze_warm_heap() -> None:
@@ -923,7 +1102,7 @@ def _drain_connections(loop, grace, shutdown=None):
 
     ``loop.close()`` cancels every pending operation, so going straight
     there from ``run_forever()`` truncated whatever was mid-response --
-    ``grace`` was honoured between *workers* but never inside one. The
+    ``grace`` was honored between *workers* but never inside one. The
     listener is already closed when this runs, so the connection set only
     shrinks: the native side ends keep-alive on every connection (each
     then closes as its response completes), closes the ones that are idle
@@ -1058,8 +1237,11 @@ def _start_stats_endpoint(loop, port: int, worker_id):
         if scope["type"] != "http":
             return
         await receive()
-        payload = dict(loop._core.stats())
+        payload = dict(loop.stats())
         payload["worker"] = 0 if worker_id is None else worker_id
+        watch = getattr(loop, "_gc_watch", None)
+        if watch is not None:
+            payload["gc"] = watch.snapshot()
         body = json.dumps(payload).encode()
         await send(
             {
@@ -1082,6 +1264,114 @@ def _start_stats_endpoint(loop, port: int, worker_id):
     lid, bound, _fd = loop._core.http_listen("127.0.0.1", port, stats_app, loop, max_body=0)
     logger.info("cadeloop stats endpoint on http://127.0.0.1:%s", bound[1])
     return lid, bound[1]
+
+
+# ASGI Path Send (`http.response.pathsend`). A file up to this size is read
+# whole, on the loop thread: one read of something almost certainly in the
+# page cache, cheaper than the thread hand-off that would avoid it.
+_SEND_FILE_INLINE = 256 * 1024
+# Anything larger is read this much at a time on a thread of its own pool,
+# so that a file that is not in the cache -- or lives on a slow or network
+# disk -- never stalls the loop. One megabyte makes the hand-off (about
+# 0.1 ms) small against the read and the send it buys.
+_SEND_FILE_CHUNK = 1024 * 1024
+_send_file_pool = None
+_send_file_pool_pid = None
+
+
+def _file_reader():
+    """The threads that read large files being sent. Their own pool, not
+    the loop's default executor: an application that fills that with
+    blocking work should not thereby stall its downloads."""
+    global _send_file_pool, _send_file_pool_pid
+    if _send_file_pool is None or _send_file_pool_pid != os.getpid():  # a forked worker makes its own
+        from concurrent.futures import ThreadPoolExecutor
+
+        _send_file_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="cadeloop-file")
+        _send_file_pool_pid = os.getpid()
+    return _send_file_pool
+
+
+def _open_without_waiting(path, flags):
+    """open() for a file about to be sent, on the loop's thread. Opening a
+    FIFO for reading waits until something opens it for writing -- for
+    ever, if nothing does, and the whole loop with it. O_NONBLOCK makes
+    that open return at once (the caller then refuses anything that is
+    not a regular file) and changes nothing for a regular file. Where the
+    flag does not exist (Windows) there is no such open to guard."""
+    return os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
+
+
+async def _send_file(send, path, bodyless=False) -> None:
+    """Send the file at ``path`` as the response body: what the engine's
+    ``send`` does with an ``http.response.pathsend`` message.
+
+    The contents go out as ordinary ``http.response.body`` messages
+    through the same ``send``, so framing, the check against a declared
+    content-length, write backpressure and TLS are the ones every body
+    gets; each piece is queued by reference, not copied.
+
+    ``bodyless``: the response has no body on the wire (a HEAD request, a
+    204 or a 304), so the file is not read at all.
+    """
+    if bodyless:
+        await send({"type": "http.response.body", "body": b""})
+        return
+    file = open(path, "rb", buffering=0, opener=_open_without_waiting)  # noqa: ASYNC230 - see _SEND_FILE_INLINE
+    reading = None
+    try:
+        status = os.fstat(file.fileno())
+        if not stat.S_ISREG(status.st_mode):
+            # A pipe, a device, a socket: nothing with a length to send,
+            # and nothing a read on the loop's thread may wait for.
+            raise OSError(errno.EINVAL, "http.response.pathsend: not a regular file", os.fspath(path))
+        size = status.st_size
+        if size <= _SEND_FILE_INLINE:
+            await send({"type": "http.response.body", "body": file.read(size) if size else b""})
+            return
+        loop = asyncio.get_running_loop()
+        pool = _file_reader()
+        remaining = size
+        while True:
+            reading = pool.submit(file.read, min(_SEND_FILE_CHUNK, remaining))
+            chunk = await asyncio.wrap_future(reading, loop=loop)
+            reading = None
+            remaining -= len(chunk)
+            last = remaining <= 0 or not chunk
+            await send({"type": "http.response.body", "body": chunk, "more_body": not last})
+            if last:
+                return
+    finally:
+        if reading is not None and not reading.done():
+            # Cancelled, or the client left, while a thread is still in
+            # read(): the descriptor must outlive that call. Closed under
+            # it, its number could be handed to another file before the
+            # read returned.
+            reading.add_done_callback(lambda _f: file.close())
+        else:
+            file.close()
+
+
+def _open_native_access_log(loop, config: Config) -> bool:
+    """Start the native access log if the config asks for one: a file the
+    engine writes itself, a tap, or both. True if it was started."""
+    tap = getattr(config, "_access_log_tap", None)
+    if tap is None and config.access_log_tap is not None:
+        tap = load_app(config.access_log_tap)  # any "module:attribute"
+        if not callable(tap):
+            raise TypeError(f"access_log_tap {config.access_log_tap!r} is not callable")
+    if config.access_log_file is None and tap is None:
+        return False
+    loop._core.open_access_log(config.access_log_file, config.access_log_format, tap)
+    return True
+
+
+def _close_native_access_log(loop) -> None:
+    """Deliver the tap's last batch and let the writer finish the file."""
+    try:
+        loop._core.close_access_log()
+    except Exception:  # the tap's own failure must not undo the shutdown
+        logger.exception("access log tap raised while the server was stopping")
 
 
 class _RequestHook:
@@ -1788,7 +2078,7 @@ def _freeze_for_fork(config: Config) -> bool:
     gc_mode='default'). Frozen here, the inherited objects sit in the
     permanent generation, which no collection in a worker touches.
     """
-    if config.gc_mode not in ("freeze", "disable") or gc.get_freeze_count():
+    if config.gc_mode not in ("freeze", "refreeze", "disable") or _caller_froze_the_heap():
         return False  # 'default' opts out; an existing freeze is the caller's
     gc.collect()
     gc.freeze()

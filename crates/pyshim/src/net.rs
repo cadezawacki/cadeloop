@@ -26,7 +26,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rustc_hash::FxHashMap as HashMap;
@@ -43,7 +43,7 @@ use pyo3::ffi;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBytes, PyDict};
+use pyo3::types::{PyBytes, PyDict, PyTuple};
 
 use crate::coreloop::CoreLoop;
 use crate::handles::Handle;
@@ -310,6 +310,13 @@ pub(crate) struct TransportEntry {
     low_water: usize,
     reading_paused: bool,
     proto_paused: bool,
+    /// A `ResumeWriting` event for this transport is queued and not yet
+    /// dispatched. asyncio calls resume_writing from the write that
+    /// drained the buffer, so by the time anything else looks at the
+    /// transport the protocol has had its say; here the call waits for
+    /// the event, and until it has been made the transport must not be
+    /// taken for idle (see `maybe_finish_shutdown`).
+    resume_pending: bool,
     closing: bool,
     conn_lost: bool,
     eof_wanted: bool,
@@ -445,6 +452,11 @@ pub(crate) struct DatagramEntry {
     /// to deliver the completion that would retry, so the tick does.
     pub recv_starved: bool,
     pub closing: bool,
+    /// Closed by abort(): nothing more is reported to the protocol but
+    /// connection_lost, not even the failure of a send still in flight.
+    /// Shared with the send failures already waiting to be reported
+    /// (`SendFailure`), which can outlive the entry.
+    pub aborted: Arc<AtomicBool>,
     pub conn_lost: bool,
 }
 
@@ -613,6 +625,16 @@ pub(crate) struct NetState {
     /// R-140 access-log sink (a Python callable) — None disables logging
     /// with a single branch on the request-completion path.
     pub access_sink: Option<Py<PyAny>>,
+    /// The native access log (`accesslog`): records formatted here, in
+    /// the cell, and written by a thread that never takes the GIL.
+    pub access: Option<Box<crate::accesslog::AccessLog>>,
+    /// R-087: offer permessage-deflate to WebSocket clients that ask for
+    /// it (`Config.ws_compression`).
+    pub ws_compression: bool,
+    /// The one decompressor every compressed inbound WebSocket message of
+    /// this loop goes through (no context takeover: reset per message).
+    /// Made on first use.
+    pub ws_inflater: Option<cadeloop_core::ws::Inflater>,
     pub stats_bytes_rx: u64,
     pub stats_bytes_tx: u64,
     pub stats_conns_accepted: u64,
@@ -761,6 +783,21 @@ impl NetState {
     }
 }
 
+/// Where the failure of a datagram send is reported once its endpoint is
+/// gone from the table (see `NetEvent::DgramError`).
+pub(crate) struct SendFailure {
+    error_received: Py<PyAny>,
+    /// The endpoint's own flag: abort() silences the failures already on
+    /// their way, wherever they are waiting.
+    aborted: Arc<AtomicBool>,
+}
+
+impl SendFailure {
+    fn of(py: Python<'_>, entry: &DatagramEntry) -> Self {
+        Self { error_received: entry.error_received.clone_ref(py), aborted: entry.aborted.clone() }
+    }
+}
+
 /// Phase-2 events: dispatched with the GIL, outside the state cell.
 pub(crate) enum NetEvent {
     /// Plain-protocol data: payload prebuilt, slot already re-posted.
@@ -784,9 +821,18 @@ pub(crate) enum NetEvent {
         addr: Option<netsys::Addr>,
     },
     /// R-058: per-packet error surfaced to protocol.error_received.
+    ///
+    /// `callback`, for a failed send: the protocol's `error_received` as
+    /// of the failure. When that send was the last thing a close() was
+    /// waiting for, the endpoint is gone from the table before this event
+    /// is dispatched, and the error must still reach the protocol ahead
+    /// of connection_lost -- asyncio reports it from inside its write
+    /// loop. While the endpoint is still there its current protocol is
+    /// used instead (set_protocol() may have changed it).
     DgramError {
         did: u64,
         err: u32,
+        callback: Option<SendFailure>,
     },
     /// R-058: datagram endpoint torn down. `close_after`: its socket
     /// object, closed once connection_lost has run; `immediate` as for
@@ -819,11 +865,20 @@ pub(crate) enum NetEvent {
     TlsFlush {
         tid: u64,
     },
-    /// The bytes a paused transport held (`paused_recv`), delivered by
-    /// `resume_reading`: an owned copy, with no pool slot of its own.
+    /// A read that completed while its transport was paused: an owned
+    /// copy, with no pool slot of its own. Queued like any other read, so
+    /// that it keeps its place behind the ones already on their way to the
+    /// protocol; when its turn comes it joins the held bytes
+    /// (`paused_recv`), or is delivered if reading has resumed by then.
     HeldData {
         tid: u64,
         data: Vec<u8>,
+    },
+    /// `resume_reading()` on a transport holding bytes from its pause: they
+    /// are delivered when this is dispatched -- or ahead of whichever read
+    /// of the transport is dispatched first, if one was queued before it.
+    Resumed {
+        tid: u64,
     },
     /// A protocol transport's receive could not be re-posted (the peer
     /// reset it, typically): torn down when dispatched, so the data and
@@ -1024,6 +1079,20 @@ fn maybe_pause(py: Python<'_>, net: &mut NetState, backend: Backend<'_>, tid: u6
         return None;
     }
     e.proto_paused = true;
+    if e.resume_pending {
+        // The protocol is still paused as far as it knows: the resume it
+        // is owed is queued, not yet delivered (asyncio makes that call
+        // from the write that drained the buffer; here it is an event).
+        // A write that fills the queue again in between must not pause it
+        // a second time and then let the stale resume through -- that
+        // told the protocol to carry on with megabytes queued, and
+        // nothing paused it again until the queue had emptied: a
+        // producer that only awaits drain() was no longer held back at
+        // all. (asyncio's own protocols assert on the second pause.) The
+        // owed resume is withdrawn instead, and the protocol stays paused.
+        e.resume_pending = false;
+        return None;
+    }
     match &e.proto {
         ProtoKind::Py(p) => Some(p.pause_writing.clone_ref(py)),
         ProtoKind::Http(_) => None,
@@ -1072,6 +1141,19 @@ fn settle_own_send(py: Python<'_>, net: &mut NetState, backend: Backend<'_>, tid
 fn maybe_finish_shutdown(py: Python<'_>, net: &mut NetState, backend: Backend<'_>, tid: u64, drained: bool) {
     let Some(entry) = net.transports.get_mut(&tid) else { return };
     if entry.send_op.is_some() || !entry.wq.is_empty() || entry.conn_lost {
+        return;
+    }
+    if entry.resume_pending {
+        // The queue is empty, but the protocol has not yet been told it
+        // may write again, and what it writes then still belongs ahead of
+        // the close: sslproto's close_notify, held back while the
+        // transport was over its high-water mark, goes out exactly there.
+        // A close() that found the queue drained in this window tore the
+        // transport down as idle and the TLS session ended with a bare
+        // FIN -- one run in fifteen of the parity test on a loaded
+        // machine, whenever the last send completed inside close()'s own
+        // settle or just before it. The event's dispatch finishes the job
+        // (`finish_after_resume`).
         return;
     }
     if entry.eof_wanted && !entry.eof_sent {
@@ -1463,7 +1545,7 @@ const CLOSE_REAP_BUDGET: Duration = Duration::from_millis(5);
 /// same evidence as during a tick -- its completion came back. Guards
 /// whose completion does not arrive inside the budget stay put and are
 /// freed when the state (and with it the backend) drops, which is the
-/// pre-existing behaviour. Nothing is freed early on any path.
+/// pre-existing behavior. Nothing is freed early on any path.
 ///
 /// In-cell, and Python-free: `translate` only moves refs into `events` /
 /// the graveyards, which close drains afterwards.
@@ -1666,10 +1748,11 @@ pub(crate) fn udp_wire(
             queued_bytes: 0,
             recv_starved: false,
             closing: false,
+            aborted: Arc::new(AtomicBool::new(false)),
             conn_lost: false,
         },
     );
-    if let Err(e) = dgram_post_recv(net, backend, did) {
+    if let Err(e) = dgram_rearm(net, backend, did) {
         // The socket is registered and the endpoint is in the map, but no
         // id reaches the caller -- so nothing could ever close it. Roll the
         // whole thing back before reporting the failure.
@@ -1721,6 +1804,56 @@ fn dgram_post_recv(net: &mut NetState, backend: Backend<'_>, did: u64) -> io::Re
     }
 }
 
+/// How many failed receives in a row `dgram_rearm` reports before it
+/// leaves the rest to the next tick: each uses up one report, and a socket
+/// that has sent to many dead ports has that many waiting.
+const DGRAM_REPORTS_PER_REARM: usize = 64;
+
+/// Is this receive failure news about a datagram the socket SENT -- an
+/// ICMP "unreachable" or "time exceeded" coming back -- rather than about
+/// the socket itself? Windows hands such a report to the next WSARecvFrom,
+/// which fails with it at once; other systems deliver it as a completion.
+fn dgram_error_is_a_report(e: &io::Error) -> bool {
+    use io::ErrorKind as K;
+    #[cfg(windows)]
+    if e.raw_os_error() == Some(10052) {
+        return true; // WSAENETRESET: for a datagram socket, TTL expired in transit
+    }
+    matches!(
+        e.kind(),
+        K::ConnectionReset
+            | K::ConnectionRefused
+            | K::ConnectionAborted
+            | K::HostUnreachable
+            | K::NetworkUnreachable
+    )
+}
+
+/// Post the endpoint's receive (`dgram_post_recv`), telling the protocol
+/// about each report that comes back instead of a receive in flight and
+/// posting again: `error_received`, and the endpoint goes on receiving,
+/// as it does when the same report arrives as a completion.
+///
+/// A socket that had sent to a closed port before it was made an endpoint
+/// could not become one -- `create_datagram_endpoint(sock=...)` raised
+/// ConnectionResetError on Windows -- and one that met the report later
+/// went deaf until the next tick re-armed it, with the protocol never
+/// told (CPython's own test for gh-127057, on its first run here).
+fn dgram_rearm(net: &mut NetState, backend: Backend<'_>, did: u64) -> io::Result<()> {
+    let mut last = None;
+    for _ in 0..DGRAM_REPORTS_PER_REARM {
+        match dgram_post_recv(net, backend, did) {
+            Err(e) if dgram_error_is_a_report(&e) => {
+                let err = e.raw_os_error().unwrap_or(0) as u32;
+                net.events.push(NetEvent::DgramError { did, err, callback: None });
+                last = Some(e);
+            }
+            other => return other,
+        }
+    }
+    Err(last.unwrap_or_else(|| io::ErrorKind::ConnectionReset.into()))
+}
+
 fn on_dgram_recv_done(
     py: Python<'_>,
     net: &mut NetState,
@@ -1748,11 +1881,11 @@ fn on_dgram_recv_done(
         // Per-packet errors (e.g. ECONNREFUSED surfaced by a connected
         // socket after an ICMP unreachable): report and KEEP receiving —
         // asyncio semantics.
-        net.events.push(NetEvent::DgramError { did, err: os_error });
+        net.events.push(NetEvent::DgramError { did, err: os_error, callback: None });
     } else {
         return; // cancelled: teardown owns the endpoint
     }
-    if dgram_post_recv(net, backend, did).is_err() {
+    if dgram_rearm(net, backend, did).is_err() {
         // Transient (descriptor or kernel-resource exhaustion). With no
         // recv outstanding no completion can ever retry this, so the
         // endpoint would stay open and silently deaf; flag it and let the
@@ -1775,14 +1908,15 @@ fn on_dgram_send_done(
 ) {
     let Some(entry) = net.datagrams.get_mut(&did) else { return };
     entry.send_op = None;
-    if os_error != 0 && !is_cancelled_error(os_error) {
-        net.events.push(NetEvent::DgramError { did, err: os_error });
+    if os_error != 0 && !is_cancelled_error(os_error) && !entry.aborted.load(Ordering::Relaxed) {
+        let callback = Some(SendFailure::of(py, entry));
+        net.events.push(NetEvent::DgramError { did, err: os_error, callback });
     }
     dgram_pump_send(py, net, backend, did);
 }
 
 /// Post queued datagrams until one is actually in flight or the queue is
-/// empty, then honour a deferred close.
+/// empty, then honor a deferred close.
 ///
 /// A synchronous `post_send_to` failure is a per-packet error, not an
 /// endpoint failure -- but it also means no completion is coming for that
@@ -1800,7 +1934,7 @@ fn dgram_pump_send(py: Python<'_>, net: &mut NetState, backend: Backend<'_>, did
         // Mirrors the charge on the way in; the two must move together or
         // the cap drifts.
         entry.queued_bytes = entry.queued_bytes.saturating_sub(data.len() + DGRAM_PER_PACKET);
-        dgram_send_now(net, backend, did, &data, addr.as_ref());
+        dgram_send_now(py, net, backend, did, &data, addr.as_ref());
     }
     let Some(entry) = net.datagrams.get_mut(&did) else { return };
     if entry.closing && !entry.conn_lost && entry.send_op.is_none() {
@@ -1809,6 +1943,7 @@ fn dgram_pump_send(py: Python<'_>, net: &mut NetState, backend: Backend<'_>, did
 }
 
 fn dgram_send_now(
+    py: Python<'_>,
     net: &mut NetState,
     backend: Backend<'_>,
     did: u64,
@@ -1819,14 +1954,19 @@ fn dgram_send_now(
     let sock = entry.socket;
     match backend.post_send_to(sock, data, addr) {
         Ok(op) => {
-            net.datagrams.get_mut(&did).unwrap().send_op = Some(op);
+            entry.send_op = Some(op);
             net.ops.insert(op, OpTarget::DgramSend(did));
         }
         Err(e) => {
             // Synchronous refusal: per-packet error, endpoint stays up.
             // The caller keeps draining -- no completion is coming for
             // this packet, so it must not be treated as "in flight".
-            net.events.push(NetEvent::DgramError { did, err: e.raw_os_error().unwrap_or(0) as u32 });
+            let callback = Some(SendFailure::of(py, entry));
+            net.events.push(NetEvent::DgramError {
+                did,
+                err: e.raw_os_error().unwrap_or(0) as u32,
+                callback,
+            });
         }
     }
 }
@@ -1834,6 +1974,7 @@ fn dgram_send_now(
 /// asyncio DatagramTransport.sendto: fire-and-forget; sends serialize
 /// through one in-flight op with a queue behind it.
 pub(crate) fn udp_sendto(
+    py: Python<'_>,
     net: &mut NetState,
     backend: Backend<'_>,
     did: u64,
@@ -1856,14 +1997,15 @@ pub(crate) fn udp_sendto(
             // Deterministic overflow policy: drop and report. Growing
             // without bound is the alternative, and a producer that can
             // outrun the socket would take the process down with it.
-            net.events.push(NetEvent::DgramError { did, err: ENOBUFS });
+            let callback = Some(SendFailure::of(py, entry));
+            net.events.push(NetEvent::DgramError { did, err: ENOBUFS, callback });
             return Ok(());
         }
         entry.queued_bytes += data.len() + DGRAM_PER_PACKET;
         entry.send_queue.push_back((data.to_vec(), addr));
         return Ok(());
     }
-    dgram_send_now(net, backend, did, data, addr.as_ref());
+    dgram_send_now(py, net, backend, did, data, addr.as_ref());
     Ok(())
 }
 
@@ -1903,7 +2045,22 @@ pub(crate) fn udp_close(py: Python<'_>, net: &mut NetState, backend: Backend<'_>
     }
     entry.closing = true;
     if abort {
+        // Nothing more is reported after abort(): not the send failures
+        // already waiting to be dispatched, either. The flag reaches the
+        // ones this tick has already taken out of the queue, which the
+        // loop below cannot (a callback that runs between the poll and
+        // their dispatch may be the one aborting).
+        entry.aborted.store(true, Ordering::Relaxed);
         entry.send_queue.clear();
+        for event in net.events.iter_mut() {
+            if let NetEvent::DgramError { did: of, callback, .. } = event {
+                if *of == did {
+                    if let Some(failure) = callback.take() {
+                        net.graveyard_py.push(failure.error_received);
+                    }
+                }
+            }
+        }
     }
     if entry.send_op.is_none() && entry.send_queue.is_empty() {
         udp_teardown(py, net, backend, did, None, false);
@@ -1952,6 +2109,15 @@ fn udp_teardown(
     if let Some(slot) = entry.recv_slot.take() {
         net.buffers.release(slot);
     }
+    // A failed send still waiting to be reported is reported first: the
+    // loss then stays behind it in the queue, where `schedule_pending_lost`
+    // would otherwise lift it out and schedule it ahead (a send refused
+    // outright, then close() from the same callback).
+    let immediate = immediate
+        || net
+            .events
+            .iter()
+            .any(|e| matches!(e, NetEvent::DgramError { did: of, callback: Some(_), .. } if *of == did));
     net.events.push(NetEvent::DgramLost {
         connection_lost: entry.connection_lost.clone_ref(py),
         err,
@@ -2547,7 +2713,7 @@ pub(crate) fn retry_starved_listeners(net: &mut NetState, backend: Backend<'_>, 
         post_accepts(net, backend, lid);
     }
     for did in starved_dgrams {
-        match dgram_post_recv(net, backend, did) {
+        match dgram_rearm(net, backend, did) {
             Ok(()) => {
                 if let Some(e) = net.datagrams.get_mut(&did) {
                     e.recv_starved = false;
@@ -2856,12 +3022,17 @@ fn on_recv_done(
         // resume_reading. (Cancelling instead would race the completion
         // and the slot reuse, and on Windows the bytes have already left
         // the kernel buffer, so they would simply be lost.)
+        //
+        // Held when its turn comes, not here. Reads translated before the
+        // pause may still be queued for dispatch (several, where a write's
+        // settle translated receives the backend had finished inline),
+        // and they join the held bytes as they are dispatched: appended
+        // here, this later read went in ahead of them. Every 5 MiB TLS
+        // echo on Windows ended in "bad record mac" for it, and a plain
+        // protocol was simply handed its stream out of order.
         let ptr = net.buffers.slot_ptr(slot);
         let data = unsafe { std::slice::from_raw_parts(ptr, bytes as usize) };
-        match &mut entry.paused_recv {
-            Some(held) => held.extend_from_slice(data),
-            None => entry.paused_recv = Some(data.to_vec()),
-        }
+        net.events.push(NetEvent::HeldData { tid, data: data.to_vec() });
         entry.recv_slot = None;
         net.buffers.release(slot);
         return;
@@ -2891,8 +3062,9 @@ fn on_recv_done(
                 // pool by then and is the one that receive gets, so the
                 // connection keeps reading into the same warm buffer
                 // instead of alternating between two. (Nothing is lost by
-                // waiting: this backend reads only inside a poll, and the
-                // next poll comes after the dispatch either way.)
+                // waiting: at the earliest the bytes of a receive posted
+                // here would be delivered by the next tick's dispatch, and
+                // that is when the one posted after this delivery is too.)
                 entry.recv_slot = None; // ref now owned by the BufData event
                 repost_at_dispatch = large;
                 net.events.push(NetEvent::BufData { tid, slot, len: bytes as usize, repost: large });
@@ -3014,8 +3186,12 @@ fn flush_paused_recv(net: &mut NetState, tid: u64) -> bool {
         return false;
     }
     let eof = std::mem::take(&mut entry.paused_eof);
-    if let Some(data) = entry.paused_recv.take() {
-        net.events.push(NetEvent::HeldData { tid, data });
+    if entry.paused_recv.is_some() {
+        // They stay where they are until this is dispatched: a read of
+        // this transport queued ahead of it takes them along (see
+        // `route_inbound`), where an event carrying them from here would
+        // have been delivered after that read.
+        net.events.push(NetEvent::Resumed { tid });
     }
     if eof {
         net.events.push(NetEvent::Eof { tid });
@@ -3149,6 +3325,7 @@ fn on_send_done(
         entry.proto_paused = false;
         if let ProtoKind::Py(p) = &entry.proto {
             let resume_writing = p.resume_writing.clone_ref(py);
+            entry.resume_pending = true;
             net.events.push(NetEvent::ResumeWriting { tid, resume_writing });
             resuming = true;
         }
@@ -3251,29 +3428,52 @@ enum Inbound {
 }
 
 /// Route `len` bytes at `src` that arrived on `tid` (in-cell; copies them
-/// only to hold them).
-fn route_inbound(py: Python<'_>, net: &mut NetState, tid: u64, src: *const u8, len: usize) -> Inbound {
-    let Some(entry) = net.transports.get_mut(&tid) else { return Inbound::Discard };
+/// only to hold them). `len` may be zero: a `Resumed`, which brings
+/// nothing of its own.
+///
+/// The second value, when there is one, is what to deliver in their
+/// place: the bytes a pause held -- earlier in the stream -- with these
+/// behind them. That is how held bytes leave: at the first dispatch for
+/// the transport after reading resumed, whichever event that is, so
+/// nothing that was queued while they were held can overtake them.
+fn route_inbound(
+    py: Python<'_>,
+    net: &mut NetState,
+    tid: u64,
+    src: *const u8,
+    len: usize,
+) -> (Inbound, Option<Vec<u8>>) {
+    let Some(entry) = net.transports.get_mut(&tid) else { return (Inbound::Discard, None) };
     if entry.conn_lost || entry.closing {
-        return Inbound::Discard;
+        return (Inbound::Discard, None);
     }
-    let ProtoKind::Py(p) = &entry.proto else { return Inbound::Discard };
+    let ProtoKind::Py(p) = &entry.proto else { return (Inbound::Discard, None) };
+    // SAFETY: the caller's event owns the bytes for this call.
+    let data: &[u8] = if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(src, len) } };
     if entry.reading_paused {
-        // SAFETY: the caller's event owns the bytes for this call.
-        let data = unsafe { std::slice::from_raw_parts(src, len) };
-        match &mut entry.paused_recv {
-            Some(held) => held.extend_from_slice(data),
-            None => entry.paused_recv = Some(data.to_vec()),
+        if !data.is_empty() {
+            match &mut entry.paused_recv {
+                Some(held) => held.extend_from_slice(data),
+                None => entry.paused_recv = Some(data.to_vec()),
+            }
         }
-        return Inbound::Held;
+        return (Inbound::Held, None);
     }
-    match (&p.data_received, &p.get_buffer, &p.buffer_updated) {
+    let to = match (&p.data_received, &p.get_buffer, &p.buffer_updated) {
         (Some(data_received), _, _) => Inbound::Plain(data_received.clone_ref(py)),
         (None, Some(get_buffer), Some(buffer_updated)) => {
             Inbound::Buffered(get_buffer.clone_ref(py), buffer_updated.clone_ref(py))
         }
-        _ => Inbound::Discard,
+        _ => return (Inbound::Discard, None),
+    };
+    let rejoined = entry.paused_recv.take().map(|mut held| {
+        held.extend_from_slice(data);
+        held
+    });
+    if rejoined.is_none() && data.is_empty() {
+        return (Inbound::Discard, None);
     }
+    (to, rejoined)
 }
 
 /// Hand routed bytes to the protocol: `payload` when they are already a
@@ -3320,24 +3520,34 @@ fn deliver_inbound(
 /// the read, which can then give the slot back at once, before the
 /// protocol runs.
 fn deliver_slot(py: Python<'_>, core: &CoreLoop, tid: u64, slot: SlotId, len: usize) -> PyResult<()> {
-    let (route, src, payload) = core.with_net(|net, _| {
+    let (route, src, payload, rejoined) = core.with_net(|net, _| {
         let src = net.buffers.slot_ptr(slot).cast_const();
-        let route = route_inbound(py, net, tid, src, len);
-        let payload = matches!(route, Inbound::Plain(_)).then(|| {
+        let (route, rejoined) = route_inbound(py, net, tid, src, len);
+        let payload = (rejoined.is_none() && matches!(route, Inbound::Plain(_))).then(|| {
             // SAFETY: `src` is the slot's `len` received bytes;
             // bytes objects are not GC-tracked, so allocating
             // one in the cell runs no Python.
             let obj = unsafe { ffi::PyBytes_FromStringAndSize(src.cast(), len as ffi::Py_ssize_t) };
             unsafe { Bound::from_owned_ptr_or_err(py, obj) }.map(Bound::unbind)
         });
-        if !matches!(route, Inbound::Buffered(..)) {
+        // (rejoined: the slot's bytes were copied in behind the held ones)
+        if rejoined.is_some() || !matches!(route, Inbound::Buffered(..)) {
             net.buffers.release(slot);
         }
-        (route, src, payload)
+        (route, src, payload, rejoined)
     })?;
+    if let Some(all) = rejoined {
+        return deliver_inbound(py, core, tid, route, None, all.as_ptr(), all.len());
+    }
     match (payload, &route) {
         (Some(payload), _) => {
-            let payload = payload?;
+            // No memory for the bytes object: fatal for this connection, as
+            // a failed recv() is for asyncio's, not an error that leaves
+            // `run_forever` and takes every other connection with it.
+            let payload = match payload {
+                Ok(payload) => payload,
+                Err(e) => return fatal_protocol_error::<()>(py, core, tid, Err(e), FATAL_READ_ERROR),
+            };
             // (the slot is gone: `src` no longer points at anything)
             deliver_inbound(py, core, tid, route, Some(&payload), std::ptr::null(), 0)?;
         }
@@ -3409,12 +3619,24 @@ fn dispatch_one_event(py: Python<'_>, slf: &Bound<'_, CoreLoop>, event: NetEvent
                         ffi::PyBytes_Size(payload.as_ptr()) as usize,
                     )
                 };
-                let route = core.with_net(|net, _| route_inbound(py, net, tid, src, len))?;
-                deliver_inbound(py, core, tid, route, Some(&payload), src, len)?;
+                let (route, rejoined) = core.with_net(|net, _| route_inbound(py, net, tid, src, len))?;
+                match rejoined {
+                    Some(all) => deliver_inbound(py, core, tid, route, None, all.as_ptr(), all.len())?,
+                    None => deliver_inbound(py, core, tid, route, Some(&payload), src, len)?,
+                }
             }
             NetEvent::HeldData { tid, data } => {
-                let route = core.with_net(|net, _| route_inbound(py, net, tid, data.as_ptr(), data.len()))?;
+                let (route, rejoined) =
+                    core.with_net(|net, _| route_inbound(py, net, tid, data.as_ptr(), data.len()))?;
+                let data = rejoined.unwrap_or(data);
                 deliver_inbound(py, core, tid, route, None, data.as_ptr(), data.len())?;
+            }
+            NetEvent::Resumed { tid } => {
+                let (route, held) =
+                    core.with_net(|net, _| route_inbound(py, net, tid, std::ptr::null(), 0))?;
+                if let Some(held) = held {
+                    deliver_inbound(py, core, tid, route, None, held.as_ptr(), held.len())?;
+                }
             }
             NetEvent::RecvFailed { tid, os_error } => {
                 // A no-op if the callbacks that took its data aborted it;
@@ -3478,12 +3700,21 @@ fn dispatch_one_event(py: Python<'_>, slf: &Bound<'_, CoreLoop>, event: NetEvent
                     core.guard_protocol_call(py, datagram_received.call1(py, (payload, addr_obj)))?;
                 }
             }
-            NetEvent::DgramError { did, err } => {
+            NetEvent::DgramError { did, err, callback } => {
                 // A closing endpoint still reports errors of the sends it
-                // drains, as asyncio's does; an aborted one reports nothing.
-                let error_received = core.with_net(|net, _| {
-                    net.datagrams.get(&did).filter(|e| !e.conn_lost).map(|e| e.error_received.clone_ref(py))
+                // drains, as asyncio's does -- the last of them after the
+                // endpoint itself is gone (`callback`); an aborted one
+                // reports nothing.
+                let live = core.with_net(|net, _| {
+                    net.datagrams.get(&did).map(|e| {
+                        (!e.aborted.load(Ordering::Relaxed) && !e.conn_lost)
+                            .then(|| e.error_received.clone_ref(py))
+                    })
                 })?;
+                let error_received = match live {
+                    Some(current) => current, // still there: its protocol as of now
+                    None => callback.filter(|f| !f.aborted.load(Ordering::Relaxed)).map(|f| f.error_received),
+                };
                 if let Some(error_received) = error_received {
                     let exc_obj = os_err(py, err);
                     core.guard_protocol_call(py, error_received.call1(py, (exc_obj,)))?;
@@ -3503,11 +3734,18 @@ fn dispatch_one_event(py: Python<'_>, slf: &Bound<'_, CoreLoop>, event: NetEvent
                 // and not to a protocol set_protocol() installed since,
                 // which starts unpaused. (A closing transport still gets
                 // it while its output drains, as in asyncio.)
-                let owed = core.with_net(|net, _| match net.transports.get(&tid) {
-                    Some(e) if !e.conn_lost => {
-                        matches!(&e.proto, ProtoKind::Py(p) if p.resume_writing.is(&resume_writing))
+                // ...and only if it is still owed: a write that filled the
+                // queue again since has withdrawn it (`maybe_pause`). The
+                // flag is taken by the event of the protocol it was set
+                // for, so a stale event of a replaced protocol cannot
+                // use up the resume its successor is waiting for.
+                let owed = core.with_net(|net, _| match net.transports.get_mut(&tid) {
+                    Some(e) => {
+                        let current = !e.conn_lost
+                            && matches!(&e.proto, ProtoKind::Py(p) if p.resume_writing.is(&resume_writing));
+                        current && std::mem::take(&mut e.resume_pending)
                     }
-                    _ => false,
+                    None => false,
                 })?;
                 let res = if owed {
                     report_flow_control_error(py, core, tid, resume_writing.call0(py), RESUME_WRITING_FAILED)
@@ -4017,7 +4255,7 @@ pub(crate) fn wire_stream(
         return Err(io_error(e));
     }
     let tid = core.with_net(|net, _| net.next_id())?;
-    let transport = Py::new(py, Transport::new(slf.clone().unbind(), tid, peer, name))?;
+    let transport = Py::new(py, Transport::new(slf.clone().unbind(), tid, peer, name, (high, low)))?;
     if let Some(server) = &server {
         // asyncio counts the connection from the transport's creation.
         core.guard_protocol_call(py, server.call_method0(py, intern!(py, "_attach")))?;
@@ -4041,6 +4279,7 @@ pub(crate) fn wire_stream(
                 low_water: low,
                 reading_paused: false,
                 proto_paused: false,
+                resume_pending: false,
                 closing: false,
                 conn_lost: false,
                 eof_wanted: false,
@@ -4133,6 +4372,7 @@ pub(crate) fn wire_http(
                 low_water: low,
                 reading_paused: false,
                 proto_paused: false,
+                resume_pending: false,
                 closing: false,
                 conn_lost: false,
                 eof_wanted: false,
@@ -4301,6 +4541,13 @@ pub struct Transport {
     /// read from any thread.
     closing: AtomicBool,
     queued: AtomicUsize,
+    /// The write-buffer limits (low, high), kept here as well as on the
+    /// entry: asyncio's transports go on answering
+    /// `get_write_buffer_limits()` -- and taking
+    /// `set_write_buffer_limits()` -- after the connection is gone, and
+    /// the entry is gone with it.
+    low_water: AtomicUsize,
+    high_water: AtomicUsize,
 }
 
 /// `asyncio.trsock.TransportSocket`, looked up once.
@@ -4323,6 +4570,7 @@ impl Transport {
         tid: u64,
         peername: Option<Py<PyAny>>,
         sockname: Option<Py<PyAny>>,
+        (high_water, low_water): (usize, usize),
     ) -> Self {
         Transport {
             core,
@@ -4335,6 +4583,8 @@ impl Transport {
             sendfile: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             queued: AtomicUsize::new(0),
+            low_water: AtomicUsize::new(low_water),
+            high_water: AtomicUsize::new(high_water),
         }
     }
 
@@ -4374,6 +4624,28 @@ impl Transport {
         std::mem::replace(&mut *slot, protocol)
     }
 
+    /// A closed socket object of this connection's address family (read
+    /// off the shape of its addresses), or None if one cannot be made.
+    fn closed_socket(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+        let socket_mod = py.import("socket").ok()?;
+        let addr = self.sockname.as_ref().or(self.peername.as_ref()).map(|a| a.bind(py));
+        let family = match addr {
+            Some(a) if a.is_instance_of::<PyTuple>() => match a.len().ok()? {
+                4 => "AF_INET6",
+                _ => "AF_INET",
+            },
+            Some(_) if socket_mod.hasattr("AF_UNIX").ok()? => "AF_UNIX",
+            _ => "AF_INET",
+        };
+        let sock = socket_mod
+            .getattr(intern!(py, "socket"))
+            .ok()?
+            .call1((socket_mod.getattr(family).ok()?, socket_mod.getattr("SOCK_STREAM").ok()?))
+            .ok()?;
+        sock.call_method0(intern!(py, "close")).ok()?;
+        Some(sock.unbind())
+    }
+
     /// `get_extra_info("socket")`.
     ///
     /// Protocols and libraries reach for this through the standard
@@ -4395,8 +4667,18 @@ impl Transport {
         let found = core.with_net(|net, _| {
             net.transports.get(&self.tid).map(|e| (e.owner.as_ref().map(|o| o.clone_ref(py)), e.socket))
         })?;
-        // Gone before anyone asked: there is no socket left to describe.
-        let Some((owner, raw)) = found else { return Ok(None) };
+        // Gone before anyone asked. asyncio's transports still answer with
+        // their TransportSocket -- over a socket that is closed by now,
+        // fileno() -1 -- so code that asks for the socket and then for its
+        // family, or just logs it, works there. The same here: a closed
+        // socket of the connection's family stands in for the one that is
+        // gone.
+        let Some((owner, raw)) = found else {
+            let Some(sock) = self.closed_socket(py) else { return Ok(None) };
+            let ts = transport_socket(py, sock)?;
+            let _ = self.trsock.set(py, ts);
+            return Ok(self.trsock.get(py).map(|t| t.clone_ref(py)));
+        };
         let sock = match owner {
             Some(owner) => owner,
             None => {
@@ -4410,13 +4692,16 @@ impl Transport {
                     }
                     _ => false,
                 })?;
-                if !kept {
+                if kept {
+                    sock
+                } else {
                     // Torn down meanwhile, its handle closed or about to be:
-                    // this object must not own it.
+                    // this object must not own it, and the same stand-in
+                    // answers as when the connection was already gone.
                     detach_socket_object(py, &sock);
-                    return Ok(None);
+                    let Some(sock) = self.closed_socket(py) else { return Ok(None) };
+                    sock
                 }
-                sock
             }
         };
         let ts = transport_socket(py, sock)?;
@@ -4506,6 +4791,7 @@ fn report_flow_control_error(
 }
 
 const DATA_RECEIVED_FAILED: &str = "Fatal error: protocol.data_received() call failed.";
+const FATAL_READ_ERROR: &str = "Fatal read error on socket transport";
 const EOF_RECEIVED_FAILED: &str = "Fatal error: protocol.eof_received() call failed.";
 const GET_BUFFER_FAILED: &str = "Fatal error: protocol.get_buffer() call failed.";
 const BUFFER_UPDATED_FAILED: &str = "Fatal error: protocol.buffer_updated() call failed.";
@@ -4523,9 +4809,12 @@ fn check_write_type(data: &Bound<'_, PyAny>) -> PyResult<()> {
         return Ok(());
     }
     let name = data.get_type().name().map(|n| n.to_string()).unwrap_or_else(|_| "?".to_owned());
-    Err(pyo3::exceptions::PyTypeError::new_err(format!(
-        "data argument must be a bytes-like object, not '{name}'"
-    )))
+    // asyncio reworded it in 3.13.
+    #[cfg(Py_3_13)]
+    let message = format!("data argument must be a bytes, bytearray, or memoryview object, not '{name}'");
+    #[cfg(not(Py_3_13))]
+    let message = format!("data argument must be a bytes-like object, not '{name}'");
+    Err(pyo3::exceptions::PyTypeError::new_err(message))
 }
 
 /// `_socket.socket.detach`, looked up once (see `detach_socket_object`).
@@ -4702,6 +4991,54 @@ impl Transport {
         Ok(())
     }
 
+    /// asyncio's `writelines()` from 3.12, where it stopped being
+    /// `write(b"".join(...))` and became a method of its own: it names
+    /// itself in its errors, returns for an empty list before looking at
+    /// anything else, and takes any object `memoryview()` takes.
+    #[cfg(Py_3_12)]
+    fn writelines(&self, py: Python<'_>, list_of_data: Bound<'_, PyAny>) -> PyResult<()> {
+        if self.eof.load(Ordering::Relaxed) {
+            return Err(PyRuntimeError::new_err("Cannot call writelines() after write_eof()"));
+        }
+        if self.sendfile.load(Ordering::Relaxed) {
+            return Err(PyRuntimeError::new_err("unable to writelines; sendfile is in progress"));
+        }
+        if !list_of_data.is_truthy()? {
+            return Ok(());
+        }
+        // 3.13 gives up on a lost connection here, before it has looked
+        // at the items; 3.12 looks at them first.
+        #[cfg(Py_3_13)]
+        {
+            let core = self.core_ref(py);
+            let lost = core.try_with_net(|net, _| net.transports.get(&self.tid).is_none_or(|e| e.conn_lost));
+            if lost == Some(true) {
+                return Ok(());
+            }
+        }
+        // All or nothing, as asyncio's (which converts every item before
+        // it queues one): a bad item must not leave the ones before it
+        // already queued.
+        let mut items = Vec::new();
+        for item in list_of_data.try_iter()? {
+            let item = item?;
+            if item.is_instance_of::<PyBytes>() {
+                items.push(item);
+            } else {
+                // memoryview(item): asyncio's own conversion, and its
+                // TypeError for an object with no buffer.
+                items.push(unsafe {
+                    Bound::from_owned_ptr_or_err(py, ffi::PyMemoryView_FromObject(item.as_ptr()))?
+                });
+            }
+        }
+        for item in items {
+            self.write(py, item)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(Py_3_12))]
     fn writelines(&self, py: Python<'_>, list_of_data: Bound<'_, PyAny>) -> PyResult<()> {
         // All or nothing, as asyncio's (which joins the items first): a
         // bad item must not leave the ones before it already queued.
@@ -4782,7 +5119,14 @@ impl Transport {
 
     fn get_write_buffer_limits(&self, py: Python<'_>) -> PyResult<(usize, usize)> {
         let core = self.core_ref(py);
-        core.with_net(|net, _| net.transports.get(&self.tid).map_or((0, 0), |e| (e.low_water, e.high_water)))
+        // The mirrors answer when the state is out of reach, as for
+        // `get_write_buffer_size()`, and once the connection is gone.
+        let live = core
+            .try_with_net(|net, _| net.transports.get(&self.tid).map(|e| (e.low_water, e.high_water)))
+            .flatten();
+        Ok(live.unwrap_or_else(|| {
+            (self.low_water.load(Ordering::Relaxed), self.high_water.load(Ordering::Relaxed))
+        }))
     }
 
     #[pyo3(signature = (high=None, low=None))]
@@ -4830,6 +5174,11 @@ impl Transport {
             e.low_water = low;
             maybe_pause(py, net, reactor.backend_mut(), self.tid)
         })?;
+        // What `get_write_buffer_limits()` reports when it cannot ask the
+        // state: stored only now, so a call refused above (from another
+        // thread) leaves it reporting the limits actually in force.
+        self.high_water.store(high, Ordering::Relaxed);
+        self.low_water.store(low, Ordering::Relaxed);
         core.drain_graveyards(py)?;
         schedule_pending_lost(py, core)?;
         if let Some(pause_writing) = pause {
@@ -5016,8 +5365,10 @@ impl Transport {
                 // the new one the resume owed to the old one's pause
                 // broke start_tls (sslproto's resume_writing asserts it
                 // was paused). If the queue is still over the mark, the
-                // next write pauses the new protocol properly.
+                // next write pauses the new protocol properly. A resume
+                // still queued for the old protocol is owed to nobody now.
                 entry.proto_paused = false;
+                entry.resume_pending = false;
                 match old {
                     ProtoKind::Py(old) => {
                         net.graveyard_py.push(old.protocol);

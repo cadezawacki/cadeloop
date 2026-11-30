@@ -156,6 +156,12 @@ struct Refs {
     a0: Option<Py<PyAny>>,
     a1: Option<Py<PyAny>>,
     source_tb: Option<Py<PyAny>>,
+    /// The scratch context a snapshot handle's callback ran in, kept only
+    /// when the callback raised: `get_context()` then answers with it, so
+    /// the exception handler sees what the callback had set before it
+    /// failed (3.12 runs the handler in the handle's context).
+    #[cfg(Py_3_12)]
+    ran_in: Option<Py<PyAny>>,
 }
 
 /// A private sentinel in `Refs::a1` meaning "`a0` is the argument tuple".
@@ -181,7 +187,15 @@ impl Refs {
             CallArgs::Two(a, b) => (Some(a), Some(b)),
             CallArgs::Many(t) => (Some(t.into_any()), Some(many_marker(py)?.clone_ref(py))),
         };
-        Ok(Refs { callback: Some(callback), context: Some(context), a0, a1, source_tb })
+        Ok(Refs {
+            callback: Some(callback),
+            context: Some(context),
+            a0,
+            a1,
+            source_tb,
+            #[cfg(Py_3_12)]
+            ran_in: None,
+        })
     }
 
     /// The arguments as asyncio's `Handle._args` tuple (None once released).
@@ -299,7 +313,7 @@ impl Handle {
         let repr = if self.debug {
             match self.callback_and_args(py) {
                 Ok(Some((cb, args))) => {
-                    let text = format_callback_source(py, cb.bind(py), args.bind(py))
+                    let text = format_callback_source(py, cb.bind(py), args.bind(py), true)
                         .unwrap_or_else(|_| "<callback>".to_owned());
                     Some(pyo3::types::PyString::new(py, &text).into_any().unbind())
                 }
@@ -311,7 +325,11 @@ impl Handle {
         let taken = self.refs.with(py, |r| {
             r.context.as_ref()?; // released already
             let cb = std::mem::replace(&mut r.callback, repr);
-            Some((cb, r.context.take(), r.a0.take(), r.a1.take()))
+            #[cfg(Py_3_12)]
+            let ran_in = r.ran_in.take();
+            #[cfg(not(Py_3_12))]
+            let ran_in: Option<Py<PyAny>> = None;
+            Some((cb, r.context.take(), r.a0.take(), r.a1.take(), ran_in))
         });
         drop(taken);
     }
@@ -374,7 +392,7 @@ impl Handle {
         if let Some(text) = saved {
             info.push(text.bind(py).str()?.to_string());
         } else if let Some((cb, args)) = self.callback_and_args(py)? {
-            info.push(format_callback_source(py, cb.bind(py), args.bind(py))?);
+            info.push(format_callback_source(py, cb.bind(py), args.bind(py), self.debug)?);
         }
         if let Some(tb) = tb {
             let tb = tb.bind(py);
@@ -442,6 +460,32 @@ impl Handle {
         self.is_cancelled()
     }
 
+    /// asyncio's `Handle.get_context()` (3.12): the context the callback
+    /// runs in, which `call_exception_handler` runs the handler in too.
+    ///
+    /// A callback scheduled without `context=` runs in a scratch context
+    /// holding a shared snapshot's variables (`ctxsnap`), so what is
+    /// returned for one is a copy of the snapshot: the same variables,
+    /// and nothing the caller does in it reaches the other callbacks that
+    /// share the snapshot. Once such a callback has raised, it is the
+    /// very context it ran in, with whatever it set before failing --
+    /// which is what an exception handler is there to look at. None once
+    /// the loop is done with the handle.
+    #[cfg(Py_3_12)]
+    fn get_context(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        let (ran_in, context) = self.refs.with(py, |r| {
+            (r.ran_in.as_ref().map(|c| c.clone_ref(py)), r.context.as_ref().map(|c| c.clone_ref(py)))
+        });
+        if ran_in.is_some() && context.is_some() {
+            return Ok(ran_in);
+        }
+        match context {
+            // SAFETY: a snapshot handle's context is a live Context.
+            Some(snap) if self.snapshot => unsafe { crate::ctxsnap::own_copy(py, snap.as_ptr()) }.map(Some),
+            other => Ok(other),
+        }
+    }
+
     // asyncio's private attributes, read by asyncio itself (the slow-
     // callback report's `_format_handle`, `_source_traceback` in debug
     // messages) and by introspection tools.
@@ -476,16 +520,31 @@ impl Handle {
 
 /// `asyncio.format_helpers._format_callback_source(callback, args)`: the
 /// callback's name with its arguments, plus its definition site.
+///
+/// From 3.13 asyncio prints the arguments only in debug mode -- they may
+/// hold secrets -- and `()` otherwise; `debug` is whether this handle was
+/// made in debug mode. Before 3.13 they are always printed.
 fn format_callback_source(
     py: Python<'_>,
     callback: &Bound<'_, PyAny>,
     args: &Bound<'_, PyAny>,
+    debug: bool,
 ) -> PyResult<String> {
     static FMT: pyo3::sync::PyOnceLock<Py<PyAny>> = pyo3::sync::PyOnceLock::new();
     let f = FMT.get_or_try_init(py, || {
         Ok::<_, PyErr>(py.import("asyncio.format_helpers")?.getattr("_format_callback_source")?.unbind())
     })?;
-    f.call1(py, (callback, args))?.extract(py)
+    #[cfg(Py_3_13)]
+    {
+        let kwargs = pyo3::types::PyDict::new(py);
+        kwargs.set_item(pyo3::intern!(py, "debug"), debug)?;
+        f.call(py, (callback, args), Some(&kwargs))?.extract(py)
+    }
+    #[cfg(not(Py_3_13))]
+    {
+        let _ = debug;
+        f.call1(py, (callback, args))?.extract(py)
+    }
 }
 
 /// asyncio.TimerHandle equivalent. Cancellation tombstones the heap entry
@@ -719,6 +778,17 @@ pub fn run_handle(py: Python<'_>, handle: &Handle, scratch: &mut Scratch) -> PyR
             }
         }
         if fresh {
+            // A failed callback's scratch context goes to the handle
+            // instead of back to the pool (see `Refs::ran_in`): the report
+            // that follows runs the exception handler in it.
+            #[cfg(Py_3_12)]
+            if res.is_err() {
+                let kept = Bound::from_owned_ptr(py, ctx).unbind();
+                handle.refs.with(py, |r| r.ran_in = Some(kept));
+            } else {
+                scratch.give_back(py, ctx);
+            }
+            #[cfg(not(Py_3_12))]
             scratch.give_back(py, ctx);
         } else {
             ffi::Py_DECREF(ctx);

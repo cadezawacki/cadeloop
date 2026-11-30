@@ -16,6 +16,7 @@ import asyncio
 import concurrent.futures
 import contextvars
 import errno
+import functools
 import io
 import os
 import signal as signal_module
@@ -28,7 +29,7 @@ import time
 import traceback
 import warnings
 import weakref
-from asyncio import base_events, constants, events, format_helpers, futures, tasks
+from asyncio import base_events, constants, events, format_helpers, futures, tasks, timeouts
 
 # asyncio's own logger, as uvloop uses it too: "Task exception was never
 # retrieved", exception-handler output and slow-callback warnings are
@@ -37,7 +38,22 @@ from asyncio import base_events, constants, events, format_helpers, futures, tas
 from asyncio.log import logger
 
 from . import _core
-from .tcp import TcpSurface, _DatagramTransport, _fileno, _seekable
+from .tcp import _PY312, _PY313, TcpSurface, _DatagramTransport, _fileno, _seekable
+
+
+def _exception_of_its_own(exc):
+    """A copy of ``exc`` to raise in one of several tasks that all waited
+    for the same thing: same type, same arguments, the traceback of where
+    it was first raised. The original, when its type cannot be copied."""
+    import copy
+
+    try:
+        own = copy.copy(exc)
+    except Exception:
+        return exc
+    if type(own) is not type(exc):
+        return exc
+    return own.with_traceback(exc.__traceback__)
 
 __all__ = ["Loop"]
 
@@ -59,7 +75,7 @@ def _not_yet(feature: str, key: str):
     )
 
 
-# asyncio's own, not a copy of it: anyio recognises the task
+# asyncio's own, not a copy of it: anyio recognizes the task
 # run_until_complete() drives -- its "root task", which it pools the
 # worker threads behind to_thread.run_sync under -- by this very function
 # (uvloop's by module name). With an identical copy, no task was ever the
@@ -85,19 +101,29 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
         rio_rq_send: int = 32,
         dns_cache: bool = False,
         dns_cache_ttl: float = 5.0,
+        resolver_threads: int = 0,
         tfo: bool = False,
         loopback_fast_path: bool = True,
         adaptive_spin: bool = True,
+        native_tls: bool | None = None,
     ):
+        # Checked before anything is built: there is no half-made loop to
+        # take apart when it is wrong.
+        if isinstance(resolver_threads, bool) or not isinstance(resolver_threads, int):
+            raise TypeError(f"resolver_threads must be an int, got {resolver_threads!r}")
+        if resolver_threads < 0:
+            raise ValueError("resolver_threads must be >= 0")
         # Backend resolution: explicit arg > CADELOOP_BACKEND env (lets the
         # whole test/bench suite run against a chosen backend, e.g. "rio"
         # on Windows) > "auto".
         if backend is None:
             backend = os.environ.get("CADELOOP_BACKEND", "auto")
         if backend == "rio":
-            # R-020: 'auto' deliberately avoids RIO until it's validated on
-            # real hardware (docs/roadmap.md M3) — an explicit request gets
-            # a loud, dismissible warning rather than a silent footgun.
+            # R-020: 'auto' never selects RIO -- it has not worked on any
+            # Windows machine it was run on, for reasons inside Windows,
+            # and work on it has stopped (docs/roadmap.md M3). An explicit
+            # request gets a loud, dismissible warning rather than a
+            # silent footgun.
             # cadeloop.Config/serve() additionally require
             # CADELOOP_ALLOW_EXPERIMENTAL_RIO=1 for this exact reason; this
             # low-level constructor stays unblocked for RIO diagnosis
@@ -123,6 +149,14 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
             adaptive_spin=adaptive_spin,
         )
         self._core = core
+        # R-059: TLS for create_connection/create_server/start_tls driven
+        # by the Rust port of asyncio.sslproto (cadeloop._core.SSLProtocol)
+        # instead of the standard library's. Explicit argument, else the
+        # CADELOOP_NATIVE_TLS environment variable, else off.
+        if native_tls is None:
+            asked = os.environ.get("CADELOOP_NATIVE_TLS", "")
+            native_tls = asked.strip().lower() in ("1", "true", "yes", "on")
+        self._native_tls = bool(native_tls)
         self._accept_pool = accept_pool  # R-032
         self._signal_handlers = {}
         self._signal_wakeup_pair = None  # R-052, made on first main-thread run
@@ -161,13 +195,12 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
             "is_running": core.is_running,
             "is_closed": core.is_closed,
             "get_debug": core.get_debug,
-            "stats": core.stats,  # R-103
         }
         cls = type(self)
         overridden = {n for n in natives if getattr(cls, n) is not getattr(Loop, n)}
         if overridden & {"time", "call_at"}:
             # asyncio's call_later is call_at(time() + delay): an override
-            # of either must be honoured by it too.
+            # of either must be honored by it too.
             overridden.add("call_later")
         for name, native in natives.items():
             if name not in overridden:
@@ -188,6 +221,14 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
         # asked for otherwise.
         self._dns_cache_enabled = dns_cache
         self._dns_cache_ttl = dns_cache_ttl
+        # ADR-44. 0: lookups run in the default executor, as asyncio's do.
+        # N: on up to N threads of their own, one lookup per name at a time.
+        self._resolver_threads = resolver_threads
+        self._resolver = None  # the pool, made by the first lookup
+        self._dns_inflight: dict = {}
+        self._dns_lookups = 0
+        self._dns_coalesced = 0
+        self._dns_cache_hits = 0
         self._asyncgens = weakref.WeakSet()
         self._asyncgens_shutdown_called = False
         self._coroutine_origin_tracking_enabled = False
@@ -365,7 +406,7 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
         # down. Leaving handlers installed pointed the signal module at a
         # _dispatch that returns immediately once the loop is closed, so
         # SIGINT/SIGTERM were silently swallowed for the rest of the
-        # process instead of resuming default behaviour -- and the closed
+        # process instead of resuming default behavior -- and the closed
         # loop stayed referenced from the signal module. Matches what the
         # stdlib Unix loop does in its own close().
         for sig in list(self._signal_handlers):
@@ -378,6 +419,13 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
         if self._default_executor is not None:
             self._default_executor.shutdown(wait=False)
             self._default_executor = None
+        if self._resolver is not None:
+            # Lookups still queued have nobody left to answer to; one a
+            # thread is in the middle of runs to its end, as it would in
+            # the default executor.
+            self._resolver.shutdown(wait=False, cancel_futures=True)
+            self._resolver = None
+        self._dns_inflight.clear()
         self._core.close()
 
     def _check_closed(self):
@@ -460,7 +508,7 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
         if cls.time is Loop.time and cls.call_at is Loop.call_at:
             return self._fast_call_later(delay, callback, *args, context=context)
         # asyncio's own definition, so an overridden time() or call_at()
-        # is honoured.
+        # is honored.
         timer = self.call_at(self.time() + delay, callback, *args, context=context)
         if timer._source_traceback:
             del timer._source_traceback[-1]
@@ -485,7 +533,11 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
         return self._core.get_debug()
 
     def stats(self):
-        return self._core.stats()
+        stats = self._core.stats()  # R-103
+        stats["dns_lookups"] = self._dns_lookups
+        stats["dns_coalesced"] = self._dns_coalesced
+        stats["dns_cache_hits"] = self._dns_cache_hits
+        return stats
 
     def _rebind_task_fastpath(self):
         """(Re)install the native create_task/create_future fast paths.
@@ -541,25 +593,92 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
             raise TypeError("executor must be ThreadPoolExecutor instance")
         self._default_executor = executor
 
-    # Lookups run in the default executor, as asyncio's do, so that
-    # set_default_executor() governs them too (a private pool ignored it:
-    # an application sizing or instrumenting its executor saw no DNS
-    # work there). Callers skip them altogether for numeric hosts
-    # (TcpSurface._ensure_resolved).
+    # Where a lookup runs (ADR-44). With resolver_threads=0, a plain
+    # Loop()'s default: in the default executor, as asyncio's do, so that
+    # set_default_executor() governs them too (an application sizing or
+    # instrumenting its executor sees its DNS work there). With
+    # resolver_threads=N, serve()'s default: on up to N threads that do
+    # nothing else, so a lookup never waits behind the application's own
+    # blocking calls -- an executor whose threads are all inside database
+    # queries would otherwise hold every new outgoing connection until one
+    # returned -- and concurrent lookups of one name are one lookup.
+    # Either way the answer is the operating system's (getaddrinfo: hosts
+    # file, search domains, split DNS), and callers skip it altogether for
+    # numeric hosts (TcpSurface._ensure_resolved).
 
     async def getaddrinfo(self, host, port, *, family=0, type=0, proto=0, flags=0):
         key = (host, port, family, type, proto, flags)
         if self._dns_cache_enabled:
             hit = self._dns_cache.get(key)
             if hit is not None and hit[0] > self.time():
+                self._dns_cache_hits += 1
                 return hit[1]
+        if self._resolver_threads:
+            shared = self._dns_inflight.get(key)
+            if shared is None:
+                shared = self._start_lookup(key)
+            else:
+                self._dns_coalesced += 1
+            # shield: a caller that is cancelled leaves the lookup to the
+            # others waiting for it. Each gets a list of its own -- and, if
+            # the lookup failed, an exception of its own: one object raised
+            # in every waiting task would carry whichever task raised it
+            # last in its traceback, and keep that task's frames alive for
+            # as long as any of the others held on to the error.
+            failure = None
+            try:
+                result = await asyncio.shield(shared)
+            except Exception as exc:
+                if not shared.done() or shared.cancelled() or shared.exception() is not exc:
+                    raise
+                failure = _exception_of_its_own(exc)
+            if failure is not None:
+                try:
+                    raise failure
+                finally:
+                    failure = None  # not left in this frame, which its traceback references
+            # (`type` is this function's own parameter.)
+            return list(result) if isinstance(result, list) else result
+        self._dns_lookups += 1
         getaddr_func = self._getaddrinfo_debug if self.get_debug() else socket.getaddrinfo
         result = await self.run_in_executor(None, getaddr_func, host, port, family, type, proto, flags)
+        self._remember_lookup(key, result)
+        return result
+
+    def _remember_lookup(self, key, result):
         if self._dns_cache_enabled:
             if len(self._dns_cache) > 1024:
                 self._dns_cache.clear()
             self._dns_cache[key] = (self.time() + self._dns_cache_ttl, result)
-        return result
+
+    def _resolver_pool(self):
+        self._check_closed()
+        pool = self._resolver
+        if pool is None:
+            # Threads start as lookups need them, and stay.
+            pool = self._resolver = concurrent.futures.ThreadPoolExecutor(
+                max_workers=self._resolver_threads, thread_name_prefix="cadeloop-dns"
+            )
+        return pool
+
+    def _start_lookup(self, key):
+        getaddr_func = self._getaddrinfo_debug if self.get_debug() else socket.getaddrinfo
+        shared = futures.wrap_future(self._resolver_pool().submit(getaddr_func, *key), loop=self)
+        self._dns_lookups += 1
+        self._dns_inflight[key] = shared
+        # Added before any waiter's callback, so it runs before they do: a
+        # caller that looks the name up again the moment it has its answer
+        # finds the cache filled, or starts a fresh lookup -- never this
+        # finished one.
+        shared.add_done_callback(functools.partial(self._lookup_finished, key))
+        return shared
+
+    def _lookup_finished(self, key, shared):
+        if self._dns_inflight.get(key) is shared:
+            del self._dns_inflight[key]
+        # A failure is each waiter's to raise, and is not remembered.
+        if not shared.cancelled() and shared.exception() is None:
+            self._remember_lookup(key, shared.result())
 
     def _getaddrinfo_debug(self, host, port, family, type, proto, flags):
         # base_events' debug-mode lookup log. Runs in the executor, so it
@@ -586,18 +705,43 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
         return addrinfo
 
     async def getnameinfo(self, sockaddr, flags=0):
+        if self._resolver_threads:
+            pool = self._resolver_pool()
+            return await futures.wrap_future(pool.submit(socket.getnameinfo, sockaddr, flags), loop=self)
         return await self.run_in_executor(None, socket.getnameinfo, sockaddr, flags)
 
-    async def shutdown_default_executor(self):
+    async def shutdown_default_executor(self, timeout=None):  # noqa: ASYNC109 -- asyncio's signature
+        """Shut the default executor down, waiting for its threads.
+
+        `timeout` (asyncio's from 3.12, taken on every version): how long
+        to wait for them. Past it a RuntimeWarning is issued and the
+        executor is left to finish without being waited for.
+        """
         self._executor_shutdown_called = True
         if self._default_executor is None:
             return
         future = self.create_future()
         thread = threading.Thread(target=self._do_shutdown, args=(future,))
         thread.start()
+        if timeout is None and not _PY312:
+            # 3.11, as it always was: the thread is joined even when the
+            # wait is cancelled.
+            try:
+                await future
+            finally:
+                thread.join()
+            return
         try:
-            await future
-        finally:
+            async with timeouts.timeout(timeout):
+                await future
+        except TimeoutError:
+            warnings.warn(
+                f"The executor did not finishing joining its threads within {timeout} seconds.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            self._default_executor.shutdown(wait=False)
+        else:
             thread.join()
 
     def _do_shutdown(self, future):
@@ -717,7 +861,23 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
                 )
             return
         try:
-            self._exception_handler(self, context)
+            ctx = None
+            if _PY312:
+                # 3.12: the handler runs in the context of what failed --
+                # the task, else the future if it is one, else the handle
+                # -- so the context variables set where the work was
+                # started are the ones the handler reads.
+                thing = context.get("task")
+                if thing is None:
+                    thing = context.get("future")
+                if thing is None:
+                    thing = context.get("handle")
+                if thing is not None and hasattr(thing, "get_context"):
+                    ctx = thing.get_context()
+            if ctx is not None and hasattr(ctx, "run"):
+                ctx.run(self._exception_handler, self, context)
+            else:
+                self._exception_handler(self, context)
         except (SystemExit, KeyboardInterrupt):
             raise
         except BaseException as exc:
@@ -743,7 +903,13 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
 
     def _on_callback_error(self, handle, exc):
         # asyncio's Handle._run report, same message and keys.
-        cb = format_helpers._format_callback_source(handle._callback, handle._args)
+        if _PY313:
+            # The arguments only in debug mode, from 3.13 on.
+            cb = format_helpers._format_callback_source(
+                handle._callback, handle._args, debug=self.get_debug()
+            )
+        else:
+            cb = format_helpers._format_callback_source(handle._callback, handle._args)
         context = {
             "message": f"Exception in callback {cb}",
             "exception": exc,
@@ -907,7 +1073,11 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
                 )
             udp_sock = socket_module.socket(fam, socket_module.SOCK_DGRAM, proto)
             try:
-                if reuse_port:
+                # From 3.12 only for the internet families: Linux 6.12.9
+                # and later refuse SO_REUSEPORT on anything else.
+                if reuse_port and (
+                    not _PY312 or fam in (socket_module.AF_INET, socket_module.AF_INET6)
+                ):
                     if not hasattr(socket_module, "SO_REUSEPORT"):
                         raise ValueError("reuse_port not supported on this platform")
                     udp_sock.setsockopt(
@@ -1091,7 +1261,9 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
             # stdlib convention: leave the file positioned after the bytes
             # actually sent -- and alone when none were (the fallback that
             # follows positions it itself) or it has no position (a pipe).
-            if total and _seekable(file):
+            # From 3.13 it is positioned either way: at `offset` when
+            # nothing was sent.
+            if (total or _PY313) and _seekable(file):
                 file.seek(offset + total)
 
     async def _sendfile_fallback(self, transport, file, offset, count):
@@ -1396,7 +1568,18 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
         from asyncio import events as _events
         from asyncio import unix_events
 
-        with _events.get_child_watcher() as watcher:
+        if _PY312:
+            # Deprecated from 3.12 (gone in 3.14), and still what asyncio's
+            # own loop calls here -- quietly.
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                manager = _events.get_child_watcher()
+        else:
+            manager = _events.get_child_watcher()
+        with manager as entered:
+            # 3.11 goes on with what __enter__ returned, 3.12 with the
+            # watcher itself (the same object for every real watcher).
+            watcher = manager if _PY312 else entered
             if not watcher.is_active():
                 raise RuntimeError(
                     "asyncio child watcher is not activated, "
@@ -1430,8 +1613,13 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
         return transp
 
     def _child_watcher_callback(self, pid, returncode, transp):
-        # Thread-safe: the watcher reaps from its waiter thread.
-        self.call_soon_threadsafe(self.call_soon, transp._process_exited, returncode)
+        # Thread-safe: the watcher reaps from its waiter thread. Through
+        # 3.11 asyncio skips one loop iteration before the transport hears
+        # of the exit; from 3.12 it does not.
+        if _PY312:
+            self.call_soon_threadsafe(transp._process_exited, returncode)
+        else:
+            self.call_soon_threadsafe(self.call_soon, transp._process_exited, returncode)
 
     async def subprocess_shell(
         self,

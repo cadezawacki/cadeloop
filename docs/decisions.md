@@ -687,7 +687,7 @@ syscall per message, for good. After two such misses in a row the probe is
 skipped and the receive parks; level-triggered epoll reports the socket at
 the next poll if data was there after all, so nothing can be lost, only
 found one poll later. One full read in sixteen is still probed, and a hit
-puts the socket back to probing every time, so a stream is recognised
+puts the socket back to probing every time, so a stream is recognized
 within sixteen reads. Worth about 1% on the 64 KiB echo -- a syscall, no
 more -- and nothing measurable elsewhere.
 
@@ -742,3 +742,742 @@ Configuration and queries that need the state -- `set_protocol`,
 from another thread while the loop is parked; those are not calls a
 finalizer makes, and the error's advice (`call_soon_threadsafe`) is right
 for them.
+
+## ADR-37: The access log is written without the interpreter
+R-140's access log calls a Python sink once per finished request; the sink
+appends to a deque and a daemon thread turns each record into a
+`logger.info()`. That keeps a blocking handler off the loop thread, but not
+off the GIL: the writer needs it for every `LogRecord`, every format and
+every handler call, and takes it from the loop to get it. Measured on the
+plain-text benchmark (one worker, 64 connections, loopback): 136k
+requests/s without the log, 26k with it logging to a file -- 37 us of
+logging for a request that costs 7.
+
+The log can be written with no Python at all, because everything in a
+record is already native: the method is a static string, the target the
+parser's own bytes, the status and the duration numbers. `accesslog`
+(`cadeloop_core`, so it is tested without an interpreter) formats a
+finished request straight into a byte buffer inside the state cell -- text,
+or one JSON object per line -- and the tick's first phase hands the buffer
+to a writer thread that owns the file and never takes the GIL. 128k
+requests/s with it on: half a microsecond a request.
+
+The decisions inside that:
+
+- **A thread, not an inline write.** A regular file takes a write into the
+  page cache in microseconds, but standard output may be a pipe to
+  something slow, and a disk can stall. The loop never waits on either.
+- **Bounded, and honest about it.** What the writer has not written is
+  capped at 8 MiB; past that, records are dropped and counted and the count
+  is written into the log when the writer catches up (and reported by
+  `stats()`), as the logging path does.
+- **Whole lines per write, appended.** Several workers share a file without
+  a lock, and a rotator's rename is noticed by comparing the path's file
+  with the open one once a second.
+- **Escaped.** A target is the client's bytes: anything outside printable
+  ASCII, and the quote and backslash, are written as escapes, so a request
+  cannot forge a second line or a status.
+- **Opt-in beside the logging path, not instead of it.** `access_log=True`
+  keeps its meaning and its handlers; `access_log_file` is the new setting.
+
+Python still gets the records, through the *tap*: a callable given the
+finished requests as a list of tuples -- the logging sink's five values --
+once per tick rather than once per request. The first request to finish in
+a tick schedules the delivery as an ordinary loop callback, so it runs
+after everything else that tick finishes, and a tap that raises is reported
+like any callback. Measured with a tap that counts: 140k requests/s, inside
+the noise of no logging. The tap's callable is stored next to the loop's
+own bound method, which is a reference cycle through the loop, so
+`__traverse__` reports both and `__clear__` lets the log go.
+
+## ADR-38: TLS on the loop's own transports is a port of sslproto, not a new design
+R-059 left client-side `ssl=`, `start_tls` and `create_server(ssl=)` on
+`asyncio.sslproto`, as uvloop's first versions did. Measured on a TLS echo
+(one worker, 64 connections, loopback) that path was slower than uvloop's:
+76k messages/s against 83k at 1 KiB, 30k against 46k at 16 KiB, and 256 KiB
+of memory for every connection, because sslproto allocates and zero-fills a
+receive buffer of that size in its constructor. Profiled, the interpreter
+was 37% of the server's CPU (15% under uvloop, whose sslproto is compiled):
+a dozen Python frames around four C calls per message.
+
+There were two ways to remove it. One was to extend the HTTP engine's TLS
+(ADR-11's phase-2 `tls_ingest`/`tls_flush_conn`) into the transport itself.
+That code is small because the engine's needs are small: it serves, it
+never connects; a failed handshake is dropped without telling anyone; there
+is no handshake or shutdown timeout, no flow control toward an application
+protocol, no `start_tls`, no buffered protocols. Everything it lacks is
+exactly what makes a general TLS transport hard, and what libraries depend
+on down to the exception type.
+
+The other was to port sslproto as it is: the same two objects (a protocol
+for the transport underneath, a transport for the application), the same
+five states, one function per method under the same name, driving the same
+`SSLObject` over the same pair of `MemoryBIO`s made by the caller's own
+`SSLContext`. That is what `crates/pyshim/src/tls.rs` is. TLS itself stays
+entirely OpenSSL's through Python's `ssl` module -- verification, protocol
+and cipher policy, SNI, sessions -- so nothing security-relevant is
+reimplemented; what moves to Rust is the bookkeeping between the calls.
+Being a protocol and a transport in the public sense, it sits on any
+transport and touches none of the native transport's internals: the plain
+TCP path is unchanged, and TLS inside TLS (an HTTPS proxy) works because
+the port's transport is itself something `start_tls` accepts.
+
+A port can be held to its original, and this one is, three ways: the
+generated scenarios of test_differential.py run with the port on cadeloop's
+side and sslproto on asyncio's (600 seeds: equal traces); the parity suite
+runs every test in a third column on a `native_tls` loop; and CPython's own
+test_sslproto, test_ssl, test_events and test_streams pass against it (two
+skips, both `isinstance(transport, asyncio.Transport)`, which no native
+transport satisfies).
+
+Where it differs from sslproto, on purpose:
+
+- It is a plain `data_received` protocol, not a buffered one: ciphertext
+  goes from the transport's bytes into the incoming BIO, so there is no
+  buffer to own. 2,000 connections: 83 MiB instead of 540.
+- `SSLObject.read()` is asked for 16 KiB, one record's worth, not 256 KiB;
+  `_ssl` allocates what it is asked for on every call.
+- After a read that returned data it does not call again just to be told
+  there is nothing (`SSLWantReadError`) when the incoming BIO is empty and
+  the SSL object holds no decrypted bytes. That exception was 1.4 us of a
+  4 us message (119k messages/s against 100k without the check).
+- `close()` and `abort()` from another thread are handed to the loop's
+  (ADR-36) instead of running the shutdown on the collector's thread.
+- It does not have sslproto's buffered-protocol bug. `_do_read__buffered`
+  fills the application's buffer through `buf[offset:]`; for a bytearray
+  that is a copy, so every record after the first of a read is lost and
+  the application is told stale bytes are its data (CPython 3.11-3.13,
+  found by the generated scenarios). The port slices a memoryview.
+- It does not have sslproto's two faults around an EOF that arrives while
+  the application has reading paused: a `close()` that is never acted
+  on, and a RuntimeError after an `abort()`. Neither does sslproto as
+  this loop runs it (ADR-49).
+
+Result: 111k messages/s at 1 KiB (+47%, and 35% ahead of uvloop), 37k at
+16 KiB (+22%; uvloop is still ahead there, where what is left is the
+MemoryBIO's own copying and the allocator, see the profile in the commit).
+
+It ships off by default (`Loop(native_tls=True)`, `Config.native_tls`,
+`CADELOOP_NATIVE_TLS=1`). sslproto has years of production behind it and
+this has none; the tests say they agree, and a release as an option is how
+that gets confirmed before it becomes what everyone runs.
+
+## ADR-39: Request headers: fewer allocations in the parser, and no object cache
+A request with a browser's header set costs twice what a bare one does:
+3.0 us of server CPU for `GET /` with a Host header alone, 5.8 us with
+eighteen more (pipelined, so the kernel is out of the picture). Counted in
+instructions, each header is about 1,100 in the engine -- llhttp's
+byte-at-a-time state machine, two `Vec`s grown from nothing for the name
+and the value, a list of them that is reallocated and moved three or four
+times on its way to nineteen entries -- and about 500 in the interpreter
+for the two `bytes` and the tuple the scope gets.
+
+The plan was to cache those three objects: a fixed-size table of recently
+seen `(name, value)` tuples, handed out again instead of rebuilt, with
+values kept only for a list of header names that carry no credentials. It
+was built and measured, and it made things slower: 2% fewer instructions,
+because the allocator calls it saved are real, and 3-7% more CPU per
+request, because what it saved was nearly free. A small `bytes` or a
+two-tuple comes off pymalloc's free list and goes back to it; the block a
+request frees is the block the next one gets, still in the first-level
+cache. A table of older objects is a set of cache lines that are not. An
+object cache has to beat an allocator that is already a perfect cache for
+this pattern, and it cannot. It is not in the tree.
+
+What is: the parser sizes its header list from the connection's previous
+request (a client repeats its header set; eight for the first request, at
+most 64 reserved), and gives each name and value one allocation of exactly
+its length instead of the generic growth path. Same data structures, same
+objects in the scope, nothing kept between requests. Nineteen headers:
+53.3k instructions a request from 56.6k, 5.37 us from 5.80 (-7.5%), and
+10% more requests a second on the pipelined benchmark; eight headers, -6%;
+one header, no change.
+
+What is left is llhttp itself, about 9 instructions per byte of request
+head. A vectorised header scanner would cut most of that, and would also
+replace the one strict, widely reviewed component that decides where a
+request ends. Not a trade to make for the difference.
+
+## ADR-40: Receiving straight into the bytes object: measured, not built
+A stream transport receives into a pooled buffer and copies what arrived
+into the `bytes` it hands the protocol (ADR-34 made that copy happen at
+dispatch, into a warm block). On a 64 KiB echo that memmove is 12% of the
+server's CPU, 9% at 16 KiB, which is where the plan came from: allocate
+the object first, receive into it, and skip the copy.
+
+The share of a profile is not the saving. Two things replace the copy.
+The kernel's own copy, which used to land in a buffer that is always in
+cache, lands in a newly allocated object that is not; and a read is as
+long as the peer's segments happened to make it, so the object is usually
+too big and has to be shrunk. `bench/micro/recv_modes.py` isolates the
+trade with nothing of cadeloop in it -- `sock.recv(65536)` against
+`sock.recv_into(warm)` plus `bytes(view[:n])`:
+
+| sender's chunks | protocol keeps | time per 64 KiB received, direct vs warm buffer + copy |
+|---|---|---|
+| 64 KiB | nothing | 30.1 us vs 32.1 us (-6.0%) |
+| 64 KiB | the last 64 chunks | 31.2 us vs 31.8 us (-1.9%) |
+| 16 KiB | nothing | 33.4 us vs 33.1 us (+1.0%) |
+| 16 KiB | the last 64 chunks | 30.8 us vs 28.8 us (+7.1%) |
+
+Six percent of the receive side at best, when reads fill the buffer and
+the protocol drops them at once; a loss when they do not. Against that:
+the receive completion path is the most load-bearing function in the
+transport (pause and hold, lingering closes, the op's own reference to its
+buffer, three protocol kinds), the change would add a second kind of
+buffer to all of it, and it could only be done for the readiness backend
+-- on IOCP a posted receive pins its buffer until data arrives, so every
+idle connection would hold an object, which is the per-connection memory
+ADR-22 removed. Not built. A `BufferedProtocol` already receives with one
+copy, into its own buffer, for a protocol that wants that.
+
+## ADR-41: Path Send: the file goes through the body path, read by the server
+Starlette's `FileResponse` (so FastAPI's, and `StaticFiles`) reads the
+file it is sending 64 KiB at a time with `anyio.open_file`, which is a hop
+to a worker thread and back for the open, for every read and for the
+close -- about 0.1 ms each, on a loop that can serve a request in a
+hundredth of that. A 1 MiB file was 285 requests/s on one worker.
+
+The ASGI *Path Send* extension exists for this: a server that lists
+`http.response.pathsend` in `scope["extensions"]` is sent the file's path
+instead of its contents, and `FileResponse` uses it whenever it is listed.
+The engine now lists it. What it does with the message is deliberately
+plain: `HttpSend` returns an awaitable (`server._send_file`) that reads
+the file and passes the contents to the same `send` as ordinary
+`http.response.body` messages.
+
+- **Why not `sendfile(2)` / `TransmitFile`.** Zero-copy would take the
+  file out of the write queue's model: a third kind of queued item whose
+  sending is the backend's (an overlapped TransmitFile on IOCP, a
+  readiness-driven sendfile on epoll), with its own partial-progress,
+  cancellation and TLS-fallback paths, in the part of the engine where a
+  mistake truncates responses. Going through the body path instead means
+  framing, the declared content-length check, HEAD suppression, write
+  backpressure and TLS are the code every response already uses, a piece
+  of 16 KiB or more is queued by reference rather than copied (ADR-33),
+  and the same code runs on Linux and Windows. What it costs is the copy
+  out of the page cache, which is small against what was removed.
+- **Where the read runs.** A file up to 256 KiB is read whole on the loop
+  thread: one read of something almost certainly cached, cheaper than the
+  hand-off that would avoid it. Larger files are read 1 MiB at a time on a
+  thread pool of their own (not the loop's default executor, which an
+  application may have filled with blocking work), so a cold or slow disk
+  cannot stall other requests; at 1 MiB a piece the hand-off is noise.
+- **The descriptor outlives a read in flight.** If the request is
+  cancelled, or the client leaves, while a thread is in `read()`, the file
+  is closed by that read's completion, not under it -- a descriptor closed
+  under a read can be handed to another file before the read returns.
+
+Measured with Starlette's `FileResponse`, one worker, loopback: 16 KiB
+1,243 -> 4,536 requests/s, 64 KiB 1,038 -> 3,949, 1 MiB 285 -> 1,181,
+10 MiB 37 -> 183. Range requests do not use the extension (the framework
+answers them itself), and zero-copy remains possible later for plaintext
+connections if file serving ever dominates a workload.
+
+## ADR-42: permessage-deflate: opt-in, and without context takeover
+The engine declined every WebSocket extension (legal: the client carries
+on uncompressed) and `WsRx` failed any frame with a reserved bit. Browsers
+and most client libraries offer `permessage-deflate` on every connection,
+so a deployment that wanted compression had no way to have it.
+
+It is now available behind `ws_compression`, off by default, in one
+configuration:
+
+- **No context takeover, either way.** The response to an accepted offer
+  always carries `server_no_context_takeover; client_no_context_takeover`
+  (a server may ask for the second even when the client did not offer it;
+  RFC 7692 7.1.1.2). With takeover each side keeps its compressor's window
+  between messages -- better ratios on small, similar messages -- and the
+  server keeps a compressor and a decompressor per connection, about a
+  quarter of a megabyte, idle or not. Without it every message stands
+  alone: one `Deflater` and one `Inflater` serve every connection of a
+  loop, reset before each message, and an idle WebSocket costs exactly
+  what it cost before. On JSON of a kilobyte and up the ratio is still
+  five- to nine-fold.
+- **Each message decides.** Outbound messages under 1 KiB are not
+  compressed (little to save), nor ones over 1 MiB (compression runs on
+  the loop's thread, and a megabyte is already milliseconds of it; the GIL
+  is released from 32 KiB), nor ones that do not come out smaller. The
+  extension lets a sender leave RSV1 off any message, so all three are
+  simply sent as they are.
+- **What comes out is what is bounded.** An inbound message is inflated in
+  steps, and fails with 1009 the moment it passes the message limit:
+  64 MiB of zeros arrives as a few tens of kilobytes, and never becomes
+  more than the limit plus a byte in memory. Invalid DEFLATE, or text
+  that is not UTF-8 once inflated, is 1007, and nothing behind a failed
+  message is delivered.
+- **Offers it takes.** `permessage-deflate` with any of
+  `client_max_window_bits`, the two takeover parameters, and
+  `server_max_window_bits=15`. One that asks the server for a smaller
+  window is passed over for the next offer (the compressor has one window
+  size), as is anything unknown or malformed.
+
+The codec (`miniz_oxide`, pure Rust; MIT/Zlib/Apache-2.0) and the
+negotiation are in `cadeloop_core::ws`, tested there against the RFC's own
+examples; the engine is tested with hand-built frames and with the
+`websockets` library, which compresses everything it sends.
+
+Cost, JSON text echoed (inflate on the way in, deflate on the way out):
+2.5 us of server CPU at 1 KiB, 30 us at 8 KiB, 265 us at 64 KiB, for
+892 bytes on the wire instead of 7,742 and 7,114 instead of 64,280. Off by
+default because that CPU is the loop's: it is worth spending only where
+bandwidth is what is scarce.
+
+## ADR-43: The garbage collector: measured first, then `gc_mode="refreeze"`
+The plan was to move collections to moments when the loop is idle. The
+measurements came first, and they changed the plan. FastAPI on one worker,
+20 seconds at a fixed rate, every collection timed through `gc.callbacks`:
+
+| workload | `gc_mode` | median | p99 | in the collector | full collections |
+|---|---|---:|---:|---:|---|
+| pydantic JSON response, 5,000 requests/s | any | 0.7 ms | 2.3-2.7 ms | 0.0% | none; two young ones per 100,000 requests |
+| handler building 5,000 records, 100 requests/s | `default` | 11.0 ms | 38.8 ms | 26.5% | 233 x 17 ms |
+| | `freeze` | 6.8 ms | 11.0 ms | 5.3% | 233 x 0.3 ms |
+| | `disable` | 6.4 ms | 9.7 ms | 0% | -- |
+| + 400,000 objects built at import | `default` | 537 ms | 2,449 ms | 56% | 107 x 93 ms |
+| | `freeze` | 6.7 ms | 9.8 ms | 5.2% | 232 x 0.3 ms |
+| + 400,000 objects built after startup | `freeze` | 115 ms | 331 ms | 49% | 130 x 68 ms |
+| | `refreeze` | 7.1 ms | 26.5 ms | 5.9% | 233 x 0.4 ms, longest 11 ms |
+| | `disable` | 6.0 ms | 9.6 ms | 0% | -- |
+| the same, 200 of them replaced per request | `freeze` | 1,611 ms | 4,698 ms | 57% | 121 x 82 ms |
+| | `refreeze` | 7.4 ms | 21.2 ms | 13.9% | 234 x 5 ms |
+
+(Where the collector took half the time the server fell behind the rate,
+so those latencies are queueing and differ between runs -- 64 to 335 ms
+median for the seventh row across four runs. The share of time and the
+length of a collection do not.)
+
+What they say:
+
+- **An ordinary handler never reaches the collector.** Reference counting
+  frees what a request made; the allocation counter that triggers a young
+  collection (700 more container objects alive than at the last one) does
+  not climb. There is nothing here to schedule, in any mode.
+- **A handler that builds thousands of objects triggers full collections
+  by itself**, about twelve a second at 100 requests/s: its records
+  survive the young collections that run while it is still building them,
+  are promoted, and count toward the next full one. What a full collection
+  costs is what it has to walk.
+- **Moving collections to idle moments would not have helped.** The cost
+  is the length of the walk, not its timing: at 49% of the worker's time
+  there is no idle moment to move it to, and a 68 ms walk run "between
+  requests" is still 68 ms in which no request is answered. A prototype
+  that collected generation 0 from a 2 ms timer left both the number and
+  the length of the collections where they were (row seven: 130 full
+  collections of 64 ms, against 130 of 68 ms).
+- **Raising the thresholds** (`gc.set_threshold(50000, 20, 10)`) made the
+  collector vanish from this workload, and is not offered: it only
+  postpones the same walk, and holds cyclic garbage for that long.
+
+So the mechanism the default already uses is extended instead. `freeze`
+moves everything alive at startup (and again after `warmup` requests) to
+the permanent generation, which no collection walks: rows two and five.
+State built later is outside it: row seven. `gc_mode="refreeze"` freezes
+again after any full collection that took 10 ms or more -- what survived a
+full collection is live, and the next one walks only what was made since.
+The freeze runs as a loop callback, not inside the collection that
+prompted it (`gc.freeze()` moves the generations' lists, which the
+collector is in the middle of using).
+
+It is a choice and not the default because of what freezing gives up: a
+frozen object that later becomes unreachable *in a reference cycle* is
+never reclaimed. Reference counting still frees everything else, frozen or
+not -- in the last row 430,000 frozen cache entries were replaced and
+freed, and the object count ended where it began -- but an application
+that keeps building long-lived cyclic structures and discarding them would
+grow under `refreeze` where it would not under `freeze`. The startup
+freeze has the same property and has been the default since R-075; the
+difference is how much, and how often.
+
+In every mode the server now keeps the collector's timings (count, total
+and longest pause per generation, refreezes, frozen objects: the stats
+endpoint's `gc`), and logs a full collection of 50 ms or more, at most
+once a minute, naming the setting. A stall of that length was otherwise
+invisible: nothing in the access log or the loop's counters says the
+process stopped.
+
+## ADR-44: Name lookups: threads of their own, one lookup per name; the OS resolver stays
+`loop.getaddrinfo()` is `socket.getaddrinfo()` on a thread. Until now the
+thread was one of the default executor's, as in asyncio -- an earlier
+review asked for exactly that, so that `set_default_executor()` governs
+lookups too. The cost of that arrangement is that lookups share a queue
+with whatever the application runs there: `asyncio.to_thread()`,
+`run_in_executor(None, ...)`, and the libraries built on them. With 64
+blocking calls of 200 ms queued on an 8-thread executor, one lookup --
+and the outgoing connection waiting for it -- took 1,591 ms. The lookup
+itself took a fraction of a millisecond.
+
+`resolver_threads=N` (16 in `serve()`, 0 in a `Loop()` built directly,
+the same split as `dns_cache`) gives lookups their own
+`ThreadPoolExecutor`. Threads start as concurrent lookups need them, so an
+application that resolves one upstream has one. On top of it, calls for
+the same `(host, port, family, type, proto, flags)` while a lookup is in
+flight share that lookup:
+
+- each caller awaits the shared future through `asyncio.shield()`, so one
+  caller's cancellation is its own -- the lookup goes on for the others,
+  and still fills the cache if all of them left;
+- each gets its own list (the entries are tuples; nothing can be changed
+  under another caller);
+- a failure is raised to every waiter and not cached. If nobody is left
+  to raise it to, it is dropped quietly -- it is not an unhandled
+  exception;
+- `close()` drops lookups that are still queued and does not wait for the
+  one a thread is in the middle of.
+
+| | default executor | resolver threads |
+|---|---:|---:|
+| one lookup behind 64 queued blocking calls of 200 ms | 1,591 ms | 0.5 ms |
+| 200 concurrent lookups of one name, resolver answering in 20 ms | 512 ms, 200 lookups | 22 ms, 1 lookup |
+
+What was not built, and why:
+
+- **A resolver of our own** (a DNS client in Rust). The time in a lookup
+  is the round trip to the DNS server; ours would not be shorter. And it
+  would stop being the machine's resolver: no hosts file, no search
+  domains, no NSS modules or systemd-resolved on Linux, no NRPT rules,
+  DNS suffixes or VPN split DNS on Windows, each of which someone's
+  deployment depends on.
+- **Windows' asynchronous `GetAddrInfoExW`.** It would free the thread a
+  lookup occupies while it waits. With threads that do nothing else, what
+  that buys is the case of more than `resolver_threads` *different* names
+  being resolved at the same moment, which raising the setting also
+  handles. Against it: `socket.getaddrinfo()` does more than call the
+  system -- IDNA encoding of the name, numeric and service-name ports,
+  flag and family translation, the exact shape of each sockaddr tuple
+  (scope ids included), and the mapping of failures to `socket.gaierror`
+  codes that libraries match on. A second implementation of all that, in
+  unsafe code, for one platform, is a compatibility risk with nothing
+  measurable on the other side. If a Windows deployment shows lookups
+  queueing with `resolver_threads` raised (`dns_lookups` against wall
+  time says so), this is the next step.
+
+The default executor remains the right place for lookups in a program
+that wants them governed by its own executor; that is `resolver_threads=0`
+and it is what `Loop()` does.
+
+## ADR-45: Python 3.12 and 3.13: follow the interpreter's own asyncio, decided at build time
+cadeloop was written against 3.11, and its promise is asyncio's behavior:
+the parity tests and the differential suite hold it to the stdlib loop
+callback by callback. Supporting 3.12 and 3.13 raises the question the
+promise did not have to answer before: *which* asyncio. They differ --
+reading the three source trees side by side turns up some twenty changes
+a program can observe, from what `Server.wait_closed()` waits for to
+whether an empty datagram is sent.
+
+**cadeloop behaves as the asyncio of the interpreter it is running on.**
+The alternative, one behavior everywhere (3.11's, or the newest), would
+make cadeloop a drop-in for asyncio on one version and a source of
+surprises on the other two, in exactly the cases a porting guide warns
+about. The cost is that every difference is a branch:
+
+- **In Rust they are compile-time.** A wheel is built per interpreter
+  version (not abi3), and `crates/pyshim/build.rs` passes PyO3's version
+  cfgs through, so `#[cfg(Py_3_12)]` and `#[cfg(Py_3_13)]` select the
+  code: the wording of write errors and bind failures, `writelines()` as
+  its own method, `Handle.get_context()`, how a handle prints its
+  arguments, `SSLTransport.is_closing()`. The 3.11 extension contains
+  none of the newer code and checks no version while it runs.
+- **In the Python layer they are two module constants** (`_PY312`,
+  `_PY313`), consulted where the versions part: `wait_closed()`, the
+  context an exception handler runs in, when a child's exit reaches its
+  transport, `serve_forever()` closing clients, `cleanup_socket`'s
+  default, empty datagrams, `start_tls()` with buffered stream data.
+- **Arguments and methods a newer asyncio added are taken on every
+  version** -- `shutdown_default_executor(timeout)`,
+  `create_connection(all_errors=)`, `create_server(keep_alive=)`,
+  `create_unix_server(cleanup_socket=)`, `Server.close_clients()` /
+  `abort_clients()`. Accepting them changes nothing for a program that
+  does not pass them, and a second signature per version would be more
+  machinery than the difference deserves. Only a *default* that changed
+  (`cleanup_socket`) follows the version.
+
+The reference within a minor version is its latest patch release. A
+build cannot know the patch level it will run on, and behavior converges
+on the latest as installations update; 3.12.3 (Ubuntu 24.04's) differs
+from 3.12.13 in the wording of a bind failure, and cadeloop on any 3.12
+uses the later wording.
+
+What decides whether cadeloop got a version right is that version's own
+tests: CPython's `test_asyncio` suites for 3.12 and 3.13 run against
+cadeloop as 3.11's do (all twelve pass on each; three tests of stdlib
+internals and one of datagram flow control are skipped, with reasons, in
+`tests/conformance/skiplist.txt`), the parity tests state each
+version's expectation and are run against that version's asyncio as well
+as cadeloop, and the differential suite generates its scenarios against
+whichever asyncio is installed.
+
+Two stdlib accidents are not reproduced, and are listed in
+`docs/compatibility.md`: 3.12's `writelines()` on a lost connection
+raising `TypeError: 'NoneType' object is not callable`, which the
+differential suite found within its first hundred seeds, and 3.13 naming
+a task `"None"` when a task factory is given no name.
+
+Found on the way, and fixed for every version:
+
+- **`gc_mode="freeze"` did nothing on 3.12.** Its collector moves immortal
+  objects (375 constant tuples of the interpreter's frozen modules) into
+  the permanent generation on every full collection, so
+  `gc.get_freeze_count()` is never zero there, and the server took that
+  for a freeze the caller owned and left the heap unfrozen. It now asks
+  whether the count exceeds what the interpreter keeps there by itself.
+- **A datagram send that failed while its endpoint was closing never
+  reached `error_received`**: the failure was queued, the endpoint was
+  torn down as the last send finished, and the queued report found no
+  endpoint to deliver to. The report now carries the callback.
+- **A failed `create_connection()` left its error in a reference cycle**
+  through lists kept in frames the error's own traceback keeps alive.
+
+3.14 is not attempted: it removes the child watchers the POSIX subprocess
+support is built on, and deprecates the policy system.
+
+## ADR-46: RIO: work stopped; `auto` is IOCP for good
+The Registered I/O backend (ADR-23's hybrid: accepts, connects and watches
+on IOCP, receives and sends through per-socket request queues) is
+implemented, unit-tested where it is pure bookkeeping, and
+compile-checked for Windows. What it never got is a Windows machine it
+works on. On one (Windows 11 Insider 26200.9168) the OS's RIO subsystem
+does not initialize: every kernel-touching entry point returns WSAEFAULT
+for calls that pass no pointer, from a verified, unhooked `mswsock.dll`
+(`crates/core/examples/rio_probe.rs`). On the others it initializes and
+the data path stalls, with the backend's countermeasures in place. The
+plan had been to validate it on hardware and then let `backend="auto"`
+probe RIO first.
+
+That plan is withdrawn. The failures are inside Windows, where nothing in
+this project can reach them, and a backend that cannot be run cannot be
+validated, benchmarked or maintained honestly. So:
+
+- `auto` selects IOCP on Windows and will not select or probe RIO.
+- `backend="rio"` remains, explicit and experimental: `Loop(backend="rio")`
+  warns, and `Config`/`serve()` also require
+  `CADELOOP_ALLOW_EXPERIMENTAL_RIO=1`. Anyone with hardware it works on
+  can still try it; the probe and bisect tools stay.
+- No further work is planned on it, and nothing else is designed around
+  it. IOCP is the Windows backend, and what every Windows number in this
+  repository measures.
+
+If a Windows release fixes RIO, the gate is what it always was: the full
+test sweep and the benchmarks on real hardware, before `auto` changes.
+
+
+## ADR-47: A resume owed to a protocol is state, not just an event
+asyncio's selector transport calls `resume_writing` from the very send
+that drained its buffer, so nothing can come between the buffer emptying
+and the protocol hearing of it. cadeloop translates completions inside
+its state cell and calls into Python afterwards, so `resume_writing` is a
+queued event, delivered a moment later, and other code runs in that
+moment: callbacks scheduled earlier, and the events queued ahead of it in
+the same iteration. Two bugs came from treating the transport as settled
+during it:
+
+- A `close()` found the queue empty, took the transport for idle and tore
+  it down. The protocol was never resumed, and what it writes on resume
+  was never sent. sslproto writes its `close_notify` exactly there, so a
+  TLS connection closed after a large write to a fast reader ended with a
+  bare FIN.
+- A write that filled the queue again found the transport marked
+  unpaused, called `pause_writing` a second time, and then the queued
+  `resume_writing` went through: the protocol carried on with megabytes
+  queued and was not paused again until the queue had emptied. A producer
+  that only awaits `drain()` had no backpressure.
+
+The transport now records that a resume is owed (`resume_pending`), from
+the moment the event is queued until it is delivered. While it is owed:
+
+- the transport is not idle: a close or half-close that the drain would
+  complete waits for the delivery, and what the protocol writes then goes
+  out ahead of it, as in asyncio;
+- a write that crosses the high-water mark again withdraws the resume
+  instead of pausing twice. The protocol never heard it, so it is still
+  paused, which is the state asyncio ends in too (its sequence is pause,
+  resume, pause; ours is pause);
+- `set_protocol()` drops it, since it was owed to the protocol being
+  replaced, and the event of a replaced protocol cannot use up the resume
+  its successor is waiting for.
+
+Rejected: calling `resume_writing` synchronously from the completion
+path. It would run protocol code inside the state cell, which every
+re-entrant transport call would then have to be handed around (ADR-36);
+the deferral is what keeps the cell simple, and the flag is what it
+costs.
+
+Both bugs were invisible to the differential scenarios, which let the
+loop settle between steps. `tests/stress/contract_stress.py` exists for
+what happens inside one iteration: it holds the loop to the contract
+(pairs, order, nothing after close) under random traffic, with no second
+loop to compare with.
+
+## ADR-48: WebSocket frames are admitted to the inbox, not poured into it
+The inbox of a WebSocket connection is bounded (4 MiB of undelivered
+messages, each at most 1 MiB), and reading stops while it is over
+budget. The budget was checked once per read, after everything in the
+read had become messages. That was sound while a message was no larger
+than the bytes it arrived in. permessage-deflate breaks the assumption by
+three orders of magnitude: a megabyte of one byte value is a kilobyte on
+the wire, so one 48 KiB read held 48 messages of 1 MiB, all inflated on
+the loop's thread before anything was held back.
+
+The parser's output now passes through an admission step
+(`ws_admit`): events enter the inbox in order while it is under budget,
+and what is left of a read waits in `held` as it arrived, compressed
+messages still compressed, until `receive()` has taken enough out. At
+most the budget plus the message that crossed it is ever inflated and
+waiting; what one read can leave in `held` is bounded by the size of the
+read; reading stays paused while anything is held.
+
+Control frames wait in order with the data around them. A ping behind a
+megabyte the application has not taken is answered when that megabyte
+has been taken, which is also when it would have been read off the
+socket had the read been smaller.
+
+Rejected: inflating on delivery (keeping compressed messages in the
+inbox and inflating in `receive()`). It bounds memory the same way but
+moves every failure (bad DEFLATE, too large once inflated, not UTF-8)
+out of the one place that fails a connection and into both paths that
+hand a message to the application.
+
+## ADR-49: An EOF into a paused read: sslproto's two faults are fixed on both TLS paths
+When the peer's EOF arrives while the application has reading paused,
+sslproto moves to FLUSHING, returns True from `eof_received` so the
+transport underneath stays open, and waits for `resume_reading()` to hand
+over what the incoming BIO still holds and finish the shutdown. CPython
+3.11, 3.12 and 3.13 get two things wrong from there:
+
+- `close()` is not acted on. `_start_shutdown` returns at once in
+  FLUSHING, as it does for a shutdown already under way; no timer was
+  armed, and nothing is expected from a peer that has already left.
+  `connection_lost` is never called, `StreamWriter.wait_closed()` never
+  returns, and the socket stays open.
+- `abort()` from the `data_received` which the resumed flush delivers
+  leaves `_do_flush` asking for SHUTDOWN from the UNWRAPPED the abort
+  left: "cannot switch state from SSLProtocolState.UNWRAPPED to
+  SSLProtocolState.SHUTDOWN", a RuntimeError in the loop's exception
+  handler for a connection that was closed as asked.
+
+On asyncio the first has a floor under it: once the application lets go,
+nothing refers to the selector transport, the collector finds the cycle
+and `__del__` closes the socket with a ResourceWarning. Here the loop
+owns the transport, which is therefore never garbage, and the descriptor
+was gone for the life of the loop. Thirty connections closed this way:
+asyncio held 38 descriptors and 8 after a collection; cadeloop 40 and
+40, on sslproto and on the port alike, which had copied the fault along
+with everything else. It does not take an unusual program. aiohttp over
+HTTPS pauses its transport with 512 KiB of a response unread; if the
+server then finishes and closes its side without a close_notify, and
+the caller leaves the response unread, releasing it is that `close()`:
+twenty requests, twenty descriptors.
+
+The second was what gave both away: two of the nine 60-second runs of
+`tests/stress/contract_stress.py` in the last verification before a
+release reported it, on sslproto and on the port. Stock asyncio reports
+the same under the same traffic.
+
+Both are fixed, on both paths, the same way:
+
+- where `eof_received` parks the flush it says so (`flush_parked`), and
+  `resume_reading()` takes that back, the flush being the queued
+  resume's from then on;
+- `_start_shutdown` on a parked flush carries it out. Reading is paused,
+  so nothing more is read or delivered: the application closed, and
+  "no more data will be received" is what `close()` promises. The rest
+  is sslproto's own flush after an EOF: `eof_received` to the
+  application, no close_notify (it sends none once the peer's EOF is
+  in), the transport underneath closed once its writes are out;
+- `_do_flush` stops after its read if the session is no longer FLUSHING.
+
+In the port that is a flag and two conditions (`crates/pyshim/src/
+tls.rs`). On the default path it is `tcp._SSLProtocol`, a subclass of
+`sslproto.SSLProtocol` with four short overrides. That leans on six
+private names of sslproto's. The functions involved are the same source
+in 3.11, 3.12 and 3.13; an asyncio without those names gets sslproto's
+own class, untouched; and three tests in `test_tls_transport.py` run on
+every supported interpreter over both paths, each failing on what was
+there before.
+
+Rejected:
+
+- Leaving sslproto alone because it is what asyncio does. What asyncio
+  does includes getting the socket back. Matching its callbacks while
+  keeping the descriptor is worse than either behavior.
+- Reclaiming transports nothing refers to, as the collector does for
+  asyncio. The transport table would have to hold protocols weakly, or
+  the extension take part in collection: a change to who owns every
+  transport, for one caller, and `connection_lost` would still never
+  come.
+- A timer on the parked state. An application may keep reading paused
+  for as long as it likes; that is what pausing is for.
+
+The stress script now closes without resuming, too, so the count of
+connections never told their client had gone covers this.
+
+## ADR-50: Reads reach a protocol in the order they left the socket, whatever pauses in between
+A stream transport's inbound bytes were kept in two places. A read the
+loop had taken off the socket was an event, queued for the protocol and
+routed when dispatched (ADR-32): delivered, or -- if reading had been
+paused meanwhile -- added to the transport's held bytes. A read that
+completed while the transport was already paused never became an event;
+it was added to the held bytes at once. And `resume_reading()` turned the
+held bytes into an event at the back of the queue.
+
+Three places, then, where order was whatever the loop's phases made it:
+
+- A read queued before the pause, and a later read completing during it:
+  the later one was held first, the queued one joined it when dispatched
+  -- behind it.
+- `resume_reading()` with reads still queued: those were delivered, and
+  the held bytes -- earlier in the stream -- after them.
+- `resume_reading()` and `pause_reading()` again before the flush was
+  dispatched: the next read was held ahead of the flush it followed.
+
+Each needs a read applied between another read's translation and its
+dispatch. A tick translates before it dispatches, so on its own that does
+not happen; but a write that leaves its transport over the high-water
+mark, and a `close()` with output still corked, apply whatever I/O the
+backend has finished in user space (`settle_inline`), in the
+middle of a callback, and a receive re-posted with data already waiting
+is such I/O. On Linux only reads under 32 KiB are re-posted at
+translation, and a full read after them; on Windows every read is, and
+every write over the mark settles (IOCP has no `take_staged_op`).
+
+- Linux: a protocol that pauses and resumes from more than one kind of
+  callback while other transports close with output pending was handed
+  16 of 30 1.5 MB streams with every byte present and out of order. The
+  smallest case is one pause between a 4 KiB read being taken and its
+  delivery.
+- Windows: the first time this branch ran there, every 5 MiB TLS echo
+  ended in `DECRYPTION_FAILED_OR_BAD_RECORD_MAC`, at the same byte in
+  every job. TLS is what notices; a plain protocol is handed the stream
+  out of order and nothing says so.
+
+Both pieces are in 1.1.4.
+
+**Decision.** One order: the event queue's. A read that completes while
+its transport is paused is queued like any other (`HeldData`) and joins
+the held bytes when its turn comes -- or is delivered, if reading has
+resumed by then. `resume_reading()` leaves the held bytes where they are
+and queues a marker (`Resumed`). Whichever event of that transport is
+dispatched next, once reading is on, delivers the held bytes first, with
+its own bytes behind them in the same call; if that is the marker, it
+delivers them alone. At every moment, what has been delivered, then the
+held bytes, then the queued events in order, is the stream.
+
+**Rejected.**
+- Keeping receives out of `settle_inline`. It removes the trigger, not
+  the two-places design: the resume-then-pause case needs no settle, and
+  the next thing to translate early would bring it all back. On Windows
+  it also puts back the pause and resume around every large write that
+  the kernel took whole, which the settle is there to prevent.
+- A count of queued reads per transport, holding directly only at zero.
+  It keeps the fast path and needs the count to be right on every path
+  that drops an event; a paused read costs one event either way.
+- Delivering the held bytes and the event's own as two calls. A
+  KeyboardInterrupt in the first would lose the second's bytes for a loop
+  that is run again; one call has no such moment.
+
+Two tests hold it for all three loops and both TLS modes: the smallest
+case, and eight seeded streams read through pauses made at every point
+of an iteration. Run with every read re-posted at translation on Linux
+(a temporary switch, not in the tree), 60 of 60 streams arrived intact
+and the transport, TLS, parity, generated-scenario and stress suites
+passed.

@@ -86,6 +86,11 @@ pub struct CoreLoop {
     /// Context snapshot shared by callbacks scheduled without an explicit
     /// context (see `ctxsnap`).
     snaps: SnapCache,
+    /// The one compressor every compressed outbound WebSocket message of
+    /// this loop goes through (R-087; no context takeover, so it is reset
+    /// per message). Outside the state cell: a large message is
+    /// compressed with the GIL released. Made on first use.
+    pub(crate) ws_deflater: std::sync::Mutex<Option<cadeloop_core::ws::Deflater>>,
     waker: Arc<dyn Wakeup>,
     /// Shared with the reactor: cancellations of still-scheduled timers,
     /// absorbed into the heap's tombstone accounting each tick.
@@ -223,6 +228,19 @@ impl CoreLoop {
     ) -> PyResult<()> {
         let handle = self.make_handle(py, callback, args, None, "call_soon_threadsafe")?;
         self.enqueue_soon(py, handle).map(drop)
+    }
+
+    /// Let go of a native access log, outside the state cell: its writer
+    /// gets a moment to write what it was handed (GIL released -- it may
+    /// be waiting on a disk), and the log's Python references are dropped
+    /// here, attached.
+    fn retire_access_log(&self, py: Python<'_>, old: Option<Box<crate::accesslog::AccessLog>>) {
+        if let Some(mut log) = old {
+            py.detach(|| {
+                log.finish();
+            });
+            drop(log);
+        }
     }
 
     /// `listener_close`, carried out on this thread.
@@ -441,6 +459,13 @@ impl CoreLoop {
                 let list = std::mem::take(&mut st.net.flush_list);
                 for tid in list {
                     net::flush_pending(py, &mut st.net, st.reactor.backend_mut(), tid);
+                }
+            }
+            // ...and hand the access-log lines of the requests it finished
+            // to the writer, before a park could sit on them.
+            if let Some(access) = st.net.access.as_mut() {
+                if access.has_lines() {
+                    access.hand_off();
                 }
             }
             st.reactor.prepare_tick();
@@ -849,6 +874,7 @@ impl CoreLoop {
             state: StateCell::new(LoopState { reactor, net, completions_scratch: Vec::with_capacity(512) }),
             xqueue,
             snaps: SnapCache::default(),
+            ws_deflater: std::sync::Mutex::new(None),
             waker,
             timer_cancels,
             closed: AtomicBool::new(false),
@@ -1143,7 +1169,8 @@ impl CoreLoop {
     /// rule for a multi-family resolution, where a host without IPv6
     /// still serves on IPv4.
     #[pyo3(signature = (ip, port, factory, backlog=1024, reuse_addr=true, reuse_port=false,
-                        accept_pool=64, start=true, flowinfo=0, scope_id=0, skip_unavailable=false))]
+                        accept_pool=64, start=true, flowinfo=0, scope_id=0, skip_unavailable=false,
+                        keep_alive=false))]
     #[allow(clippy::too_many_arguments)]
     fn tcp_listen(
         &self,
@@ -1159,9 +1186,11 @@ impl CoreLoop {
         flowinfo: u32,
         scope_id: u32,
         skip_unavailable: bool,
+        keep_alive: bool,
     ) -> PyResult<Option<(u64, Py<PyAny>, u64)>> {
         self.check_closed()?;
-        let spec = ListenSpec { backlog, reuse_addr, reuse_port, tfo: self.tfo, flowinfo, scope_id };
+        let spec =
+            ListenSpec { backlog, reuse_addr, reuse_port, keep_alive, tfo: self.tfo, flowinfo, scope_id };
         let sock = match bind_listen_socket(ip, port, &spec) {
             Ok(sock) => sock,
             Err(ListenError::Socket(_)) if skip_unavailable => return Ok(None),
@@ -1212,7 +1241,15 @@ impl CoreLoop {
             _ => PyDict::new(py).into_any().unbind(),
         };
         let secs_to_ns = |s: f64| if s > 0.0 { (s * 1e9) as u64 } else { 0 };
-        let spec = ListenSpec { backlog, reuse_addr, reuse_port, tfo: self.tfo, flowinfo, scope_id };
+        let spec = ListenSpec {
+            backlog,
+            reuse_addr,
+            reuse_port,
+            keep_alive: false,
+            tfo: self.tfo,
+            flowinfo,
+            scope_id,
+        };
         let sock = bind_listen_socket(ip, port, &spec).map_err(|e| e.into_pyerr(py, ip, port, &spec))?;
         let kind = net::ListenerKind::Http {
             app: app.unbind(),
@@ -1403,7 +1440,7 @@ impl CoreLoop {
     ) -> PyResult<()> {
         self.check_closed()?;
         let addr = addr.filter(|a| !a.is_none()).map(parse_addr_tuple).transpose()?;
-        self.with_net(|net, reactor| net::udp_sendto(net, reactor.backend_mut(), did, data, addr))?
+        self.with_net(|net, reactor| net::udp_sendto(py, net, reactor.backend_mut(), did, data, addr))?
             .map_err(net::io_error)?;
         self.drain_graveyards(py)
     }
@@ -1447,6 +1484,60 @@ impl CoreLoop {
         self.with_net(|net, _| {
             net.access_sink = sink.map(|s| s.unbind());
         })
+    }
+
+    /// R-140: start the native access log (`accesslog`). `path` is a file
+    /// to append to, or `-` for standard output; `tap` a callable given a
+    /// list of `(client, method, target, status, duration_ms)` once per
+    /// tick that finished a request. Either may be None, not both.
+    #[pyo3(signature = (path=None, format="text", tap=None))]
+    fn open_access_log(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        path: Option<&str>,
+        format: &str,
+        tap: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let format = crate::accesslog::Format::parse(format).ok_or_else(|| {
+            PyValueError::new_err(format!("access log format must be 'text' or 'json', got {format:?}"))
+        })?;
+        if path.is_none() && tap.is_none() {
+            return Err(PyValueError::new_err("the access log needs a file, a tap, or both"));
+        }
+        let tap = match tap {
+            Some(tap) => {
+                if !tap.is_callable() {
+                    return Err(PyTypeError::new_err("the access log tap must be callable"));
+                }
+                Some((tap.unbind(), slf.getattr(intern!(py, "_flush_access_tap"))?.unbind()))
+            }
+            None => None,
+        };
+        let log = crate::accesslog::AccessLog::open(path, format, tap).map_err(net::io_error)?;
+        let this = slf.get();
+        let old = this.with_net(|net, _| net.access.replace(Box::new(log)))?;
+        this.retire_access_log(py, old);
+        Ok(())
+    }
+
+    /// Stop the native access log: deliver the tap's last batch, hand the
+    /// writer what is left and wait (briefly) for it to be written.
+    fn close_access_log(&self, py: Python<'_>) -> PyResult<()> {
+        let flushed = self._flush_access_tap(py);
+        let old = self.with_net(|net, _| net.access.take())?;
+        self.retire_access_log(py, old);
+        flushed
+    }
+
+    /// Deliver the tap's batch. Scheduled by the first finished request of
+    /// a tick, so it runs once for all of that tick's requests.
+    fn _flush_access_tap(&self, py: Python<'_>) -> PyResult<()> {
+        let taken = self.with_net(|net, _| net.access.as_mut().and_then(|a| a.take_tap_batch(py)))?;
+        if let Some((tap, batch)) = taken {
+            let records = crate::accesslog::tap_argument(py, batch)?;
+            tap.call1(py, (records,))?;
+        }
+        Ok(())
     }
 
     /// Adopt an existing listening socket fd (create_server(sock=...)).
@@ -1493,6 +1584,25 @@ impl CoreLoop {
             Some((false, transport)) => Some(transport),
             Some((true, connection_lost)) => connection_lost.getattr(py, "__self__").ok(),
             None => None,
+        })
+    }
+
+    /// The transports of the connections `server` accepted that are not
+    /// lost yet: what `Server.close_clients()` and `abort_clients()` act
+    /// on. Found by a walk of the transport table when asked -- shutdown
+    /// is the only caller -- instead of a set kept per server.
+    fn server_transports(
+        &self,
+        py: Python<'_>,
+        server: Bound<'_, PyAny>,
+    ) -> PyResult<Vec<Py<net::Transport>>> {
+        let wanted = server.as_ptr();
+        self.with_net(|net, _| {
+            net.transports
+                .values()
+                .filter(|entry| entry.server.as_ref().is_some_and(|s| s.as_ptr() == wanted))
+                .filter_map(|entry| entry.pyobj.as_ref().map(|t| t.clone_ref(py)))
+                .collect()
         })
     }
 
@@ -1563,6 +1673,12 @@ impl CoreLoop {
         self.with_net(|net, _| net.flush_immediately = enabled)
     }
 
+    /// R-087: accept a WebSocket client's offer of permessage-deflate
+    /// (`Config.ws_compression`). Applies to handshakes from here on.
+    fn set_ws_compression(&self, enabled: bool) -> PyResult<()> {
+        self.with_net(|net, _| net.ws_compression = enabled)
+    }
+
     /// Live *native HTTP* connections -- the drain loop's convergence
     /// test. Deliberately not `transports.len()`: that also counts the
     /// Python-protocol transports an application opens for its own
@@ -1627,7 +1743,7 @@ impl CoreLoop {
                 // Worded as create_connection words it, naming the local
                 // address: the caller may have offered several.
                 let Some(code) = e.raw_os_error() else { return Err(e.into()) };
-                let strerror = net::os_strerror(code).to_lowercase();
+                let strerror = bind_failure_text(code);
                 return Err(net::os_error_msg(
                     code,
                     format!("error while attempting to bind on address {}: {strerror}", local.repr()?),
@@ -2011,6 +2127,10 @@ impl CoreLoop {
             visit.call(snap)?;
         }
         if let Some(st) = self.state.peek_for_gc() {
+            // The access log's tap comes with this loop's own bound method.
+            if let Some(access) = st.net.access.as_ref() {
+                access.visit_refs(&visit)?;
+            }
             for h in st.reactor.pending_iter() {
                 h.get().visit_refs(&visit)?;
             }
@@ -2029,6 +2149,9 @@ impl CoreLoop {
             return;
         }
         self.snaps.clear(py);
+        if let Ok(access) = self.state.with(|st| st.net.access.take()) {
+            self.retire_access_log(py, access);
+        }
         let Ok(handles) = self.state.with(|st| {
             let mut out: Vec<HandleRef> = st.reactor.clear_pending();
             out.extend(st.net.readers.drain().map(|(_, h)| HandleRef(h)));
@@ -2120,6 +2243,14 @@ impl CoreLoop {
         d.set_item("precise_parks", stats.precise_parks)?;
         d.set_item("ready_len", ready)?;
         d.set_item("timers_len", timers)?;
+        // The native access log: requests recorded, and records lost to a
+        // writer that fell behind or a tap that could not be called.
+        if let Some((records, dropped)) =
+            self.with_net(|net, _| net.access.as_ref().map(|a| (a.total_records, a.total_dropped())))?
+        {
+            d.set_item("access_log_records", records)?;
+            d.set_item("access_log_dropped", dropped)?;
+        }
         d.set_item("connections", netstats.0)?;
         d.set_item("listeners", netstats.1)?;
         d.set_item("buffers_in_use", netstats.2)?;
@@ -2344,6 +2475,9 @@ struct ListenSpec {
     backlog: i32,
     reuse_addr: bool,
     reuse_port: bool,
+    /// SO_KEEPALIVE on the listening socket, which accepted connections
+    /// inherit: `create_server(keep_alive=True)`.
+    keep_alive: bool,
     tfo: bool,
     /// IPv6 sockaddr fields; both zero for IPv4 and unscoped IPv6.
     flowinfo: u32,
@@ -2385,7 +2519,7 @@ impl ListenError {
                     Ok(r) => r.to_string(),
                     Err(err) => return err,
                 };
-                let strerror = net::os_strerror(code).to_lowercase();
+                let strerror = bind_failure_text(code);
                 net::os_error_msg(
                     code,
                     format!("error while attempting to bind on address {repr}: {strerror}"),
@@ -2395,10 +2529,30 @@ impl ListenError {
     }
 }
 
+/// What follows the address in asyncio's "error while attempting to bind
+/// on address ...: " message. Through 3.11 it is the OS's text for the
+/// error, lower-cased; from 3.12 (in its later patch releases) it is the
+/// lower-cased `str()` of the OSError, which leads with the code.
+pub(crate) fn bind_failure_text(code: i32) -> String {
+    let strerror = net::os_strerror(code).to_lowercase();
+    #[cfg(not(Py_3_12))]
+    {
+        strerror
+    }
+    #[cfg(all(Py_3_12, not(windows)))]
+    {
+        format!("[errno {code}] {strerror}")
+    }
+    #[cfg(all(Py_3_12, windows))]
+    {
+        format!("[winerror {code}] {strerror}")
+    }
+}
+
 /// Create, bind, and listen a TCP socket (shared by tcp_listen /
 /// http_listen).
 fn bind_listen_socket(ip: &str, port: u16, spec: &ListenSpec) -> Result<RawSocket, ListenError> {
-    let ListenSpec { backlog, reuse_addr, reuse_port, tfo, flowinfo, scope_id } = *spec;
+    let ListenSpec { backlog, reuse_addr, reuse_port, keep_alive, tfo, flowinfo, scope_id } = *spec;
     let addr: std::net::IpAddr = ip
         .parse()
         .map_err(|_| ListenError::Invalid(PyValueError::new_err(format!("invalid IP address: {ip:?}"))))?;
@@ -2429,6 +2583,9 @@ fn bind_listen_socket(ip: &str, port: u16, spec: &ListenSpec) -> Result<RawSocke
         }
         if reuse_port {
             netsys::set_reuse_port(sock, true).map_err(ListenError::Setup)?;
+        }
+        if keep_alive {
+            netsys::set_keepalive(sock, true).map_err(ListenError::Setup)?;
         }
         if tfo {
             // R-038. Not best-effort: the option was asked for

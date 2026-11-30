@@ -26,9 +26,19 @@ LATENCY_PRESETS = {"throughput": 0, "balanced": 20, "spin": 200}
 # non-Windows platforms; rejecting it here made that flag always
 # raise before binding (Codex review, PR #1).
 _BACKENDS = ("auto", "iocp", "rio", "epoll")
-_GC_MODES = ("default", "freeze", "disable")  # R-075
+_GC_MODES = ("default", "freeze", "refreeze", "disable")  # R-075
+_ACCESS_LOG_FORMATS = ("text", "json")  # R-140, the native access log
 
-_BOOL_FIELDS = ("loopback_fast_path", "tfo", "dns_cache", "eager_tasks", "pin", "access_log")
+_BOOL_FIELDS = (
+    "loopback_fast_path",
+    "tfo",
+    "dns_cache",
+    "eager_tasks",
+    "pin",
+    "access_log",
+    "native_tls",
+    "ws_compression",
+)
 _USIZE_MAX = sys.maxsize * 2 + 1
 _U32_MAX = 2**32 - 1
 # field: (minimum, maximum). The maxima are the native integer types these
@@ -44,6 +54,7 @@ _INT_FIELDS = {
     "max_headers": (1, _USIZE_MAX),
     "max_url": (1, _USIZE_MAX),
     "warmup": (0, None),
+    "resolver_threads": (0, 1024),
     "workers": (0, None),
     "spin_us": (0, 2**64 - 1),
     "write_high_water": (0, _USIZE_MAX),
@@ -101,6 +112,11 @@ class Config:
     # AbstractEventLoop contract (real asyncio.getaddrinfo never caches).
     dns_cache: bool = True
     dns_cache_ttl: float = 5.0  # documented: RFC TTLs ignored
+    # ADR-44: lookups on up to this many threads of their own (started as
+    # lookups need them), one per name at a time, instead of in the
+    # default executor behind the application's blocking calls. 0 is
+    # asyncio's arrangement, and what a Loop() built directly does.
+    resolver_threads: int = 16
     # --- tasks / GC -------------------------------------------------------
     eager_tasks: bool = True  # R-056 / §16 (switchable interop escape hatch)
     gc_mode: str = "freeze"  # R-075 server default
@@ -119,9 +135,21 @@ class Config:
     # one request into unbounded memory. Raise it, or set None explicitly,
     # for large-upload workloads; over the limit the client gets a 413.
     max_body: int | None = 16 * 1024 * 1024
+    # R-087: accept a WebSocket client's offer of permessage-deflate. Off by
+    # default: compression is CPU spent on the loop's thread for every
+    # message of 1 KiB to 1 MiB, in exchange for bandwidth. It is negotiated
+    # without context takeover, so it costs no memory per connection.
+    ws_compression: bool = False
     # --- transports ---------------------------------------------------------
     write_high_water: int = 64 * 1024  # R-122 backpressure defaults
     write_low_water: int = 16 * 1024
+    # R-059: TLS on the transports the application opens itself --
+    # create_connection(ssl=...), start_tls(), create_server(ssl=...) --
+    # driven by the Rust port of asyncio.sslproto rather than the standard
+    # library's. (serve(ssl=...) terminates TLS in the engine either way.)
+    # Off by default while it proves itself; CADELOOP_NATIVE_TLS=1 turns
+    # it on for any cadeloop loop, served or not.
+    native_tls: bool = False
     # --- multi-process (§8) --------------------------------------------------
     workers: int = 0  # 0 -> one per CPU the process may run on (R-090)
     # R-091: pin each worker's loop thread to one CPU. Off by default:
@@ -134,6 +162,16 @@ class Config:
     grace: float = 10.0  # R-092 graceful drain seconds
     # --- misc ----------------------------------------------------------------
     access_log: bool = False  # R-140
+    # R-140, the native access log: written from Rust by a thread that
+    # never takes the GIL, instead of through the logging module (which
+    # costs several times the request it logs). A path to append to, or
+    # "-" for standard output. Independent of `access_log`: both can be on.
+    access_log_file: str | None = None
+    access_log_format: str = "text"
+    # A "module:callable" called once per loop tick with a list of the
+    # requests that finished in it, as (client, method, target, status,
+    # duration_ms) tuples. serve() also takes the callable itself.
+    access_log_tap: str | None = None
     # R-141: serve stats() as JSON on 127.0.0.1:<port>. Bound by one
     # worker only (see server._start_stats_endpoint) -- the payload names
     # which. None disables it.
@@ -175,6 +213,20 @@ class Config:
             raise ValueError(
                 f"gc_mode must be one of {_GC_MODES}, got {self.gc_mode!r}"
             )
+        if self.access_log_format not in _ACCESS_LOG_FORMATS:
+            raise ValueError(
+                f"access_log_format must be one of {_ACCESS_LOG_FORMATS}, got {self.access_log_format!r}"
+            )
+        for field in ("access_log_file", "access_log_tap"):
+            value = getattr(self, field)
+            if value is not None and (not isinstance(value, str) or not value):
+                raise TypeError(f"{field} must be a non-empty str or None, got {value!r}")
+        if self.access_log_tap is not None:
+            module, sep, attr = self.access_log_tap.partition(":")
+            if not sep or not module or not attr:
+                raise ValueError(
+                    f"access_log_tap must be 'module:callable', got {self.access_log_tap!r}"
+                )
         if self.spin_us is None:
             self.spin_us = LATENCY_PRESETS[self.latency_mode]
         if self.adaptive_spin is None:

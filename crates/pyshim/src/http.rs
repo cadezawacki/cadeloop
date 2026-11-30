@@ -106,7 +106,7 @@ pub(crate) struct HttpConn {
     /// The zero-length chunk that introduces the trailer section has
     /// been written, so further trailer messages append fields only.
     pub(crate) trailers_started: bool,
-    /// `http.response.start` set `trailers: True`. Only honoured when the
+    /// `http.response.start` set `trailers: True`. Only honored when the
     /// response is genuinely chunked -- HTTP/1.1 carries trailers in the
     /// chunked terminator and nowhere else, so a caller-framed or
     /// close-delimited response has no place to put them.
@@ -196,6 +196,9 @@ pub(crate) struct HttpConn {
     pub(crate) log_target: Vec<u8>,
     pub(crate) log_status: u16,
     pub(crate) log_start_ns: u64,
+    /// The peer as the native access log prints it (`ip:port`), worked out
+    /// at the connection's first logged request; empty until then.
+    pub(crate) log_client: Box<str>,
     // --- R-087 WebSocket mode -----------------------------------------
     /// Socket bytes received after an upgrade head, before (or while) the
     /// WS session runs — fed to the frame parser on accept.
@@ -231,6 +234,11 @@ pub(crate) struct WsConn {
     pub(crate) inbox: std::collections::VecDeque<WsMsg>,
     /// Bytes held by `inbox`, against WS_MAX_INBOX.
     pub(crate) inbox_bytes: usize,
+    /// Frames parsed off the wire and not yet admitted to `inbox`,
+    /// because it was full when they arrived (see `ws_admit`). A
+    /// compressed message waits here still compressed, so what one read
+    /// can leave behind is bounded by the size of the read.
+    pub(crate) held: std::collections::VecDeque<cadeloop_core::ws::WsEvent>,
     /// Reading was stopped because the inbox budget was spent.
     pub(crate) inbox_paused: bool,
     /// App accepted the connection (101 sent).
@@ -256,6 +264,51 @@ pub(crate) struct WsConn {
     /// `NetState.recent_ws_closes` so a receive() that arrives after the
     /// connection is gone still reports what actually happened.
     pub(crate) close_code: Option<u16>,
+    /// The `Sec-WebSocket-Extensions` value to answer with, when the
+    /// client offered permessage-deflate in a form this server takes and
+    /// compression is enabled. Sent, and acted on, at accept.
+    pub(crate) deflate_response: Option<String>,
+    /// permessage-deflate is in effect: outbound messages may be sent
+    /// compressed, inbound ones may arrive so.
+    pub(crate) deflate: bool,
+}
+
+/// Outbound WebSocket messages shorter than this are not compressed: the
+/// saving is a few hundred bytes at most, for the same call overhead.
+const WS_DEFLATE_MIN: usize = 1024;
+/// ...nor are ones longer than this. Compression runs on the loop's
+/// thread, at something like 100-200 MB/s; a megabyte is already several
+/// milliseconds during which nothing else is served, and payloads of that
+/// size are usually binary data that is compressed already.
+const WS_DEFLATE_MAX: usize = 1024 * 1024;
+/// From this size the GIL is released while compressing.
+const WS_DEFLATE_DETACH: usize = 32 * 1024;
+
+/// `payload` as a WebSocket message frame, compressed if that is in
+/// effect for the connection, the size is in range, and it actually
+/// comes out smaller (random or already-compressed data does not, and is
+/// sent as it is: the extension lets each message choose).
+fn ws_frame_maybe_deflated(
+    py: Python<'_>,
+    core: &CoreLoop,
+    deflate: bool,
+    opcode: u8,
+    payload: &[u8],
+) -> Option<Vec<u8>> {
+    use cadeloop_core::ws;
+    if !deflate || payload.len() < WS_DEFLATE_MIN || payload.len() > WS_DEFLATE_MAX {
+        return None;
+    }
+    // Busy only if a message is being compressed on another thread of
+    // this same loop, which does not happen; if it somehow is, send plain.
+    let mut slot = core.ws_deflater.try_lock().ok()?;
+    let deflater = slot.get_or_insert_with(ws::Deflater::new);
+    let deflated = if payload.len() >= WS_DEFLATE_DETACH {
+        py.detach(|| deflater.message(payload))
+    } else {
+        deflater.message(payload)
+    };
+    (deflated.len() < payload.len()).then(|| ws::frame_deflated(opcode, &deflated))
 }
 
 /// R-087: default cap on an assembled inbound message (1009 beyond it).
@@ -354,6 +407,7 @@ impl HttpConn {
             log_target: Vec::new(),
             log_status: 0,
             log_start_ns: 0,
+            log_client: "".into(),
             ws_trailing: Vec::new(),
             ws: None,
             tls: None,
@@ -729,6 +783,11 @@ fn build_scope<'py>(
         // one would have leaked just as far.
         let exts = PyDict::new(py);
         exts.set_item(intern!(py, "http.response.trailers"), PyDict::new(py))?;
+        // Path Send: the application names a file and the server sends it
+        // (`pathsend`, below). Starlette's FileResponse and StaticFiles
+        // use it whenever it is declared; without it they read the file
+        // 64 KiB at a time through worker threads.
+        exts.set_item(intern!(py, "http.response.pathsend"), PyDict::new(py))?;
         scope.set_item(intern!(py, "extensions"), exts)?;
     }
     scope.set_item(
@@ -1461,19 +1520,22 @@ pub struct HttpSend {
 
 #[pymethods]
 impl HttpSend {
-    fn __call__(&self, py: Python<'_>, message: Bound<'_, PyDict>) -> PyResult<Py<PyAny>> {
-        let core = self.core.bind(py).get();
+    fn __call__(slf: &Bound<'_, Self>, py: Python<'_>, message: Bound<'_, PyDict>) -> PyResult<Py<PyAny>> {
+        let this = slf.get();
+        let core = this.core.bind(py).get();
         // Refuse a send() from a request that has already finished: its
         // response is complete, and the bytes would otherwise land in the
         // CURRENT request's response stream (verified: a retained send from
         // request 1 spliced `<LEAK>` into request 2's chunked body).
         let stale = core.with_net(|net, _| {
-            net.http_conn_mut(self.tid).map(|c| c.req_epoch != self.epoch).unwrap_or(true)
+            net.http_conn_mut(this.tid).map(|c| c.req_epoch != this.epoch).unwrap_or(true)
         })?;
         if stale {
             return Err(send_err(SendErr::Gone));
         }
-        process_send(py, core, self.tid, &message)?;
+        if process_send(py, core, this.tid, &message)? == Sent::FileToSend {
+            return pathsend(py, slf, &message);
+        }
 
         // R-084 write backpressure. Returning an already-completed
         // awaitable unconditionally meant a streaming app whose only
@@ -1481,7 +1543,7 @@ impl HttpSend {
         // stream against a slow client -- the loop monopolised, the queue
         // unbounded, and the configured watermarks never applied to the
         // ASGI producer the way they apply to a Python protocol.
-        let (tid, epoch) = (self.tid, self.epoch);
+        let (tid, epoch) = (this.tid, this.epoch);
         let over = core.with_net(|net, _| {
             // A non-eager request's Task runs on past its response out of
             // the engine's sight (the eager driver is released where it
@@ -1501,7 +1563,7 @@ impl HttpSend {
         if !over {
             return Ok(completed(py).clone_ref(py).into_any());
         }
-        let pyloop = core.with_net(|net, _| net.http_conn_mut(self.tid).map(|c| c.pyloop.clone_ref(py)))?;
+        let pyloop = core.with_net(|net, _| net.http_conn_mut(this.tid).map(|c| c.pyloop.clone_ref(py)))?;
         let Some(pyloop) = pyloop else {
             return Ok(completed(py).clone_ref(py).into_any());
         };
@@ -1514,7 +1576,7 @@ impl HttpSend {
         // done() is a Python call, so the queue is taken out of the cell,
         // filtered here and put back in one uninterrupted stretch of
         // loop-thread code, as HttpReceive does with its waiters.
-        let parked = core.with_net(|net, _| net.http_conn_mut(self.tid).map(|c| c.take_drain_waiters()))?;
+        let parked = core.with_net(|net, _| net.http_conn_mut(this.tid).map(|c| c.take_drain_waiters()))?;
         let live: VecDeque<Py<PyAny>> = parked
             .unwrap_or_default()
             .into_iter()
@@ -1527,7 +1589,7 @@ impl HttpSend {
         let store = fut.clone().unbind();
         // Both go back out of the closure when the connection is gone, so
         // no reference drops in-cell (ADR-5).
-        let unstored = core.with_net(move |net, _| match net.http_conn_mut(self.tid) {
+        let unstored = core.with_net(move |net, _| match net.http_conn_mut(this.tid) {
             Some(conn) => {
                 conn.drain_waiters = live;
                 conn.drain_waiters.push_back(store);
@@ -1653,7 +1715,7 @@ fn strip_userinfo(authority: &[u8]) -> &[u8] {
 /// framing of one.
 /// Statuses whose response is terminated by the end of the headers no
 /// matter what the headers say (RFC 7230 3.3.3 rule 1): they carry no
-/// body *and* need no framing header, so emitting one desynchronises a
+/// body *and* need no framing header, so emitting one desynchronizes a
 /// keep-alive stream.
 ///
 /// 205 is deliberately absent. It also carries no content, but it is not
@@ -1743,16 +1805,17 @@ fn is_field_vchar(b: u8) -> bool {
 }
 
 /// R-086 protocol violations raise RuntimeError).
-fn process_send(py: Python<'_>, core: &CoreLoop, tid: u64, message: &Bound<'_, PyDict>) -> PyResult<()> {
+fn process_send(py: Python<'_>, core: &CoreLoop, tid: u64, message: &Bound<'_, PyDict>) -> PyResult<Sent> {
     let mtype: Bound<'_, PyAny> = message
         .get_item(intern!(py, "type"))?
         .ok_or_else(|| PyRuntimeError::new_err("ASGI message missing 'type'"))?;
     let mtype = mtype.cast::<PyString>().map_err(PyErr::from)?;
     let kind = mtype.to_str()?;
 
-    let is_ws = core.with_net(|net, _| net.http_conn_mut(tid).map(|c| c.ws.is_some()).unwrap_or(false))?;
-    if is_ws {
-        return ws_send(py, core, tid, kind, message);
+    // Some(permessage-deflate in effect) on a WebSocket connection.
+    let ws = core.with_net(|net, _| net.http_conn_mut(tid).and_then(|c| c.ws.as_ref().map(|w| w.deflate)))?;
+    if let Some(deflate) = ws {
+        return ws_send(py, core, tid, kind, message, deflate).map(|()| Sent::Done);
     }
 
     if kind == "http.response.start" {
@@ -1814,7 +1877,7 @@ fn process_send(py: Python<'_>, core: &CoreLoop, tid: u64, message: &Bound<'_, P
                     // HTTP forbids Content-Length on a 204 (and on 1xx).
                     // Suppressing only the GENERATED framing was not
                     // enough: an app-supplied header was still copied
-                    // through, and a client honouring it reads the next
+                    // through, and a client honoring it reads the next
                     // keep-alive response's bytes as this one's body.
                     //
                     // NOT 304: RFC 7232 4.1 explicitly PERMITS
@@ -1900,7 +1963,7 @@ fn process_send(py: Python<'_>, core: &CoreLoop, tid: u64, message: &Bound<'_, P
             Ok(())
         })?
         .map_err(send_err)?;
-        return Ok(());
+        return Ok(Sent::Done);
     }
 
     if kind == "http.response.body" {
@@ -1952,6 +2015,15 @@ fn process_send(py: Python<'_>, core: &CoreLoop, tid: u64, message: &Bound<'_, P
                     "http.response.body after the body completed; send http.response.trailers",
                 )),
                 RespPhase::Started => {
+                    // A message the declared length refuses leaves the
+                    // response as it was. Checked after the head had been
+                    // taken, the refusal dropped the head: an application
+                    // that caught the error and sent a body that did fit
+                    // put that body on the wire with no status line or
+                    // headers in front of it.
+                    if let Some(e) = length_mismatch(conn, body.len() as u64, !more) {
+                        return Err(e);
+                    }
                     // First body chunk decides the framing (R-084).
                     let mut out = std::mem::take(&mut conn.resp_head);
                     // Framing headers and the chunk-size line need < 64.
@@ -1960,7 +2032,7 @@ fn process_send(py: Python<'_>, core: &CoreLoop, tid: u64, message: &Bound<'_, P
                     // A bodyless status must not carry body bytes AND must
                     // not carry framing headers: a client reading a 204/304
                     // starts the next response immediately, so a stray
-                    // content-length/chunked header (or body) desynchronises
+                    // content-length/chunked header (or body) desynchronizes
                     // the keep-alive stream.
                     let bodyless = conn.resp_bodyless;
                     let empty = conn.resp_empty;
@@ -1991,9 +2063,6 @@ fn process_send(py: Python<'_>, core: &CoreLoop, tid: u64, message: &Bound<'_, P
                             }
                         }
                         conn.resp_body_sent = if head_req { 0 } else { body.len() as u64 };
-                        if let Some(e) = length_mismatch(conn, !more) {
-                            return Err(e);
-                        }
                         if more {
                             conn.raw_stream = true;
                             conn.resp = RespPhase::Streaming;
@@ -2020,9 +2089,6 @@ fn process_send(py: Python<'_>, core: &CoreLoop, tid: u64, message: &Bound<'_, P
                             }
                         }
                         conn.resp_body_sent = body.len() as u64;
-                        if let Some(e) = length_mismatch(conn, false) {
-                            return Err(e);
-                        }
                         conn.raw_stream = true;
                         conn.resp = RespPhase::Streaming;
                     } else {
@@ -2049,6 +2115,12 @@ fn process_send(py: Python<'_>, core: &CoreLoop, tid: u64, message: &Bound<'_, P
                     Ok(())
                 }
                 RespPhase::Streaming => {
+                    // (Before anything is counted, as above: a refused
+                    // message is not part of the body.)
+                    let sent = conn.resp_body_sent.saturating_add(body.len() as u64);
+                    if let Some(e) = length_mismatch(conn, sent, !more) {
+                        return Err(e);
+                    }
                     let raw = conn.raw_stream;
                     let head_req = conn.active_head || conn.resp_bodyless || conn.resp_empty;
                     let mut out = Vec::with_capacity(if retain.is_some() { 16 } else { body.len() + 16 });
@@ -2065,10 +2137,7 @@ fn process_send(py: Python<'_>, core: &CoreLoop, tid: u64, message: &Bound<'_, P
                     } else if !body.is_empty() {
                         push_chunk(&mut out, body);
                     }
-                    conn.resp_body_sent = conn.resp_body_sent.saturating_add(body.len() as u64);
-                    if let Some(e) = length_mismatch(conn, !more) {
-                        return Err(e);
-                    }
+                    conn.resp_body_sent = sent;
                     if !more {
                         if !raw && !head_req && conn.resp_trailers {
                             // Terminator withheld: it and the trailer
@@ -2093,7 +2162,7 @@ fn process_send(py: Python<'_>, core: &CoreLoop, tid: u64, message: &Bound<'_, P
             }
         })?
         .map_err(send_err)?;
-        return Ok(());
+        return Ok(Sent::Done);
     }
 
     if kind == "http.response.trailers" {
@@ -2132,6 +2201,16 @@ fn process_send(py: Python<'_>, core: &CoreLoop, tid: u64, message: &Bound<'_, P
         core.with_net(|net, reactor| {
             let backend = reactor.backend_mut();
             let Some(conn) = net.http_conn_mut(tid) else { return Err(SendErr::Gone) };
+            if conn.resp == RespPhase::Done && conn.resp_trailers {
+                // Promised in http.response.start and sent as the extension
+                // requires, on a response that has no place for them: to a
+                // HEAD request, to an HTTP/1.0 client, or behind a declared
+                // content-length (trailers ride in the chunked terminator
+                // and nowhere else). The response is complete; they are
+                // dropped. Refusing them raised in an application that had
+                // done nothing wrong.
+                return Ok(());
+            }
             if conn.resp != RespPhase::AwaitingTrailers {
                 return Err(SendErr::Proto(
                     "http.response.trailers without a preceding body that promised them",
@@ -2156,10 +2235,50 @@ fn process_send(py: Python<'_>, core: &CoreLoop, tid: u64, message: &Bound<'_, P
             Ok(())
         })?
         .map_err(send_err)?;
-        return Ok(());
+        return Ok(Sent::Done);
     }
 
+    if kind == "http.response.pathsend" {
+        return Ok(Sent::FileToSend);
+    }
     Err(PyRuntimeError::new_err(format!("unsupported ASGI message type: {mtype}")))
+}
+
+/// What `process_send` did with a message.
+#[derive(PartialEq, Eq)]
+enum Sent {
+    /// Handled: validated, serialized, queued.
+    Done,
+    /// An `http.response.pathsend`: the caller sends the file.
+    FileToSend,
+}
+
+/// `cadeloop.server._send_file`, looked up once.
+static SEND_FILE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
+/// ASGI Path Send (`http.response.pathsend`): the response body is the
+/// file at `path`.
+///
+/// Returns the awaitable that sends it. The sending itself is the
+/// facade's `_send_file`, which reads the file and hands its contents to
+/// this same callable as ordinary `http.response.body` messages: framing,
+/// the declared-length check, HEAD suppression, TLS and write
+/// backpressure are then the ones every body goes through, and a body of
+/// 16 KiB or more is queued by reference, not copied (ADR-33).
+fn pathsend(py: Python<'_>, send: &Bound<'_, HttpSend>, message: &Bound<'_, PyDict>) -> PyResult<Py<PyAny>> {
+    let path = message
+        .get_item(intern!(py, "path"))?
+        .ok_or_else(|| PyRuntimeError::new_err("http.response.pathsend missing 'path'"))?;
+    let helper = SEND_FILE
+        .get_or_try_init(py, || py.import("cadeloop.server")?.getattr("_send_file").map(Bound::unbind))?;
+    // A response that carries no body (HEAD, 204, 304, a 1xx) would have
+    // every byte of the file read from disk and then dropped: the helper
+    // is told, and ends the response without opening it.
+    let this = send.get();
+    let bodyless = this.core.bind(py).get().with_net(|net, _| {
+        net.http_conn_mut(this.tid).is_some_and(|c| c.active_head || c.resp_bodyless || c.resp_empty)
+    })?;
+    helper.call1(py, (send, path, bodyless))
 }
 
 /// Fields RFC 7230 4.1.2 forbids in a trailer section.
@@ -2206,8 +2325,10 @@ fn announce_keep_alive_10(conn: &HttpConn, out: &mut Vec<u8>) {
 /// a cosmetic error: on a keep-alive connection a short body makes the
 /// client read the start of the NEXT response as this one's body, and a
 /// long one makes the surplus look like a new response. Either way the
-/// stream is desynchronised, which is the request-smuggling shape.
-fn length_mismatch(conn: &HttpConn, final_message: bool) -> Option<SendErr> {
+/// stream is desynchronized, which is the request-smuggling shape.
+///
+/// `sent`: the body's length with the message being checked.
+fn length_mismatch(conn: &HttpConn, sent: u64, final_message: bool) -> Option<SendErr> {
     if conn.active_head || conn.resp_bodyless || conn.resp_empty {
         // No body goes on the wire, and for these the declared length
         // legitimately describes a body that is not being sent: a HEAD
@@ -2216,7 +2337,6 @@ fn length_mismatch(conn: &HttpConn, final_message: bool) -> Option<SendErr> {
         return None;
     }
     let declared = conn.resp_declared_length?;
-    let sent = conn.resp_body_sent;
     if sent > declared {
         return Some(SendErr::Proto("response body exceeded the declared content-length"));
     }
@@ -2672,6 +2792,7 @@ fn ws_send(
     tid: u64,
     kind: &str,
     message: &Bound<'_, PyDict>,
+    deflate: bool,
 ) -> PyResult<()> {
     use cadeloop_core::ws;
     match kind {
@@ -2734,18 +2855,22 @@ fn ws_send(
                             String::from_utf8_lossy(&name)
                         )));
                     }
-                    // Extensions are negotiated, not declared, and this
-                    // engine negotiates none -- `WsRx` fails any frame
-                    // with an RSV bit set (RFC 6455 5.2). Forwarding an
-                    // app's `permessage-deflate` therefore told the client
-                    // to compress and then killed the connection with 1002
-                    // on its first data frame, which reads as a client
-                    // bug. Refuse at accept time instead.
+                    // Extensions are negotiated, not declared, and by the
+                    // server: it answers a client's offer of
+                    // permessage-deflate itself when `ws_compression` is
+                    // on, and negotiates nothing otherwise -- `WsRx` then
+                    // fails any frame with an RSV bit set (RFC 6455 5.2).
+                    // Forwarding an app's own header told the client to
+                    // compress and then killed the connection with 1002 on
+                    // its first data frame, which reads as a client bug.
+                    // Refuse at accept time instead.
                     if name.eq_ignore_ascii_case(b"sec-websocket-extensions") {
                         return Err(PyRuntimeError::new_err(
-                            "websocket.accept may not set 'sec-websocket-extensions'; this \
-                             engine negotiates no extensions, and a client that honoured the \
-                             header would be disconnected for setting a reserved bit",
+                            "websocket.accept may not set 'sec-websocket-extensions'; the \
+                             server negotiates extensions itself (permessage-deflate, with \
+                             the ws_compression setting), and a client that honored an \
+                             application's header would be disconnected for setting a \
+                             reserved bit",
                         ));
                     }
                     extra.push((name, value));
@@ -2770,6 +2895,16 @@ fn ws_send(
                         head.extend_from_slice(b"sec-websocket-protocol: ");
                         head.extend_from_slice(sp.as_bytes());
                         head.extend_from_slice(b"\r\n");
+                    }
+                    if let Some(response) = wsc.deflate_response.take() {
+                        // The client offered permessage-deflate and it is
+                        // enabled: from the 101 on, either side may send
+                        // a message compressed.
+                        head.extend_from_slice(b"sec-websocket-extensions: ");
+                        head.extend_from_slice(response.as_bytes());
+                        head.extend_from_slice(b"\r\n");
+                        wsc.deflate = true;
+                        wsc.rx.allow_deflate();
                     }
                     for (n, v) in &extra {
                         head.extend_from_slice(n);
@@ -2805,18 +2940,27 @@ fn ws_send(
             let payload: Vec<u8> = match &text_obj {
                 Some(t) if !t.is_none() => {
                     let s = t.cast::<PyString>().map_err(PyErr::from)?;
-                    ws::frame(ws::OP_TEXT, s.to_str()?.as_bytes())
+                    let text = s.to_str()?.as_bytes();
+                    ws_frame_maybe_deflated(py, core, deflate, ws::OP_TEXT, text)
+                        .unwrap_or_else(|| ws::frame(ws::OP_TEXT, text))
                 }
                 _ => match &bytes_obj {
                     Some(b) if !b.is_none() => match b.cast::<PyBytes>() {
-                        Ok(pb) if pb.as_bytes().len() >= net::HTTP_BODY_RETAIN_MIN => {
-                            large = Some(pb);
-                            ws::frame_header(ws::OP_BINARY, pb.as_bytes().len())
+                        Ok(pb) => {
+                            let data = pb.as_bytes();
+                            match ws_frame_maybe_deflated(py, core, deflate, ws::OP_BINARY, data) {
+                                Some(frame) => frame,
+                                None if data.len() >= net::HTTP_BODY_RETAIN_MIN => {
+                                    large = Some(pb);
+                                    ws::frame_header(ws::OP_BINARY, data.len())
+                                }
+                                None => ws::frame(ws::OP_BINARY, data),
+                            }
                         }
-                        Ok(pb) => ws::frame(ws::OP_BINARY, pb.as_bytes()),
                         Err(_) => {
                             let v: Vec<u8> = b.extract()?;
-                            ws::frame(ws::OP_BINARY, &v)
+                            ws_frame_maybe_deflated(py, core, deflate, ws::OP_BINARY, &v)
+                                .unwrap_or_else(|| ws::frame(ws::OP_BINARY, &v))
                         }
                     },
                     _ => return Err(PyRuntimeError::new_err("websocket.send needs 'text' or 'bytes'")),
@@ -2928,7 +3072,6 @@ pub(crate) fn ws_ingest(
     tid: u64,
     data: &[u8],
 ) {
-    use cadeloop_core::ws::{self, WsEvent};
     let Some(conn) = net.http_conn_mut(tid) else { return };
     let Some(wsc) = conn.ws.as_mut() else { return };
     if !wsc.accepted {
@@ -2954,12 +3097,59 @@ pub(crate) fn ws_ingest(
     }
     let mut evs = Vec::new();
     wsc.rx.push(data, &mut evs);
+    wsc.held.extend(evs);
+    ws_admit(py, net, backend, tid);
+}
+
+/// Move what the parser produced into the inbox, in order, for as long as
+/// the inbox has room, then settle whether the connection should be
+/// reading. Called when frames arrive and whenever receive() takes a
+/// message out. In-cell.
+///
+/// The budget is looked at before every message, not once per read. It
+/// used to be checked after a whole read had been turned into messages,
+/// which was sound while a message was no larger than the bytes it came
+/// in. With permessage-deflate it can be a thousand times larger: a read
+/// of 48 KiB held 48 messages of 1 MiB each, all inflated -- on the loop's
+/// thread -- before anything was held back. Now at most the budget plus
+/// the one message that crossed it is ever inflated and waiting, and the
+/// rest of the read waits in `held` as it arrived.
+fn ws_admit(py: Python<'_>, net: &mut NetState, backend: crate::net::Backend<'_>, tid: u64) {
+    use cadeloop_core::ws::{self, WsEvent};
     let mut enqueues: Vec<Vec<u8>> = Vec::new();
     let mut close_after = false;
     let mut wake = false;
-    for ev in evs {
-        let Some(conn) = net.http_conn_mut(tid) else { return };
-        let wsc = conn.ws.as_mut().unwrap();
+    while let Some(wsc) = net.http_conn_mut(tid).and_then(|c| c.ws.as_mut()) {
+        if wsc.inbox_bytes >= WS_MAX_INBOX {
+            break;
+        }
+        let Some(ev) = wsc.held.pop_front() else { break };
+        // A compressed message becomes the message it holds, or the
+        // reason the connection fails: too big once inflated (the limit
+        // is on what comes out), not DEFLATE, or text that is not UTF-8.
+        let ev = match ev {
+            WsEvent::Deflated { text, payload } => {
+                let inflater = net.ws_inflater.get_or_insert_with(ws::Inflater::new);
+                match inflater.message(&payload, WS_MAX_MESSAGE) {
+                    Ok(data) if !text => WsEvent::Binary(data),
+                    Ok(data) => match String::from_utf8(data) {
+                        Ok(s) => WsEvent::Text(s),
+                        Err(_) => WsEvent::Fail(1007, "text message not utf-8"),
+                    },
+                    Err((code, reason)) => WsEvent::Fail(code, reason),
+                }
+            }
+            other => other,
+        };
+        let failed = matches!(ev, WsEvent::Fail(..));
+        let Some(wsc) = net.http_conn_mut(tid).and_then(|c| c.ws.as_mut()) else { break };
+        if failed {
+            // A failure the parser did not see (a message that would not
+            // inflate) leaves it parsing; nothing behind a failed message
+            // is to be delivered, from this read or a later one.
+            wsc.rx.end();
+            wsc.held.clear();
+        }
         match ev {
             WsEvent::Text(s) => {
                 let m = WsMsg::Text(s);
@@ -3000,6 +3190,11 @@ pub(crate) fn ws_ingest(
                 wake = true;
                 close_after = true;
             }
+            // Turned into the message it held, or a failure, above.
+            WsEvent::Deflated { .. } => {}
+        }
+        if failed {
+            break;
         }
     }
     for buf in enqueues {
@@ -3024,10 +3219,11 @@ pub(crate) fn ws_ingest(
     ws_sync_read_pause(py, net, backend, tid);
 }
 
-/// R-087: re-post the recv the inbox budget suppressed, once receive()
-/// has drained it far enough. In-cell.
+/// R-087: receive() took a message out of the inbox. Admit what was held
+/// back for want of room, and re-post the recv the budget suppressed once
+/// it has drained far enough. In-cell.
 pub(crate) fn ws_resume_reading(py: Python<'_>, net: &mut NetState, backend: net::Backend<'_>, tid: u64) {
-    ws_sync_read_pause(py, net, backend, tid);
+    ws_admit(py, net, backend, tid);
 }
 
 /// Decide, from EVERY reason at once, whether this WebSocket should be
@@ -3047,12 +3243,17 @@ pub(crate) fn ws_resume_reading(py: Python<'_>, net: &mut NetState, backend: net
 pub(crate) fn ws_sync_read_pause(py: Python<'_>, net: &mut NetState, backend: net::Backend<'_>, tid: u64) {
     let Some((queued, high, low)) = net::write_pressure(net, tid) else { return };
     let Some(wsc) = net.http_conn_mut(tid).and_then(|c| c.ws.as_mut()) else { return };
-    let want_pause = if wsc.inbox_paused {
-        // Already paused: hold until BOTH pressures have properly eased.
-        wsc.inbox_bytes * 2 >= WS_MAX_INBOX || queued > low
-    } else {
-        wsc.inbox_bytes >= WS_MAX_INBOX || queued > high
-    };
+    // Frames held back for want of room are input not yet dealt with:
+    // nothing more is read while any are. (They are only ever left behind
+    // by a full inbox, so this adds no pause the budget would not ask
+    // for; it keeps the two from being decided apart.)
+    let want_pause = !wsc.held.is_empty()
+        || if wsc.inbox_paused {
+            // Already paused: hold until BOTH pressures have properly eased.
+            wsc.inbox_bytes * 2 >= WS_MAX_INBOX || queued > low
+        } else {
+            wsc.inbox_bytes >= WS_MAX_INBOX || queued > high
+        };
     if want_pause == wsc.inbox_paused {
         return;
     }
@@ -3167,7 +3368,8 @@ pub(crate) fn pump_requests(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64)
         ran += 1;
         // Pop the next request only when no request is active.
         let next = core.with_net(|net, reactor| {
-            let logging = net.access_sink.is_some();
+            let logging = net.access_sink.is_some() || net.access.is_some();
+            let ws_compression = net.ws_compression;
             let now_ns = reactor.time_cached();
             let conn = net.http_conn_mut(tid)?;
             if conn.active {
@@ -3211,6 +3413,7 @@ pub(crate) fn pump_requests(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64)
                             rx: cadeloop_core::ws::WsRx::new(WS_MAX_MESSAGE),
                             inbox: std::collections::VecDeque::new(),
                             inbox_bytes: 0,
+                            held: std::collections::VecDeque::new(),
                             inbox_paused: false,
                             accepted: false,
                             closing: false,
@@ -3219,6 +3422,17 @@ pub(crate) fn pump_requests(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64)
                             key: key.clone(),
                             offered: offered_subprotocols(&req),
                             close_code: None,
+                            deflate_response: if ws_compression {
+                                cadeloop_core::ws::negotiate_deflate(
+                                    req.headers
+                                        .iter()
+                                        .filter(|(n, _)| n.as_slice() == b"sec-websocket-extensions")
+                                        .map(|(_, v)| v.as_slice()),
+                                )
+                            } else {
+                                None
+                            },
+                            deflate: false,
                         }));
                     }
                     WsVerdict::Bad => {}
@@ -3569,7 +3783,7 @@ fn fail_request(py: Python<'_>, core: &CoreLoop, tid: u64, epoch: u64) -> PyResu
                 net::http_close_after_write(py, net, backend, tid);
                 log
             })?;
-            emit_access_record(py, log);
+            emit_access_record(py, core, log);
             core.drain_graveyards(py)
         }
         Some(_) => {
@@ -3587,13 +3801,25 @@ fn fail_request(py: Python<'_>, core: &CoreLoop, tid: u64, epoch: u64) -> PyResu
 /// the record fields are reset for the next request.
 type AccessRecord = (Py<PyAny>, Option<Py<PyAny>>, &'static str, Vec<u8>, u16, f64);
 
+/// What a finished request leaves to do outside the cell: the logging
+/// path's sink to call with its record, and -- when this request opened
+/// a batch for the native log's tap -- the method that delivers it, to
+/// schedule.
+struct Logged {
+    python: Option<AccessRecord>,
+    tap_flush: Option<Py<PyAny>>,
+}
+
 fn take_access_record(
     py: Python<'_>,
     net: &mut crate::net::NetState,
     tid: u64,
     now_ns: u64,
-) -> Option<AccessRecord> {
-    net.access_sink.as_ref()?;
+) -> Option<Logged> {
+    if net.access_sink.is_none() && net.access.is_none() {
+        return None;
+    }
+    let socket = net.transports.get(&tid).map(|e| e.socket);
     let conn = net.http_conn_mut(tid)?;
     if conn.log_method.is_empty() {
         return None;
@@ -3603,15 +3829,50 @@ fn take_access_record(
     let target = std::mem::take(&mut conn.log_target);
     let status = conn.log_status;
     let dur_ms = now_ns.saturating_sub(conn.log_start_ns) as f64 / 1e6;
-    let (peer, _local) = net.peer_local(py, tid);
-    Some((net.access_sink.as_ref().unwrap().clone_ref(py), peer, method, target, status, dur_ms))
+    let mut tap_flush = None;
+    if net.access.is_some() {
+        // The native log: formatted here, no Python object made or freed.
+        let mut client =
+            net.http_conn_mut(tid).map(|c| std::mem::take(&mut c.log_client)).unwrap_or_default();
+        if client.is_empty() {
+            let addr = socket.and_then(|s| match cadeloop_core::netsys::peername_any(s) {
+                Ok(cadeloop_core::netsys::Addr::Inet(a)) => Some(a),
+                _ => None,
+            });
+            client = crate::accesslog::client_text(addr);
+        }
+        let peer = net.transports.get(&tid).and_then(|e| e.peername.as_ref());
+        if let Some(access) = net.access.as_mut() {
+            tap_flush = access.record(py, &client, peer, method, &target, status, dur_ms);
+        }
+        if let Some(conn) = net.http_conn_mut(tid) {
+            conn.log_client = client;
+        }
+    }
+    let python = match net.access_sink.as_ref() {
+        Some(sink) => {
+            let sink = sink.clone_ref(py);
+            let (peer, _local) = net.peer_local(py, tid);
+            Some((sink, peer, method, target, status, dur_ms))
+        }
+        None => None,
+    };
+    Some(Logged { python, tap_flush })
 }
 
 /// Emit outside the state cell: the sink is arbitrary Python (R-140).
-fn emit_access_record(py: Python<'_>, rec: Option<AccessRecord>) {
-    if let Some((sink, peer, method, target, status, dur_ms)) = rec {
+fn emit_access_record(py: Python<'_>, core: &CoreLoop, logged: Option<Logged>) {
+    let Some(Logged { python, tap_flush }) = logged else { return };
+    if let Some((sink, peer, method, target, status, dur_ms)) = python {
         let target = pyo3::types::PyBytes::new(py, &target);
         if let Err(e) = sink.call1(py, (peer, method, target, status, dur_ms)) {
+            e.write_unraisable(py, None);
+        }
+    }
+    if let Some(flush) = tap_flush {
+        // Runs at the next tick, after every request this one finishes:
+        // the tap is called once for all of them.
+        if let Err(e) = core.hand_over(py, flush.bind(py), crate::handles::CallArgs::Zero) {
             e.write_unraisable(py, None);
         }
     }
@@ -3680,7 +3941,7 @@ pub(crate) fn finish_request(py: Python<'_>, core: &CoreLoop, tid: u64) -> PyRes
         }
         (waiters, ws_code, log)
     })?;
-    emit_access_record(py, log);
+    emit_access_record(py, core, log);
     core.drain_graveyards(py)?;
     for fut in waiters {
         let fut = fut.bind(py);
@@ -3795,7 +4056,7 @@ pub struct AppTask {
     /// The message of the cancel() that latched `must_cancel`
     /// (Task._cancel_message). anyio tells its own cancellations from
     /// anyone else's by it: delivered as a bare CancelledError, a
-    /// cancel scope hit at a checkpoint did not recognise its own
+    /// cancel scope hit at a checkpoint did not recognize its own
     /// cancel and let it escape the `with` block.
     cancel_msg: Option<Py<PyAny>>,
     /// Task._num_cancels_requested: what cancelling() reports and

@@ -402,6 +402,50 @@ def test_write_then_drain_both_ways_does_not_deadlock(loop):
     loop.run_until_complete(main())
 
 
+def test_write_buffer_limits_read_from_another_thread(loop):
+    """While the loop is parked in its poll its state is out of reach of
+    other threads. get_write_buffer_limits() raised RuntimeError then,
+    though the transport keeps the same kind of mirror
+    get_write_buffer_size() answers from. And a set_write_buffer_limits()
+    refused at that moment had already changed the mirror: the limits
+    reported once the connection was gone had never been in force."""
+
+    async def main():
+        a, peer = socket.socketpair()
+        t, _ = await loop.create_connection(asyncio.Protocol, sock=a)
+        t.set_write_buffer_limits(high=8000, low=2000)
+        seen = []
+
+        def probe():
+            time.sleep(0.2)  # the loop is parked by now, for a while yet
+            try:
+                seen.append(t.get_write_buffer_limits())
+            except Exception as exc:
+                seen.append(repr(exc))
+            try:
+                t.set_write_buffer_limits(high=100, low=10)
+                seen.append("set")
+            except RuntimeError:
+                seen.append("refused")
+
+        th = threading.Thread(target=probe)
+        th.start()
+        await asyncio.sleep(0.8)
+        th.join()
+        try:
+            assert seen == [(2000, 8000), "refused"]
+            assert t.get_write_buffer_limits() == (2000, 8000)
+            t.abort()
+            await asyncio.sleep(0.05)
+            # Gone: the mirror answers, with the limits that were in force.
+            assert t.get_write_buffer_limits() == (2000, 8000)
+        finally:
+            t.abort()
+            peer.close()
+
+    loop.run_until_complete(main())
+
+
 def test_abort_delivers_connection_lost(loop):
     async def main():
         done = loop.create_future()
@@ -617,9 +661,12 @@ def test_sendfile_aborts_when_the_transport_closes(loop, tmp_path):
     big = tmp_path / "big.bin"
     big.write_bytes(b"x" * (8 << 20))
 
+    accepted = []
+
     class Paused(asyncio.Protocol):
         def connection_made(self, transport):
             transport.pause_reading()  # never drain: the sender stalls
+            accepted.append(transport)
 
     async def main():
         server = await loop.create_server(Paused, "127.0.0.1", 0)
@@ -649,6 +696,8 @@ def test_sendfile_aborts_when_the_transport_closes(loop, tmp_path):
             a.close()
             b.close()
             assert leaked == b"", "file bytes written into an unrelated socket"
+        for transport in accepted:
+            transport.abort()  # paused, so it never sees the peer go
         server.close()
         await server.wait_closed()
 
@@ -1052,7 +1101,9 @@ def test_create_unix_server_rebinds_stale_socket(loop, tmp_path):
         async def handler(reader, writer):
             writer.close()
 
-        server1 = await asyncio.start_unix_server(handler, sock_path)
+        # cleanup_socket=False: from 3.13 the server removes its own file
+        # on close; a crashed instance removes nothing on any version.
+        server1 = await loop.create_unix_server(asyncio.Protocol, sock_path, cleanup_socket=False)
         server1.close()
         await server1.wait_closed()
         assert os.path.exists(sock_path)  # the file itself outlives close()
@@ -1864,7 +1915,7 @@ def test_close_restores_signal_disposition():
     """A handler left installed by close() points the signal module at a
     _dispatch that returns immediately once the loop is closed, so the
     signal is silently swallowed for the rest of the process instead of
-    resuming default behaviour. Reported by Codex review on PR #1 (twice)."""
+    resuming default behavior. Reported by Codex review on PR #1 (twice)."""
     import signal as signal_module
 
     before = signal_module.getsignal(signal_module.SIGUSR1)
@@ -1878,7 +1929,7 @@ def test_close_restores_signal_disposition():
     signal_module.signal(signal_module.SIGUSR1, before)
 
 
-def test_sendfile_fallback_honours_offset_zero(loop, tmp_path):
+def test_sendfile_fallback_honors_offset_zero(loop, tmp_path):
     """The seek was guarded by `if offset:`, so the default offset=0 sent
     from the file's CURRENT position on any fallback path (BytesIO, SSL,
     Windows) while the native path sent from byte zero — the same call
@@ -2035,6 +2086,63 @@ def test_get_extra_info_socket_is_live_and_non_owning(loop):
     loop.run_until_complete(main())
 
 
+def test_a_read_taken_before_a_pause_stays_ahead_of_one_held_during_it(loop):
+    """The smallest case of test_a_stream_read_through_pauses_arrives_in_order.
+    The peer's bytes are in the socket; the loop takes the first 4 KiB,
+    queues it for the protocol and reads the next 16 KiB straight away.
+    Before the 4 KiB is delivered a callback pauses reading, and another
+    transport's write applies the read that has just finished: paused, so
+    it was put with the held bytes -- and the 4 KiB joined them a moment
+    later, behind it."""
+    payload = os.urandom(4096 + 16384 + 8000)
+    received = bytearray()
+
+    class Reader(asyncio.Protocol):
+        def data_received(self, data):
+            received.extend(data)
+
+    async def main():
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(4)
+        addr = listener.getsockname()
+        x, _ = await loop.create_connection(Reader, *addr)
+        peer, _ = listener.accept()
+        z, _ = await loop.create_connection(asyncio.Protocol, *addr)
+        stalled, _ = listener.accept()  # reads nothing
+        await asyncio.sleep(0.02)
+        taken = loop.stats()["bytes_received"]
+
+        def once_the_first_read_is_in():
+            # Run before the iteration's I/O callbacks: the loop counts a
+            # read when it takes it off the socket, ahead of delivering it.
+            if loop.stats()["bytes_received"] == taken:
+                loop.call_soon(once_the_first_read_is_in)
+                return
+            x.pause_reading()
+            z.write(b"\0" * (16 << 20))  # more than the socket takes
+
+        def go():
+            peer.sendall(payload)
+            loop.call_soon(once_the_first_read_is_in)
+
+        loop.call_soon(go)
+        await asyncio.sleep(0.1)
+        assert not received, "reading was paused before anything was delivered"
+        x.resume_reading()
+        deadline = loop.time() + 5
+        while len(received) < len(payload) and loop.time() < deadline:
+            await asyncio.sleep(0.005)
+        for transport in (x, z):
+            transport.abort()
+        for sock in (peer, stalled, listener):
+            sock.close()
+        await asyncio.sleep(0.01)
+
+    loop.run_until_complete(main())
+    assert bytes(received) == payload
+
+
 def test_ipv6_addresses_keep_flowinfo_and_scope_id(loop):
     """Python represents an IPv6 address as (host, port, flowinfo,
     scope_id). Flattening it to two elements loses the interface scope,
@@ -2045,7 +2153,12 @@ def test_ipv6_addresses_keep_flowinfo_and_scope_id(loop):
         pass
 
     async def main():
-        server = await asyncio.start_server(lambda r, w: None, "::1", 0)
+        # The callback closes its side. One that keeps the writer open and
+        # forgets it leaves the connection to the interpreter: 3.11's
+        # wait_closed() does not wait for it and 3.13 drops the writer at
+        # once, but on 3.12 the protocol holds the writer and
+        # wait_closed() waits for good -- on asyncio's own loop as well.
+        server = await asyncio.start_server(lambda r, w: w.close(), "::1", 0)
         try:
             addr = server.sockets[0].getsockname()
             transport, _ = await loop.create_connection(P, "::1", addr[1])

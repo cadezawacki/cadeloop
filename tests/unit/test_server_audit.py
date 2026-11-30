@@ -26,6 +26,11 @@ import weakref
 import cadeloop
 import pytest
 
+# What gc.get_freeze_count() reads when nobody has frozen anything: zero,
+# except on CPython 3.12, whose collector keeps the interpreter's immortal
+# objects (a few hundred) in the permanent generation.
+from cadeloop.server import _FROZEN_BY_THE_INTERPRETER as OWN_FROZEN  # noqa: E402
+
 PKG_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(cadeloop.__file__)))
 needs_fork = pytest.mark.skipif(not hasattr(os, "fork"), reason="fork worker model (POSIX)")
 needs_proc = pytest.mark.skipif(not os.path.isdir("/proc/self/task"), reason="/proc introspection")
@@ -639,7 +644,7 @@ def test_s15_the_supervisor_reaps_only_its_own_children(tmp_path):
 
 
 # --------------------------------------------------------------------- #
-# S6, S12, S13, S22: pool behaviour                                      #
+# S6, S12, S13, S22: pool behavior                                      #
 # --------------------------------------------------------------------- #
 
 
@@ -673,6 +678,96 @@ def test_s12_worker_output_is_flushed_when_a_worker_exits(tmp_path):
 
 
 @posix_only
+def test_putting_the_stop_handlers_back_never_leaves_a_signal_at_its_default():
+    """_restore_stop_handlers went through remove_signal_handler(), which
+    resets to SIG_DFL, and then installed the previous handler, with the
+    signal blocked around the two calls -- in that thread. The kernel hands
+    a signal sent to the process to any thread that has it unblocked (an
+    executor's, anyio's), so a stop that arrived in between killed the
+    process all the same. Here one arrives after every change made."""
+    code = """
+        import os, signal, threading, time
+        from cadeloop import new_event_loop, server
+
+        heard = []
+        signal.signal(signal.SIGTERM, lambda signum, frame: heard.append(signum))  # the embedder's
+        loop = new_event_loop()
+
+        class Shutdown:
+            def on_signal(self, sig):
+                pass
+
+        prior = {}
+        installed = server._install_stop_handlers(loop, Shutdown(), prior)
+        assert signal.SIGTERM in installed
+        threading.Thread(target=time.sleep, args=(5,), daemon=True).start()  # has the signal unblocked
+
+        set_signal = signal.signal
+
+        def and_then_a_stop_arrives(sig, handler):
+            previous = set_signal(sig, handler)
+            if sig == signal.SIGTERM:
+                os.kill(os.getpid(), signal.SIGTERM)
+                time.sleep(0.05)
+            return previous
+
+        signal.signal = and_then_a_stop_arrives
+        server._restore_stop_handlers(loop, installed, prior)
+        signal.signal = set_signal
+        assert loop.remove_signal_handler(signal.SIGTERM) is False  # the loop has let go of it
+        loop.close()
+        print("heard", len(heard))
+    """
+    r = _run_py(code)
+    assert r.returncode == 0 and "heard 1" in r.stdout, (r.returncode, r.stdout, r.stderr)
+
+
+# A handler that ships its records somewhere takes a while to close, and
+# logging.shutdown() closes it on a worker's way out.
+SLOW_TO_CLOSE = """
+    import logging, time
+    import cadeloop
+    from auditapp import app, mark
+
+    class SlowToClose(logging.Handler):
+        def emit(self, record):
+            pass
+
+        def close(self):
+            mark("closing")
+            time.sleep(1.0)
+            super().close()
+
+    logging.getLogger().addHandler(SlowToClose())
+    cadeloop.serve(app, port=PORT, workers=2)
+"""
+
+
+@posix_only
+@needs_fork
+def test_a_stop_signal_repeated_while_a_worker_exits_does_not_cost_its_output(tmp_path):
+    """A pool worker put SIGTERM back to SIG_DFL once it had drained, with
+    its buffered output still to flush. A stop reaches a worker more than
+    once: the supervisor forwards the signal and says it again before it
+    waits (up to 50 ms later), and a group-wide stop -- systemd's default
+    KillMode, Ctrl-C at a terminal -- adds its own. One that landed in
+    between killed the worker and everything it had printed: the test
+    above saw 1 line of 4 in 3 of 120 stops of an idle 2-worker pool."""
+    with _Server(tmp_path, code=SLOW_TO_CLOSE, env={"PYTHONUNBUFFERED": ""}) as srv:
+        workers = _wait_all_serving(srv, 2)
+        for _ in range(4):
+            _get(srv.port, "/print")
+        srv.proc.send_signal(signal.SIGTERM)
+        end = time.monotonic() + 20
+        while {int(p.rsplit("-", 1)[1]) for p in glob.glob(str(srv.marks / "closing-*"))} < workers:
+            assert time.monotonic() < end, f"workers {workers} never got as far as closing\n{srv.output}"
+            time.sleep(0.01)
+        os.killpg(srv.proc.pid, signal.SIGTERM)  # both are on their way out
+        assert srv.wait() == 0, srv.output
+    assert srv.output.count("printed-by") == 4, srv.output
+
+
+@posix_only
 @needs_fork
 @needs_proc
 def test_s13_one_off_crashes_on_healthy_workers_do_not_stop_the_pool(tmp_path):
@@ -688,7 +783,14 @@ def test_s13_one_off_crashes_on_healthy_workers_do_not_stop_the_pool(tmp_path):
             except Exception:  # noqa: BLE001 — the worker died mid-request
                 pass
         assert srv.proc.poll() is None, srv.output
-        assert _get(srv.port)
+        # Asked until answered, not once: a connection made the moment the
+        # client sees a worker die can land on that worker's listening
+        # socket, which outlives its connections by an instant, and the
+        # kernel resets what a closing socket had queued. Plain sockets, no
+        # cadeloop: 3 in 3,000 on a quiet machine, 234 on a busy one (none
+        # with net.ipv4.tcp_migrate_req=1). A single try here failed once in
+        # some fifty runs of the suite.
+        assert _wait_up(srv.port)
 
 
 def test_s13_the_restart_rule_resets_after_a_worker_served():
@@ -791,7 +893,7 @@ def test_s5_a_stalled_spawn_worker_blocks_neither_accepting_nor_shutdown(tmp_pat
             t0 = time.monotonic()
             srv.proc.send_signal(signal.SIGINT)
             srv.wait(30)
-            assert time.monotonic() - t0 < 10, "shutdown did not honour grace=2.0"
+            assert time.monotonic() - t0 < 10, "shutdown did not honor grace=2.0"
         finally:
             try:
                 os.kill(stalled, signal.SIGCONT)
@@ -1291,7 +1393,7 @@ def test_s23_warmup_freezes_what_the_first_requests_built():
     300k-entry cache took ~80 ms; frozen, 0.4 ms)."""
     import gc
 
-    if gc.get_freeze_count():
+    if gc.get_freeze_count() > OWN_FROZEN:
         pytest.skip("test needs a clean permanent generation")
     cache = {}
     seen = {}
@@ -1323,7 +1425,7 @@ def test_s23_warmup_freezes_what_the_first_requests_built():
     finally:
         t.join(30)
     assert seen["frozen"] - startup_frozen >= 50_000, (startup_frozen, seen)
-    assert gc.get_freeze_count() == 0, "serve() must still unfreeze on the way out"
+    assert gc.get_freeze_count() <= OWN_FROZEN, "serve() must still unfreeze on the way out"
 
 
 def test_s23_reuse_scope_is_gone():
@@ -1513,7 +1615,7 @@ def test_s24_config_rejects_wrong_types_and_native_overflows(kwargs, exc):
         cadeloop.Config(**kwargs)
 
 
-def test_s24_config_normalises_numbers():
+def test_s24_config_normalizes_numbers():
     c = cadeloop.Config(grace=3, workers=2)
     assert c.grace == 3.0 and isinstance(c.grace, float) and c.workers == 2
 
@@ -1585,3 +1687,158 @@ def test_s30_worker_exit_statuses_are_decoded_in_logs():
     assert _describe_status(256) == "exit code 1"
     assert _describe_status(9) == "killed by SIGKILL"
     assert "unknown" in _describe_status(None)
+
+
+# --------------------------------------------------------------------- #
+# Garbage collection: pause statistics and gc_mode="refreeze" (R-075)   #
+# --------------------------------------------------------------------- #
+
+
+def _a_loop():
+    import gc
+
+    if gc.get_freeze_count() > OWN_FROZEN:
+        pytest.skip("test needs a clean permanent generation")
+    lp = cadeloop.new_event_loop()
+    asyncio.set_event_loop(lp)
+    return lp
+
+
+def test_gc_watch_times_every_collection():
+    import gc
+
+    from cadeloop.server import _GcWatch
+
+    lp = _a_loop()
+    watch = _GcWatch(lp, refreeze=False)
+    try:
+        gc.collect(0)
+        gc.collect(1)
+        gc.collect(2)
+        snap = watch.snapshot()
+        assert all(n >= 1 for n in snap["collections"]), snap
+        assert all(ms > 0 for ms in snap["pause_ms_total"]), snap
+        assert all(a <= b for a, b in zip(snap["pause_ms_longest"], snap["pause_ms_total"], strict=True))
+        assert snap["refreezes"] == 0
+    finally:
+        watch.close()
+    counted = list(watch.collections)
+    gc.collect()
+    assert watch.collections == counted  # closed: no longer listening
+    asyncio.set_event_loop(None)
+    lp.close()
+
+
+def test_gc_mode_refreeze_freezes_what_survives_a_slow_full_collection():
+    """A full collection walks everything that is not frozen. After one
+    that was slow, "refreeze" moves the survivors to the permanent
+    generation -- on the loop's thread, not inside the collection -- so
+    the next one does not walk them again."""
+    import gc
+
+    from cadeloop.server import _GcWatch
+
+    lp = _a_loop()
+    watch = _GcWatch(lp, refreeze=True)
+    watch.SLOW = 0.0  # every full collection counts as slow here
+    kept = [{"n": i, "tags": [i]} for i in range(5000)]
+    try:
+        assert gc.get_freeze_count() <= OWN_FROZEN
+        gc.collect(0)  # a young collection is never a reason to freeze
+        lp.run_until_complete(asyncio.sleep(0))
+        assert gc.get_freeze_count() <= OWN_FROZEN and watch.refreezes == 0
+        gc.collect(2)
+        assert gc.get_freeze_count() <= OWN_FROZEN  # not from inside the collection
+        lp.run_until_complete(asyncio.sleep(0))
+        assert watch.refreezes == 1
+        assert gc.get_freeze_count() >= 2 * len(kept)
+        assert watch.snapshot()["frozen_objects"] == gc.get_freeze_count()
+    finally:
+        watch.close()
+        gc.unfreeze()
+        asyncio.set_event_loop(None)
+        lp.close()
+
+
+def test_a_slow_full_collection_is_logged_once_a_minute(caplog):
+    import gc
+    import logging
+
+    from cadeloop.server import _GcWatch
+
+    lp = _a_loop()
+    watch = _GcWatch(lp, refreeze=False)
+    watch.SLOW = watch.WARN = 0.0
+    try:
+        with caplog.at_level(logging.WARNING):
+            for _ in range(3):
+                gc.collect(2)
+                lp.run_until_complete(asyncio.sleep(0))
+        warnings = [r.getMessage() for r in caplog.records if "full garbage collection" in r.getMessage()]
+        assert len(warnings) == 1 and "gc_mode='refreeze'" in warnings[0]
+        assert gc.get_freeze_count() <= OWN_FROZEN  # it reports; it does not freeze
+    finally:
+        watch.close()
+        asyncio.set_event_loop(None)
+        lp.close()
+
+
+def test_gc_mode_refreeze_in_a_running_server_and_its_stats():
+    """End to end: state built by a request, a full collection that has to
+    walk it, and the next one that does not -- with the collector's
+    timings served by the stats endpoint."""
+    import gc
+    import json
+
+    if gc.get_freeze_count() > OWN_FROZEN:
+        pytest.skip("test needs a clean permanent generation")
+    cache = []
+    seen = {}
+
+    async def app(scope, receive, send):
+        if scope["type"] != "http":
+            return
+        await receive()
+        if scope["path"] == "/grow":
+            cache.extend({"id": i, "tags": [i]} for i in range(250_000))
+            gc.collect()  # the full collection that finds 500,000 new objects
+        elif scope["path"] == "/again":
+            started = time.perf_counter()
+            gc.collect()
+            seen["second"] = time.perf_counter() - started
+        elif scope["path"] == "/stop":
+            asyncio.get_running_loop().stop()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    port, stats_port = _free_port(), _free_port()
+    config = cadeloop.Config(grace=0.0, warmup=0, gc_mode="refreeze", stats_endpoint=stats_port)
+    t, result = _serve_in_thread(app, config, port=port)
+    try:
+        _wait_up(port)
+        before = json.loads(_get(stats_port))["gc"]
+        _get(port, "/grow", timeout=30)
+        _get(port, "/again", timeout=30)
+        after = json.loads(_get(stats_port))["gc"]
+        try:
+            _get(port, "/stop", timeout=3)
+        except Exception:  # noqa: BLE001
+            pass
+    finally:
+        t.join(30)
+    assert before["refreezes"] == 0, before
+    assert after["refreezes"] >= 1, after
+    assert after["frozen_objects"] - before["frozen_objects"] >= 500_000, (before, after)
+    assert after["collections"][2] >= before["collections"][2] + 2
+    assert after["pause_ms_longest"][2] >= 10, after  # the one that walked the new state
+    assert seen["second"] < after["pause_ms_longest"][2] / 1e3 / 2, (seen, after)
+    assert gc.get_freeze_count() <= OWN_FROZEN, "serve() must still unfreeze on the way out"
+
+
+def test_gc_mode_refreeze_is_a_setting_and_a_flag():
+    from cadeloop.config import Config
+
+    assert Config(gc_mode="refreeze").gc_mode == "refreeze"
+    with pytest.raises(ValueError, match="gc_mode"):
+        Config(gc_mode="sometimes")
+

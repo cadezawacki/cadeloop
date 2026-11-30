@@ -1,14 +1,19 @@
-"""Behaviour cadeloop must share with the stdlib asyncio loop.
+"""Behavior cadeloop must share with the stdlib asyncio loop.
 
 Found by differential testing against CPython 3.11's selector loop (and
-uvloop as a second opinion). Each test states the asyncio behaviour; the
+uvloop as a second opinion). Each test states the asyncio behavior; the
 `loop` fixture runs it on cadeloop AND on asyncio's own loop, so a test
-that only passes on cadeloop is a test of the wrong behaviour. Tests that
+that only passes on cadeloop is a test of the wrong behavior. Tests that
 need cadeloop internals use `cade_loop` instead.
+
+asyncio's behavior is the running interpreter's: where 3.12 or 3.13
+changed something, the test says so (`PY312`, `PY313`) and expects of both
+loops what that version does.
 """
 
 import asyncio
 import errno
+import inspect
 import os
 import signal
 import socket
@@ -20,14 +25,25 @@ import time
 import cadeloop
 import pytest
 
+PY312 = sys.version_info >= (3, 12)
+PY313 = sys.version_info >= (3, 13)
+# Later 3.12 patch releases word a bind failure with str(exc) rather than
+# exc.strerror; an early one (3.12.3 is what Ubuntu 24.04 ships) does not.
+_ASYNCIO_BIND_ERROR_HAS_CODE = "{str(exc).lower()}" in inspect.getsource(asyncio.base_events)
+
 
 def _new_loop(kind):
     if kind == "cadeloop":
-        return cadeloop.new_event_loop()
+        return cadeloop.Loop(native_tls=False)
+    if kind == "cadeloop-native-tls":
+        # The same loop with TLS driven by the Rust port of sslproto
+        # (crates/pyshim/src/tls.rs) instead of the standard library's:
+        # every test here holds for it too.
+        return cadeloop.Loop(native_tls=True)
     return asyncio.SelectorEventLoop()
 
 
-@pytest.fixture(params=["cadeloop", "asyncio"])
+@pytest.fixture(params=["cadeloop", "cadeloop-native-tls", "asyncio"])
 def loop(request):
     lp = _new_loop(request.param)
     asyncio.set_event_loop(lp)
@@ -47,14 +63,18 @@ def cade_loop():
         lp.close()
 
 
-def _bind_failure_text(addr):
-    """The OS's own wording for "that address is taken", as the socket
-    module reports it -- the text asyncio's bind error message embeds."""
+def _bind_failure_text(addr, loop):
+    """What asyncio's bind error message says after the address. Through
+    3.11 that is the OS's own wording for "that address is taken"; later
+    patch releases of 3.12, and 3.13, embed str() of the OSError instead,
+    which leads with the error code. cadeloop words it the newer way on
+    every 3.12 and later; asyncio is asked which one it uses here."""
     probe = socket.socket()
     try:
         probe.bind(addr)
     except OSError as e:
-        return e.strerror
+        newer = PY312 and (isinstance(loop, cadeloop.Loop) or _ASYNCIO_BIND_ERROR_HAS_CODE)
+        return str(e) if newer else e.strerror
     finally:
         probe.close()
     raise AssertionError(f"{addr} was expected to be in use")
@@ -386,7 +406,7 @@ def test_bind_in_use_has_errno_and_names_the_address(loop):
         assert info.value.errno == errno.EADDRINUSE
         assert info.value.strerror == (
             f"error while attempting to bind on address ('127.0.0.1', {port}): "
-            + _bind_failure_text(("127.0.0.1", port)).lower()
+            + _bind_failure_text(("127.0.0.1", port), loop).lower()
         )
 
     try:
@@ -411,7 +431,7 @@ def test_local_addr_bind_failure_names_the_local_address(loop):
         assert info.value.errno == errno.EADDRINUSE
         assert info.value.strerror == (
             f"error while attempting to bind on address {taken!r}: "
-            + _bind_failure_text(taken).lower()
+            + _bind_failure_text(taken, loop).lower()
         )
         server.close()
         await server.wait_closed()
@@ -1191,6 +1211,8 @@ def test_pause_writing_failure_is_reported_with_the_transport(loop):
         assert ctx["protocol"] is protocol
         assert not transport.is_closing()
         transport.abort()
+        for conn in conns:
+            conn.abort()  # from 3.12 wait_closed() waits for these too
         server.close()
         await server.wait_closed()
 
@@ -1231,6 +1253,43 @@ def test_introspection_during_and_after_connection_lost(loop):
     loop.run_until_complete(main())
 
 
+def test_limits_and_socket_outlive_the_connection(loop):
+    """Found by the generated scenarios (test_differential.py). asyncio's
+    transport goes on answering once its connection is lost: with the
+    write-buffer limits it was given -- and it takes new ones -- and with
+    its TransportSocket, closed by then, even if nobody had asked for it
+    while the connection was up. cadeloop answered (0, 0), ignored the new
+    limits, and had no socket to show."""
+
+    async def main():
+        lost = loop.create_future()
+
+        class P(asyncio.Protocol):
+            def connection_lost(self, exc):
+                lost.set_result(None)
+
+        server, transport, _ = await _pair(loop, P)
+        transport.set_write_buffer_limits(high=8000)
+        transport.close()
+        await asyncio.wait_for(lost, 5)
+        await asyncio.sleep(0)
+        assert transport.get_write_buffer_limits() == (2000, 8000)
+        transport.set_write_buffer_limits(high=100, low=10)
+        assert transport.get_write_buffer_limits() == (10, 100)
+        with pytest.raises(ValueError):
+            transport.set_write_buffer_limits(high=1, low=2)
+        assert transport.get_write_buffer_limits() == (10, 100)
+        sock = transport.get_extra_info("socket")
+        assert type(sock).__name__ == "TransportSocket"
+        assert sock.fileno() == -1
+        assert sock.family == socket.AF_INET
+        assert transport.get_extra_info("socket") is sock
+        server.close()
+        await server.wait_closed()
+
+    loop.run_until_complete(main())
+
+
 def test_is_reading_is_false_once_closing(loop):
     async def main():
         conns = []
@@ -1251,6 +1310,8 @@ def test_is_reading_is_false_once_closing(loop):
         transport.resume_reading()  # ignored once closing
         assert not transport.is_reading()
         transport.abort()
+        for conn in conns:
+            conn.abort()  # from 3.12 wait_closed() waits for these too
         server.close()
         await server.wait_closed()
 
@@ -1258,7 +1319,7 @@ def test_is_reading_is_false_once_closing(loop):
 
 
 # --------------------------------------------------------------------- #
-# 19. Server.wait_closed (Python 3.11 semantics)                        #
+# 19. Server.wait_closed (the interpreter's own semantics)              #
 # --------------------------------------------------------------------- #
 
 
@@ -1292,9 +1353,10 @@ def test_wait_closed_waits_for_live_connections(loop):
     loop.run_until_complete(main())
 
 
-def test_wait_closed_after_close_returns_at_once(loop):
-    """3.11's quirk, kept for parity: after close(), wait_closed() does
-    not wait for the remaining connections."""
+def test_wait_closed_after_close(loop):
+    """Where 3.11 and later versions part. 3.11's quirk, kept there for
+    parity: after close(), wait_closed() does not wait for the remaining
+    connections. From 3.12 it does."""
 
     async def main():
         conns = []
@@ -1310,8 +1372,14 @@ def test_wait_closed_after_close_returns_at_once(loop):
         while not conns:
             await asyncio.sleep(0.01)
         server.close()
-        await asyncio.wait_for(server.wait_closed(), 1)
-        conns[0].close()
+        if PY312:
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(server.wait_closed(), 0.2)
+            conns[0].close()
+            await asyncio.wait_for(server.wait_closed(), 5)
+        else:
+            await asyncio.wait_for(server.wait_closed(), 1)
+            conns[0].close()
         transport.close()
 
     loop.run_until_complete(main())
@@ -1468,6 +1536,235 @@ def test_set_protocol_does_not_carry_a_pause_over(cade_loop):
         await server.wait_closed()
 
     loop.run_until_complete(main())
+
+
+def _pin_buffers(sock):
+    """Fix the size of a socket's kernel buffers (a listener's are inherited
+    by the connections it accepts), so that how much a write fills does not
+    depend on how far this machine lets them grow on their own: the
+    receive side stops at 6 MiB on one host and at 32 MiB on the next,
+    where a write meant to overflow the socket simply fits."""
+    for option in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+        sock.setsockopt(socket.SOL_SOCKET, option, 1 << 18)
+
+
+async def _connect_pinned(loop, factory, listener):
+    sock = socket.socket()
+    _pin_buffers(sock)
+    sock.connect(listener.getsockname())
+    return await loop.create_connection(factory, sock=sock)
+
+
+# Windows takes one write of any size at once, whatever the buffers are set
+# to and however little the peer reads (8 MiB of 8 MiB in CI); only a second
+# write waits. And which of two connections a loop iteration serves first
+# is not the test's to arrange there. The two tests below build their
+# moment out of exactly those things -- asyncio's own loop fails them on
+# Windows as well -- and what they hold is logic every platform shares.
+needs_a_socket_that_fills = pytest.mark.skipif(
+    sys.platform == "win32", reason="one write of any size is taken at once on Windows"
+)
+
+
+async def _socket_takes(loop, listener):
+    """How many bytes of one write a connection to `listener` takes at once
+    while its peer reads nothing: what fits in the two pinned buffers,
+    which each system counts in its own way."""
+    transport, _ = await _connect_pinned(loop, asyncio.Protocol, listener)
+    peer, _ = listener.accept()
+    size = 8 << 20
+    transport.write(b"x" * size)
+    taken = size - transport.get_write_buffer_size()
+    transport.abort()
+    peer.close()
+    return taken
+
+
+@needs_a_socket_that_fills
+def test_resume_writing_comes_before_a_close_that_finds_the_queue_drained(loop):
+    """What sslproto's shutdown does under backpressure, without TLS: a
+    write large enough to pause the protocol, close() one callback later,
+    and a trailer written from resume_writing() -- sslproto's close_notify,
+    which it holds back while paused. The peer empties its socket between
+    the write and the close, so the rest of the queue leaves the moment it
+    is next offered and close() finds nothing left to wait for.
+
+    asyncio calls resume_writing from the write that drained the buffer,
+    before anything else can look at the transport. cadeloop delivers it as
+    an event a moment later, and a close() arriving in between took the
+    transport for idle and tore it down: the protocol was never resumed
+    and the trailer never sent. Over TLS that is a session ended by a bare
+    FIN, which a strict client reports as truncation -- one run in fifteen
+    of test_tls_close_notify_survives_write_backpressure on a busy machine,
+    every run here."""
+    listener = socket.socket()
+    _pin_buffers(listener)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    received = bytearray()
+
+    def drain(peer, quiet):
+        """Read until nothing has arrived for `quiet` seconds."""
+        last = time.monotonic()
+        while time.monotonic() - last < quiet:
+            try:
+                chunk = peer.recv(1 << 20)
+            except BlockingIOError:
+                time.sleep(0.0002)
+                continue
+            received.extend(chunk)
+            last = time.monotonic()
+
+    class Sender(asyncio.Protocol):
+        def __init__(self):
+            self.events = []
+            self.lost = loop.create_future()
+
+        def connection_made(self, transport):
+            self.transport = transport
+
+        def pause_writing(self):
+            self.events.append("pause")
+
+        def resume_writing(self):
+            self.events.append("resume")
+            self.transport.write(b"TRAILER")
+
+        def connection_lost(self, exc):
+            self.events.append("lost")
+            self.lost.set_result(exc)
+
+    async def main():
+        # One write, half as much again as the socket takes: the protocol
+        # is paused, and what is left over is a single send that fits once
+        # the peer has read. (Several small writes would leave several
+        # sends, and close() would find the last of them still queued.)
+        taken = await _socket_takes(loop, listener)
+        size = taken + max(taken // 2, 100_000)
+        transport, proto = await _connect_pinned(loop, Sender, listener)
+        peer, _ = listener.accept()
+        peer.setblocking(False)
+        transport.write(b"x" * size)
+        assert proto.events == ["pause"], f"{size} bytes were meant to fill the socket ({taken})"
+        drain(peer, 0.002)
+        loop.call_soon(transport.close)  # as sslproto's _on_shutdown_complete does
+        assert await asyncio.wait_for(proto.lost, 10) is None
+        peer.setblocking(True)
+        peer.settimeout(10)
+        while chunk := peer.recv(1 << 20):
+            received.extend(chunk)
+        peer.close()
+        return proto, size
+
+    try:
+        proto, size = loop.run_until_complete(main())
+    finally:
+        listener.close()
+    assert proto.events == ["pause", "resume", "lost"]
+    assert len(received) == size + 7
+    assert bytes(received[-7:]) == b"TRAILER"
+
+
+@needs_a_socket_that_fills
+def test_a_write_between_a_queued_resume_and_its_delivery_does_not_pause_twice(loop):
+    """pause_writing and resume_writing alternate. asyncio calls
+    resume_writing from the very send that drained the buffer; cadeloop
+    queues it and makes the call a moment later, and a write made in that
+    moment -- by another connection's data_received in the same loop
+    iteration, here -- that filled the queue again was answered with a
+    second pause_writing, after which the queued resume_writing went
+    through. The protocol was then told to carry on with megabytes
+    queued and nothing paused it again until the queue had emptied: a
+    producer that only awaits drain() ran unthrottled. asyncio's own
+    FlowControlMixin and SSLProtocol assert on the second pause.
+
+    Two connections, so the order inside one iteration is fixed: the
+    relay's socket becomes readable first, then the sender's becomes
+    writable."""
+    flow = []
+    made = {}
+
+    class Sender(asyncio.Protocol):
+        def connection_made(self, transport):
+            self.transport = transport
+
+        def pause_writing(self):
+            flow.append("pause")
+
+        def resume_writing(self):
+            flow.append("resume")
+
+    class Relay(asyncio.Protocol):
+        """Answers whatever arrives by writing a great deal to the sender."""
+
+        def data_received(self, data):
+            flow.append("write")
+            made["sender"].write(b"z" * (16 << 20))
+
+    def drain(peer, quiet=0.003):
+        last = time.monotonic()
+        while time.monotonic() - last < quiet:
+            try:
+                chunk = peer.recv(1 << 20)
+            except BlockingIOError:
+                time.sleep(0.0002)
+                continue
+            if not chunk:
+                return
+            last = time.monotonic()
+
+    listener = socket.socket()
+    _pin_buffers(listener)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+
+    async def main():
+        addr = listener.getsockname()
+        transport, made["sender"] = (await _connect_pinned(loop, Sender, listener))[0], None
+        sender_peer, _ = listener.accept()
+        relay_transport, _relay = await loop.create_connection(Relay, *addr)
+        relay_peer, _ = listener.accept()
+        made["sender"] = transport
+        sender_peer.setblocking(False)
+        # Fill the kernel, then a little more: paused, with a small queue
+        # that one send will empty.
+        for _ in range(400):
+            transport.write(b"y" * 100_000)
+            if flow:
+                break
+        assert flow == ["pause"]
+
+        def poke():
+            relay_peer.send(b"go")  # the relay's socket is readable first...
+            drain(sender_peer)  # ...then the sender's is writable again
+
+        loop.call_soon(poke)
+        await asyncio.sleep(0.1)
+        seen = list(flow)
+        still_queued = transport.get_write_buffer_size()
+        # Let it all through.
+        for _ in range(2000):
+            drain(sender_peer, 0.001)
+            await asyncio.sleep(0.001)
+            if transport.get_write_buffer_size() == 0 and flow[-1] == "resume":
+                break
+        transport.abort()
+        relay_transport.abort()
+        sender_peer.close()
+        relay_peer.close()
+        return seen, still_queued
+
+    try:
+        seen, still_queued = loop.run_until_complete(main())
+    finally:
+        listener.close()
+    calls = [e for e in flow if e != "write"]
+    assert all(a != b for a, b in zip(calls, calls[1:], strict=False)), flow
+    # While megabytes were queued behind the relay's write, the sender was
+    # paused -- whether it had been resumed and paused again, or never resumed.
+    assert "write" in seen and still_queued > (1 << 20)
+    assert [e for e in seen if e != "write"][-1] == "pause", seen
+    assert calls[-1] == "resume", flow
 
 
 # --------------------------------------------------------------------- #
@@ -1737,9 +2034,9 @@ def test_add_reader_refuses_a_transport_socket(loop):
 
 
 def test_udp_sendto_details(loop):
-    """3.11 sends no empty datagram; a host name is resolved as the
-    socket module's sendto() would; a datagram transport is an
-    asyncio.Transport."""
+    """An empty datagram is sent from 3.13 and not before; a host name is
+    resolved as the socket module's sendto() would; a datagram transport
+    is an asyncio.Transport."""
 
     async def main():
         got = asyncio.Queue()
@@ -1760,6 +2057,8 @@ def test_udp_sendto_details(loop):
         assert isinstance(tx, asyncio.Transport)
         tx.sendto(b"", ("127.0.0.1", port))
         tx.sendto(b"first", ("localhost", port))
+        if PY313:
+            assert await asyncio.wait_for(got.get(), 5) == b""
         assert await asyncio.wait_for(got.get(), 5) == b"first"
         with pytest.raises(TypeError):
             tx.sendto("text", ("127.0.0.1", port))
@@ -1801,7 +2100,8 @@ def test_write_takes_bytes_like_objects_only(loop):
                 got.extend(data)
 
         server, transport, _ = await _pair(loop, asyncio.Protocol, Sink)
-        with pytest.raises(TypeError, match="bytes-like"):
+        wording = "bytes, bytearray, or memoryview object" if PY313 else "bytes-like"
+        with pytest.raises(TypeError, match=wording):
             transport.write(array.array("b", [1, 2]))
         with pytest.raises(TypeError):
             transport.writelines([b"first", "second"])
@@ -1911,6 +2211,125 @@ def test_datagram_connection_lost_runs_in_call_soon_order(loop):
 # --------------------------------------------------------------------- #
 
 
+def _stream_through_pauses(loop, seed, total=400_000):
+    """Read `total` random bytes from a peer while reading is paused and
+    resumed at every point of an iteration -- inside data_received,
+    between iterations, from timers -- and while other transports are
+    closed with output still to send, which makes the loop apply whatever
+    I/O has finished in the middle of a callback. Returns (sent, received)."""
+    import random
+    import threading
+
+    rng = random.Random(seed)
+    payload = os.urandom(total)
+    got = bytearray()
+    state = {"x": None, "done": False}
+    spare = []
+
+    def act():
+        x = state["x"]
+        r = rng.random()
+        if r < 0.30:
+            x.pause_reading()
+        elif r < 0.60:
+            x.resume_reading()
+        elif r < 0.70:
+            x.resume_reading()
+            x.pause_reading()
+        elif r < 0.80:
+            x.pause_reading()
+            x.resume_reading()
+        elif r < 0.95 and spare:
+            other = spare.pop()
+            other.write(b"x")
+            other.close()
+
+    class Reader(asyncio.Protocol):
+        def data_received(self, data):
+            got.extend(data)
+            if rng.random() < 0.5:
+                act()
+
+    def between_iterations():
+        if not state["done"]:
+            if rng.random() < 0.5:
+                act()
+            loop.call_soon(between_iterations)
+
+    def from_a_timer():
+        if not state["done"]:
+            act()
+            loop.call_later(rng.uniform(0, 0.002), from_a_timer)
+
+    def feed(sock):
+        sizes = random.Random(seed + 1)
+        view, sent = memoryview(payload), 0
+        try:
+            while sent < total:
+                n = sizes.choice([1, 100, 4096, 5000, 16384, 20000, 65536, 100_000])
+                sock.sendall(view[sent : sent + n])
+                sent += n
+        except OSError:
+            pass  # the test gave up and closed the socket
+
+    async def main():
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(8)
+        ends = []
+        for _ in range(60):
+            ours, theirs = socket.socketpair()
+            transport, _ = await loop.create_connection(asyncio.Protocol, sock=ours)
+            spare.append(transport)
+            ends.append(theirs)
+        x, _ = await loop.create_connection(Reader, *listener.getsockname())
+        state["x"] = x
+        peer, _ = listener.accept()
+        feeder = threading.Thread(target=feed, args=(peer,), daemon=True)
+        feeder.start()
+        loop.call_soon(between_iterations)
+        loop.call_soon(from_a_timer)
+        try:
+            deadline = loop.time() + 30
+            while len(got) < total and loop.time() < deadline:
+                if not feeder.is_alive():
+                    x.resume_reading()  # everything is sent: only a pause can be holding it
+                await asyncio.sleep(0.002)
+        finally:
+            state["done"] = True
+            x.abort()
+            peer.close()
+            listener.close()
+            for transport in spare:
+                transport.abort()
+            for end in ends:
+                end.close()
+            await asyncio.sleep(0.01)
+        feeder.join(5)
+
+    loop.run_until_complete(main())
+    return payload, bytes(got)
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_a_stream_read_through_pauses_arrives_in_order(loop, seed):
+    """Bytes held by a pause, and bytes already on their way to the
+    protocol when it paused, were kept in two places and joined in the
+    order the loop happened to reach them. A read that completed during
+    the pause went into the held bytes at once; a read taken off the socket
+    before the pause joined them when its turn to be delivered came --
+    behind it. resume_reading() then put the held bytes at the back of the
+    queue, behind reads that followed them. The protocol was handed every
+    byte, in the wrong order: 16 of 30 of these streams on Linux, and on
+    Windows -- where every large write applies the receives that finished
+    meanwhile -- each 5 MiB TLS echo, which ended in "bad record mac"."""
+    sent, received = _stream_through_pauses(loop, seed)
+    assert len(received) == len(sent), f"{len(received)} of {len(sent)} bytes arrived"
+    if received != sent:
+        first = next(i for i, (a, b) in enumerate(zip(received, sent, strict=True)) if a != b)
+        raise AssertionError(f"the stream is out of order from byte {first} of {len(sent)}")
+
+
 async def _peer_reads(loop, on_data):
     """Run `on_data(transport)` in a server's data_received; return what
     the peer reads until EOF."""
@@ -1949,7 +2368,11 @@ def test_write_then_abort_delivers_the_write(loop):
 
     async def main():
         assert await _peer_reads(loop, write_abort) == b"reply"
-        assert await _peer_reads(loop, writelines_abort) == b"ab"
+        # asyncio's selector transport sends a list with sendmsg(); where
+        # there is none (Windows) it sends the first piece and buffers the
+        # rest, which abort() then throws away: b"a" on 3.13 in CI.
+        stock_on_windows = sys.platform == "win32" and not isinstance(loop, cadeloop.Loop)
+        assert await _peer_reads(loop, writelines_abort) in ((b"a", b"ab") if stock_on_windows else (b"ab",))
 
         got = bytearray()
         lost = loop.create_future()
@@ -2018,12 +2441,15 @@ def test_write_after_write_eof_raises_in_asyncio_order(loop):
     async def main():
         server, transport, _ = await _pair(loop, asyncio.Protocol)
         transport.write_eof()
-        for write in (
-            lambda: transport.write(b""),
-            lambda: transport.write(b"x"),
-            lambda: transport.writelines([]),
+        # From 3.12 writelines() is a method of its own and names itself.
+        lines = "writelines" if PY312 else "write"
+        for write, name in (
+            (lambda: transport.write(b""), "write"),
+            (lambda: transport.write(b"x"), "write"),
+            (lambda: transport.writelines([]), lines),
+            (lambda: transport.writelines([b"x"]), lines),
         ):
-            with pytest.raises(RuntimeError, match=r"Cannot call write\(\) after write_eof\(\)"):
+            with pytest.raises(RuntimeError, match=rf"Cannot call {name}\(\) after write_eof\(\)"):
                 write()
         transport.close()
         with pytest.raises(RuntimeError, match="after write_eof"):

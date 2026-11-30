@@ -5,8 +5,10 @@ are plain asyncio streams (which also exercises the M1 transport surface).
 """
 
 import asyncio
+import errno
 import json
 import os
+import re
 import socket
 import sys
 
@@ -229,6 +231,82 @@ def test_connection_close_honored(loop):
 # --------------------------------------------------------------------- #
 # response framing (R-084)                                              #
 # --------------------------------------------------------------------- #
+
+
+def test_transfer_encoding_in_an_http10_request_is_refused(loop):
+    """RFC 9112 6.1: faulty framing. The body below was decoded as chunked
+    and the connection kept, so this server and a relay that speaks
+    HTTP/1.0 -- which sees a POST without a body, then whatever follows --
+    disagreed about where the next request began: the request inside the
+    chunk was a body here and a request there."""
+    seen = []
+
+    async def app(scope, receive, send):
+        seen.append((scope["method"], scope["path"], (await receive())["body"]))
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    lid, port = listen(loop, app)
+    inner = b"GET /smuggled HTTP/1.1\r\nHost: h\r\n\r\n"
+    raw = (
+        b"POST /a HTTP/1.0\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n"
+        + b"%x\r\n" % len(inner) + inner + b"\r\n0\r\n\r\n"
+        + b"GET /next HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"
+    )
+    resp = loop.run_until_complete(_request(port, raw, read_all=True))
+    loop._core.listener_close(lid)
+    assert resp.startswith(b"HTTP/1.0 400 "), resp
+    assert resp.count(b"\r\nserver: ") == 1, resp  # one answer, and the connection closed
+    assert seen == []
+
+
+def test_a_transfer_coding_other_than_chunked_is_not_implemented(loop):
+    """`gzip, chunked` was un-chunked and handed to the application still
+    compressed, with nothing to say so but a header."""
+    seen = []
+
+    async def app(scope, receive, send):
+        seen.append(await receive())
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    lid, port = listen(loop, app)
+    raw = b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: gzip, chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+    resp = loop.run_until_complete(_request(port, raw, read_all=True))
+    loop._core.listener_close(lid)
+    assert resp.startswith(b"HTTP/1.1 501 "), resp
+    assert seen == []
+
+
+def test_an_upgrade_to_another_protocol_is_served_as_plain_http(loop):
+    """What `curl --http2` and Java's HttpClient send on every cleartext
+    request: an offer to switch to HTTP/2. A server with no use for the
+    offer ignores it (RFC 9110 7.8) and answers the request. It was
+    answered 400 "bad websocket upgrade", so those clients could not use
+    the server at all."""
+    lid, port = listen(loop, echo_scope_app)
+    offer = (
+        b"GET /one HTTP/1.1\r\nHost: h\r\nConnection: Upgrade, HTTP2-Settings\r\n"
+        b"Upgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\n\r\n"
+    )
+
+    async def main():
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(offer)
+        first = await asyncio.wait_for(_read_one_response(reader), 5)
+        # Still HTTP/1.1 on the same connection.
+        writer.write(b"GET /two HTTP/1.1\r\nHost: h\r\n\r\n")
+        second = await asyncio.wait_for(_read_one_response(reader), 5)
+        writer.close()
+        return first, second
+
+    first, second = loop.run_until_complete(main())
+    loop._core.listener_close(lid)
+    assert first.startswith(b"HTTP/1.1 200 OK"), first
+    assert b"connection: close" not in first.lower()
+    one, two = json.loads(_body(first)), json.loads(_body(second))
+    assert (one["path"], two["path"]) == ("/one", "/two")
+    assert ["upgrade", "h2c"] in one["headers"]
 
 
 def test_streaming_response_chunked(loop):
@@ -1229,6 +1307,467 @@ def test_access_log_sink(loop):
     loop._core.listener_close(lid)
 
 
+# The native access log (R-140): formatted in Rust, written by a thread
+# that never takes the GIL; and the tap, which hands the same records to
+# Python in batches.
+
+_TEXT_LINE = re.compile(
+    r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z 127\.0\.0\.1:\d+ "(GET|POST) (\S+)" (\d{3}) \d+\.\d\dms$'
+)
+
+
+async def _keepalive_requests(port, targets):
+    """Each target as its own request on one connection, answered in turn."""
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    for target in targets:
+        writer.write(b"GET " + target + b" HTTP/1.1\r\nhost: x\r\n\r\n")
+        resp = await asyncio.wait_for(_read_one_response(reader), 5)
+        assert b"200" in resp.split(b"\r\n", 1)[0]
+    writer.close()
+
+
+def test_native_access_log_writes_one_line_per_request(loop, tmp_path):
+    path = tmp_path / "access.log"
+    lid, port = listen(loop, echo_scope_app)
+    loop._core.open_access_log(str(path), "text")
+    targets = [b"/hello?x=1", b"/a%20b", b"/third"]
+    loop.run_until_complete(_keepalive_requests(port, targets))
+    stats = loop.stats()
+    loop._core.close_access_log()  # waits for the writer
+    lines = path.read_text().splitlines()
+    assert len(lines) == 3, lines
+    for line, target in zip(lines, targets, strict=True):
+        m = _TEXT_LINE.match(line)
+        assert m, line
+        assert (m.group(1), m.group(2), m.group(3)) == ("GET", target.decode(), "200")
+    assert stats["access_log_records"] == 3 and stats["access_log_dropped"] == 0
+    assert "access_log_records" not in loop.stats()  # closed: no log, no counters
+    loop._core.listener_close(lid)
+
+
+def test_native_access_log_json(loop, tmp_path):
+    path = tmp_path / "access.jsonl"
+    lid, port = listen(loop, echo_scope_app)
+    loop._core.open_access_log(str(path), "json")
+    loop.run_until_complete(_keepalive_requests(port, [b"/q?a=%22b%22", b"/back\\slash"]))
+    loop._core.close_access_log()
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    assert [r["target"] for r in records] == ["/q?a=%22b%22", "/back\\slash"]
+    for r in records:
+        assert set(r) == {"ts", "client", "method", "target", "status", "duration_ms"}
+        assert r["method"] == "GET" and r["status"] == 200 and r["duration_ms"] >= 0
+        assert r["client"].startswith("127.0.0.1:") and r["ts"].endswith("Z")
+    loop._core.listener_close(lid)
+
+
+def test_native_access_log_appends_and_survives_reopening(loop, tmp_path):
+    """Two logs opened on one path in turn -- a restart, or two workers --
+    add to the file; neither truncates it."""
+    path = tmp_path / "access.log"
+    lid, port = listen(loop, echo_scope_app)
+    for target in (b"/first", b"/second"):
+        loop._core.open_access_log(str(path), "text")
+        loop.run_until_complete(_keepalive_requests(port, [target]))
+        loop._core.close_access_log()
+    lines = path.read_text().splitlines()
+    assert [(_TEXT_LINE.match(line) or [None] * 3)[2] for line in lines] == ["/first", "/second"]
+    loop._core.listener_close(lid)
+
+
+def test_access_log_tap_gets_a_tick_of_requests_at_a_time(loop):
+    batches = []
+    lid, port = listen(loop, echo_scope_app)
+    loop._core.open_access_log(None, "text", batches.append)
+
+    async def main():
+        # Ten requests in one write: parsed together, answered in one or
+        # two ticks -- and the tap is called per tick, not per request.
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"".join(b"GET /p%d HTTP/1.1\r\nhost: x\r\n\r\n" % i for i in range(10)))
+        for _ in range(10):
+            await asyncio.wait_for(_read_one_response(reader), 5)
+        writer.close()
+        await asyncio.sleep(0.05)
+
+    loop.run_until_complete(main())
+    records = [r for batch in batches for r in batch]
+    assert [r[2] for r in records] == [b"/p%d" % i for i in range(10)]
+    assert len(batches) < 10, [len(b) for b in batches]
+    for client, method, target, status, dur_ms in records:
+        assert client[0] == "127.0.0.1" and isinstance(client[1], int)
+        assert method == "GET" and isinstance(target, bytes) and status == 200
+        assert isinstance(dur_ms, float) and dur_ms >= 0.0
+    assert all(isinstance(batch, list) for batch in batches)
+    loop._core.close_access_log()
+    loop._core.listener_close(lid)
+
+
+def test_access_log_tap_and_file_and_logging_sink_all_see_the_request(loop, tmp_path):
+    path = tmp_path / "access.log"
+    tapped, sunk = [], []
+    lid, port = listen(loop, echo_scope_app)
+    loop._core.open_access_log(str(path), "json", tapped.extend)
+    loop._core.set_access_log(lambda *record: sunk.append(record))
+    loop.run_until_complete(_keepalive_requests(port, [b"/all"]))
+    loop.run_until_complete(asyncio.sleep(0.05))
+    loop._core.set_access_log(None)
+    loop._core.close_access_log()
+    assert [r[2] for r in tapped] == [b"/all"] == [r[2] for r in sunk]
+    assert tapped[0][:4] == sunk[0][:4]  # the same client, method, target, status
+    assert json.loads(path.read_text())["target"] == "/all"
+    loop._core.listener_close(lid)
+
+
+def test_close_delivers_the_taps_last_batch(loop):
+    """A request that finished in the tick the server stops in is still
+    handed to the tap: close flushes it instead of dropping it."""
+    tapped = []
+    lid, port = listen(loop, echo_scope_app)
+    loop._core.open_access_log(None, "text", tapped.extend)
+
+    async def main():
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"GET /last HTTP/1.1\r\nhost: x\r\n\r\n")
+        await asyncio.wait_for(_read_one_response(reader), 5)
+        writer.close()
+
+    loop.run_until_complete(main())
+    loop._core.close_access_log()
+    assert [r[2] for r in tapped] == [b"/last"]
+    loop._core.listener_close(lid)
+
+
+def test_a_failing_tap_is_reported_and_called_again(loop):
+    calls = []
+    reported = []
+    loop.set_exception_handler(lambda _loop, ctx: reported.append(ctx))
+
+    def tap(records):
+        calls.append(len(records))
+        raise RuntimeError("tap failed")
+
+    lid, port = listen(loop, echo_scope_app)
+    loop._core.open_access_log(None, "text", tap)
+
+    async def main():
+        for target in (b"/one", b"/two"):
+            await _keepalive_requests(port, [target])
+            await asyncio.sleep(0.05)
+
+    loop.run_until_complete(main())
+    assert calls == [1, 1]
+    assert len(reported) == 2 and all(isinstance(c["exception"], RuntimeError) for c in reported)
+    loop._core.close_access_log()
+    loop._core.listener_close(lid)
+
+
+def test_open_access_log_checks_its_arguments(loop, tmp_path):
+    with pytest.raises(ValueError, match="'text' or 'json'"):
+        loop._core.open_access_log(str(tmp_path / "x.log"), "xml")
+    with pytest.raises(ValueError, match="a file, a tap, or both"):
+        loop._core.open_access_log(None, "text")
+    with pytest.raises(TypeError, match="callable"):
+        loop._core.open_access_log(None, "text", "not callable")
+    with pytest.raises(OSError):
+        loop._core.open_access_log(str(tmp_path / "no" / "such" / "dir" / "x.log"), "text")
+    loop._core.close_access_log()  # nothing open: a no-op
+
+
+def test_a_loop_with_an_access_log_tap_is_collected(tmp_path):
+    """The tap is held next to the loop's own bound method -- a cycle
+    through the loop. The collector has to be able to see and break it,
+    for a loop that was never told to close its log."""
+    import gc
+    import weakref
+
+    class Marker:
+        pass
+
+    marker = Marker()
+    ref = weakref.ref(marker)
+    lp = cadeloop.new_event_loop()
+    lp._core.open_access_log(str(tmp_path / "a.log"), "text", lambda records, keep=marker: None)
+    del marker
+    lp.close()
+    del lp
+    gc.collect()
+    assert ref() is None
+
+
+# ASGI Path Send (`http.response.pathsend`): the application names a file
+# and the server sends it.
+
+
+def _pathsend_app(path, *, declare_length=True, status=200):
+    async def app(scope, receive, send):
+        assert "http.response.pathsend" in scope["extensions"]
+        headers = [(b"content-type", b"application/octet-stream")]
+        if declare_length:
+            headers.append((b"content-length", str(os.path.getsize(path)).encode()))
+        await send({"type": "http.response.start", "status": status, "headers": headers})
+        await send({"type": "http.response.pathsend", "path": str(path)})
+
+    return app
+
+
+def _payload(resp):
+    """A response's body with any chunked framing taken off."""
+    head, body = resp.split(b"\r\n\r\n", 1)
+    if b"transfer-encoding: chunked" not in head.lower():
+        return body
+    out = bytearray()
+    while True:
+        line, body = body.split(b"\r\n", 1)
+        size = int(line, 16)
+        if size == 0:
+            return bytes(out)
+        out += body[:size]
+        body = body[size + 2 :]
+
+
+async def _get_twice(port, target=b"/"):
+    """The same request twice on one connection: the response bodies."""
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    bodies = []
+    for _ in range(2):
+        writer.write(b"GET " + target + b" HTTP/1.1\r\nhost: x\r\n\r\n")
+        bodies.append(_payload(await asyncio.wait_for(_read_one_response(reader), 20)))
+    writer.close()
+    return bodies
+
+
+# Empty, one byte, read whole on the loop thread, exactly at that limit,
+# just past it (the first size read on a worker thread), and several
+# chunks of that.
+@pytest.mark.parametrize("size", [0, 1, 70_000, 256 * 1024, 256 * 1024 + 1, 3 * 1024 * 1024 + 17])
+@pytest.mark.parametrize("declare_length", [True, False])
+def test_pathsend_sends_the_file_and_keeps_the_connection(loop, tmp_path, size, declare_length):
+    payload = os.urandom(size)
+    path = tmp_path / "blob.bin"
+    path.write_bytes(payload)
+    lid, port = listen(loop, _pathsend_app(path, declare_length=declare_length))
+    bodies = loop.run_until_complete(_get_twice(port))
+    assert bodies == [payload, payload]
+    loop._core.listener_close(lid)
+
+
+def test_pathsend_takes_a_path_object_and_answers_head_without_a_body(loop, tmp_path):
+    payload = os.urandom(50_000)
+    path = tmp_path / "blob.bin"
+    path.write_bytes(payload)
+
+    async def app(scope, receive, send):
+        headers = [(b"content-length", str(len(payload)).encode())]
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        await send({"type": "http.response.pathsend", "path": path})  # os.PathLike
+
+    lid, port = listen(loop, app)
+
+    async def main():
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"HEAD / HTTP/1.1\r\nhost: x\r\n\r\nGET / HTTP/1.1\r\nhost: x\r\n\r\n")
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+        assert b"content-length: 50000" in head.lower()
+        # No body followed the HEAD: the next bytes are the GET's response.
+        assert _body(await asyncio.wait_for(_read_one_response(reader), 5)) == payload
+        writer.close()
+
+    loop.run_until_complete(main())
+    loop._core.listener_close(lid)
+
+
+@pytest.mark.parametrize("request_line, status", [(b"HEAD", 200), (b"GET", 304), (b"GET", 204)])
+def test_pathsend_does_not_read_the_file_for_a_response_without_a_body(loop, tmp_path, request_line, status):
+    """HEAD, 204 and 304 put no body on the wire. A pathsend for one of
+    them used to read the whole file from disk -- megabyte by megabyte on
+    the file threads -- and then drop every byte. The file is not opened
+    now: this one does not even exist."""
+    raised = []
+
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": status, "headers": [(b"etag", b'"v1"')]})
+        try:
+            await send({"type": "http.response.pathsend", "path": str(tmp_path / "never-opened.bin")})
+        except Exception as exc:  # reported below
+            raised.append(exc)
+
+    lid, port = listen(loop, app)
+
+    async def main():
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write((request_line + b" / HTTP/1.1\r\nhost: x\r\n\r\n") * 2)
+        first = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+        second = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)  # nothing between the two heads
+        writer.close()
+        return first, second
+
+    first, second = loop.run_until_complete(main())
+    loop._core.listener_close(lid)
+    assert raised == []
+    assert first.startswith(b"HTTP/1.1 %d " % status) and second.startswith(b"HTTP/1.1 %d " % status)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a FIFO")
+def test_pathsend_of_a_pipe_is_refused_without_stalling_the_loop(loop, tmp_path):
+    """Opening a FIFO for reading waits until something opens it for
+    writing. pathsend opened whatever path it was given on the loop's
+    thread, so one request naming a pipe nobody writes to stopped the
+    whole server, for good. (Starlette's FileResponse checks for a
+    regular file itself; a bare ASGI app need not.) It is now opened
+    without waiting and refused for not being a regular file."""
+    pipe = tmp_path / "pipe"
+    os.mkfifo(pipe)
+    raised = []
+
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        try:
+            await send({"type": "http.response.pathsend", "path": str(pipe)})
+        except OSError as exc:
+            raised.append(exc)
+            raise
+
+    lid, port = listen(loop, app)
+
+    async def main():
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n")
+        # The loop is still running to notice the failed response and
+        # close the connection: it used to sit in open() instead.
+        data = await asyncio.wait_for(reader.read(), 5)
+        writer.close()
+        return data
+
+    loop.run_until_complete(main())
+    loop._core.listener_close(lid)
+    assert len(raised) == 1 and raised[0].errno == errno.EINVAL and "regular file" in str(raised[0])
+
+
+def test_pathsend_of_a_missing_file_raises_in_the_application(loop, tmp_path):
+    seen = []
+
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        try:
+            await send({"type": "http.response.pathsend", "path": str(tmp_path / "nope.bin")})
+        except FileNotFoundError as exc:
+            seen.append(exc)
+            await send({"type": "http.response.body", "body": b"gone"})
+
+    lid, port = listen(loop, app)
+    resp = loop.run_until_complete(_request(port, b"GET / HTTP/1.1\r\nhost: x\r\n\r\n"))
+    assert len(seen) == 1 and _body(resp) == b"gone"
+    loop._core.listener_close(lid)
+
+
+def test_pathsend_checks_its_message_and_its_place_in_the_response(loop, tmp_path):
+    path = tmp_path / "blob.bin"
+    path.write_bytes(b"x" * 10)
+    errors = []
+
+    async def app(scope, receive, send):
+        try:
+            if scope["path"] == "/no-path":
+                await send({"type": "http.response.start", "status": 200, "headers": []})
+                await send({"type": "http.response.pathsend"})
+            elif scope["path"] == "/before-start":
+                await send({"type": "http.response.pathsend", "path": str(path)})
+            else:  # a declared length the file does not have
+                headers = [(b"content-length", b"3")]
+                await send({"type": "http.response.start", "status": 200, "headers": headers})
+                await send({"type": "http.response.pathsend", "path": str(path)})
+        except RuntimeError as exc:
+            errors.append(str(exc))
+            raise
+
+    lid, port = listen(loop, app)
+    loop.set_exception_handler(lambda *_: None)
+    for target in (b"/no-path", b"/before-start", b"/wrong-length"):
+        request = b"GET " + target + b" HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n"
+        loop.run_until_complete(_request(port, request, read_all=True))
+    assert "missing 'path'" in errors[0]
+    assert "before http.response.start" in errors[1]
+    assert "content-length" in errors[2]
+    loop._core.listener_close(lid)
+
+
+def test_a_client_leaving_mid_file_releases_the_file(loop, tmp_path):
+    """The response is abandoned partway: the application's send() raises,
+    and the file is closed -- by the read still running on a worker thread
+    if there is one, not out from under it."""
+    path = tmp_path / "big.bin"
+    path.write_bytes(os.urandom(24 * 1024 * 1024))
+    outcome = loop.create_future()
+
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        try:
+            await send({"type": "http.response.pathsend", "path": str(path)})
+        except BaseException as exc:
+            outcome.set_result(type(exc))
+            raise
+        outcome.set_result(None)
+
+    lid, port = listen(loop, app)
+    loop.set_exception_handler(lambda *_: None)
+
+    def open_files():
+        fds = "/proc/self/fd"
+        return sum(1 for f in os.listdir(fds) if os.path.realpath(f"{fds}/{f}") == str(path))
+
+    async def main():
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n")
+        await reader.readexactly(100_000)  # some of it has arrived
+        writer.transport.abort()
+        assert await asyncio.wait_for(outcome, 10) is ConnectionResetError
+        for _ in range(100):
+            if not os.path.isdir("/proc/self/fd") or open_files() == 0:
+                break
+            await asyncio.sleep(0.02)
+        if os.path.isdir("/proc/self/fd"):
+            assert open_files() == 0
+
+    loop.run_until_complete(main())
+    loop._core.listener_close(lid)
+
+
+def test_starlette_file_response_goes_through_pathsend(loop, tmp_path, monkeypatch):
+    """Starlette's FileResponse uses Path Send when the server declares
+    it, instead of reading the file 64 KiB at a time through anyio's
+    worker threads -- no application change involved."""
+    pytest.importorskip("starlette.applications")
+    import anyio
+    from starlette.applications import Starlette
+    from starlette.responses import FileResponse
+    from starlette.routing import Route
+
+    payload = os.urandom(2_500_000)
+    path = tmp_path / "blob.bin"
+    path.write_bytes(payload)
+    opened = []
+    real_open_file = anyio.open_file
+
+    async def spying_open_file(*args, **kwargs):
+        opened.append(args)
+        return await real_open_file(*args, **kwargs)
+
+    monkeypatch.setattr(anyio, "open_file", spying_open_file)
+
+    async def serve_file(request):
+        return FileResponse(str(path), media_type="application/octet-stream")
+
+    lid, port = listen(loop, Starlette(routes=[Route("/file", serve_file)]))
+    bodies = loop.run_until_complete(_get_twice(port, b"/file"))
+    assert bodies == [payload, payload]
+    assert opened == []  # Starlette never opened the file itself
+    # A range request is Starlette's own to answer, piece by piece.
+    request = b"GET /file HTTP/1.1\r\nhost: x\r\nrange: bytes=10-19\r\n\r\n"
+    ranged = loop.run_until_complete(_request(port, request))
+    assert ranged.startswith(b"HTTP/1.1 206") and _body(ranged) == payload[10:20]
+    loop._core.listener_close(lid)
+
+
 def test_http_listen_fd_adopts_existing_listener(loop):
     # The spawn worker model's adopt path (R-090): the engine takes over
     # an already-bound, already-listening socket. Platform-neutral half
@@ -1308,7 +1847,7 @@ def test_valid_response_headers_still_pass(loop):
 @pytest.mark.parametrize("status", [204, 304])
 def test_bodyless_status_suppresses_body_and_framing(loop, status):
     """RFC 7230 3.3.2: a 204/304 response carries no body and no framing
-    headers. Emitting either desynchronises a keep-alive stream, because
+    headers. Emitting either desynchronizes a keep-alive stream, because
     the client starts reading the NEXT response immediately. Reported by
     Codex review on PR #1."""
 
@@ -1343,7 +1882,7 @@ def test_bodyless_status_suppresses_body_and_framing(loop, status):
     assert b"content-length" not in first.lower()
     assert b"transfer-encoding" not in first.lower()
     assert b"junk" not in first
-    # The second response is intact, i.e. the stream never desynchronised.
+    # The second response is intact, i.e. the stream never desynchronized.
     assert b"200" in second.split(b"\r\n", 1)[0]
     assert body == b"second"
     loop._core.listener_close(lid)
@@ -1460,7 +1999,7 @@ def test_app_supplied_transfer_encoding_is_stripped(loop):
 )
 def test_declared_content_length_is_enforced(loop, chunks, label):
     """R-084: a body that disagrees with the declared content-length
-    desynchronises a keep-alive stream — the client reads into the next
+    desynchronizes a keep-alive stream — the client reads into the next
     response or treats the surplus as one. Reported by Codex review on
     PR #1."""
 
@@ -1480,6 +2019,47 @@ def test_declared_content_length_is_enforced(loop, chunks, label):
     # (caught before the head was committed) or a truncated/closed stream.
     assert b"way too many bytes here" not in resp, f"{label}: surplus reached the wire"
     loop._core.listener_close(lid)
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["first message", "later message"])
+def test_a_body_message_the_declared_length_refuses_changes_nothing(loop, streamed):
+    """The refusal is an exception the application may catch. Its first
+    message refused, the response's head had already been taken off the
+    connection: a body that did fit, sent next, went out with no status
+    line and no headers in front of it -- `\\r\\nok` on a connection the
+    client keeps for its next request. And a later message refused was
+    still counted, so nothing could follow it."""
+    refused = []
+
+    async def app(scope, receive, send):
+        await receive()
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-length", b"4")]})
+        if streamed:
+            await send({"type": "http.response.body", "body": b"ok", "more_body": True})
+        try:
+            await send({"type": "http.response.body", "body": b"far too long"})
+        except RuntimeError as exc:
+            refused.append(str(exc))
+        await send({"type": "http.response.body", "body": b"ok" if streamed else b"okok"})
+
+    lid, port = listen(loop, app)
+
+    async def main():
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n")
+        first = await asyncio.wait_for(_read_one_response(reader), 5)
+        # The connection is still in step: a second request gets a response.
+        writer.write(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n")
+        second = await asyncio.wait_for(_read_one_response(reader), 5)
+        writer.close()
+        return first, second
+
+    first, second = loop.run_until_complete(main())
+    loop._core.listener_close(lid)
+    assert len(refused) == 2 and all("exceeded the declared content-length" in r for r in refused)
+    for resp in (first, second):
+        assert resp.startswith(b"HTTP/1.1 200 OK\r\n"), resp
+        assert _body(resp) == b"okok"
 
 
 def test_conflicting_content_length_headers_are_rejected(loop):
@@ -1762,7 +2342,7 @@ def test_informational_status_is_rejected(loop):
 def test_app_content_length_stripped_from_204(loop):
     """HTTP forbids Content-Length on a 204. Suppressing only the
     GENERATED framing was not enough — an app-supplied header was still
-    copied through, and a client honouring it reads the next keep-alive
+    copied through, and a client honoring it reads the next keep-alive
     response's bytes as this one's body. Reported by Codex review on PR #1."""
 
     async def app(scope, receive, send):
@@ -1921,7 +2501,7 @@ def test_shutdown_drains_the_in_flight_response(loop):
     """SIGTERM stops run_forever; going straight from there to
     loop.close() cancelled the in-flight write, so a client that had
     already been promised a content-length got a truncated body. The
-    configured grace was honoured between workers but never inside one."""
+    configured grace was honored between workers but never inside one."""
     from cadeloop.server import _drain_connections
 
     body = b"x" * 5000
@@ -2258,7 +2838,7 @@ def test_205_frames_its_empty_payload(loop):
         w.write(b"GET /a HTTP/1.1\r\nHost: h\r\n\r\n")
         await w.drain()
         first = await asyncio.wait_for(_read_one_response(r), 5.0)
-        # Same connection: a mis-framed 205 desynchronises this.
+        # Same connection: a mis-framed 205 desynchronizes this.
         w.write(b"GET /b HTTP/1.1\r\nHost: h\r\n\r\n")
         await w.drain()
         second = await asyncio.wait_for(_read_one_response(r), 5.0)
@@ -2269,13 +2849,13 @@ def test_205_frames_its_empty_payload(loop):
     assert first.startswith(b"HTTP/1.1 205"), first[:40]
     assert b"content-length: 0" in first.lower(), first
     assert b"should not be sent" not in first, first
-    assert second.startswith(b"HTTP/1.1 205"), f"keep-alive desynchronised: {second[:60]!r}"
+    assert second.startswith(b"HTTP/1.1 205"), f"keep-alive desynchronized: {second[:60]!r}"
     loop._core.listener_close(lid)
 
 
 def test_204_stays_self_framing(loop):
     """The 205 change must not give 204 a content-length: rule 1 makes it
-    self-framing and a framing header there is what desynchronises."""
+    self-framing and a framing header there is what desynchronizes."""
 
     async def app(scope, receive, send):
         await receive()
@@ -2369,6 +2949,66 @@ def test_trailers_can_arrive_in_several_messages(loop):
     body = resp.split(b"\r\n\r\n", 1)[1]
     assert body.endswith(b"0\r\nx-a: 1\r\nx-b: 2\r\n\r\n"), body
     loop._core.listener_close(lid)
+
+
+@pytest.mark.parametrize(
+    "request_head, declared",
+    [
+        (b"HEAD / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n", False),
+        (b"GET / HTTP/1.0\r\n\r\n", False),
+        (b"GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n", True),
+    ],
+    ids=["HEAD", "HTTP/1.0", "declared length"],
+)
+def test_trailers_a_response_cannot_carry_are_dropped(loop, request_head, declared):
+    """An application that promised trailers has to send them, whoever is
+    asking. Where the response has no place for them -- no body at all, a
+    client that does not know chunked, a body framed by content-length --
+    the message was refused with a RuntimeError, in an application that
+    had followed the extension to the letter."""
+    outcome = []
+
+    async def app(scope, receive, send):
+        await receive()
+        headers = [(b"content-length", b"2")] if declared else []
+        await send({"type": "http.response.start", "status": 200, "headers": headers, "trailers": True})
+        await send({"type": "http.response.body", "body": b"ok"})
+        try:
+            await send(
+                {"type": "http.response.trailers", "headers": [(b"x-a", b"1")], "more_trailers": True}
+            )
+            await send({"type": "http.response.trailers", "headers": [(b"x-b", b"2")]})
+            outcome.append("sent")
+        except Exception as exc:
+            outcome.append(repr(exc))
+
+    lid, port = listen(loop, app)
+    resp = loop.run_until_complete(_request(port, request_head, read_all=True))
+    loop.run_until_complete(asyncio.sleep(0.05))
+    loop._core.listener_close(lid)
+    assert outcome == ["sent"]
+    assert resp.split(b"\r\n", 1)[0].endswith(b"200 OK")
+    assert b"x-a" not in resp and b"x-b" not in resp
+    assert resp.endswith(b"\r\n\r\n" if request_head.startswith(b"HEAD") else b"ok")
+
+
+def test_trailers_nobody_promised_are_still_refused(loop):
+    outcome = []
+
+    async def app(scope, receive, send):
+        await receive()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+        try:
+            await send({"type": "http.response.trailers", "headers": [(b"x-a", b"1")]})
+        except RuntimeError as exc:
+            outcome.append(str(exc))
+
+    lid, port = listen(loop, app)
+    loop.run_until_complete(_request(port, b"GET / HTTP/1.1\r\nHost: h\r\n\r\n"))
+    loop.run_until_complete(asyncio.sleep(0.05))
+    loop._core.listener_close(lid)
+    assert outcome and "http.response.trailers" in outcome[0]
 
 
 def test_a_response_without_trailers_is_unchanged(loop):
@@ -3092,7 +3732,7 @@ def test_a_cancel_scope_knows_its_own_cancellation_at_a_checkpoint(loop, eager):
     Task.cancel(msg) was given. The eager driver latched a cancel that
     found nothing awaited -- a checkpoint, sleep(0), an uncontended Lock --
     without its message and delivered a bare CancelledError, which the
-    cancel scope did not recognise as its own: it escaped the `with`
+    cancel scope did not recognize as its own: it escaped the `with`
     block, and a FastAPI route under move_on_after() answered 500."""
     anyio = pytest.importorskip("anyio")
     out = []

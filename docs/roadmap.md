@@ -116,19 +116,25 @@ benchmark regression >5%, soak clean (R-113, §14 exit criteria).
       refusal, §16), cancel-via-close translated to OPERATION_ABORTED
       (R-037 parity). Pure-Rust bookkeeping (region map, staging ledger,
       CQ ledger) unit-tested on Linux; FFI glue compile-verified via the
-      msvc cross-check. `backend="rio"` selects it; `auto` stays IOCP
-      until the item below
-- [ ] RIO behavioral validation + benchmarks on Windows hardware (the
-      gate for flipping `auto` to probe-RIO-first) — in progress across
-      two machines. Machine 1 (Win11 Insider 26200.9168): the OS RIO
-      subsystem itself fails to initialize (rio_probe.rs has the full
-      diagnosis; validate.ps1 gates RIO steps in 2s). Machine 2: RIO
-      constructs in full-notify mode but the data path stalled on the
-      first run; the backend now carries stall countermeasures (50ms
-      watchdog park cap while ops are in flight, RIONotify-failure
-      downgrade to `rio-polling`) plus `stats()` diagnosis counters,
-      and tools/windows/rio_bisect.py localizes any remaining stall
-      per-machinery in ~30s
+      msvc cross-check. `backend="rio"` selects it; `auto` is IOCP and
+      stays IOCP (next item)
+- [x] RIO: **stopped -- blocked by the operating system.** Validating it
+      on Windows hardware was the gate for letting `auto` try RIO first.
+      It has not worked on any Windows machine it was run on: on one
+      (Win11 Insider 26200.9168) the OS RIO subsystem fails to initialize
+      at all (every kernel-touching entry point returns WSAEFAULT;
+      rio_probe.rs has the full diagnosis), on the others it constructs
+      and then stalls in the data path, with the backend's own
+      countermeasures in place (50ms watchdog park cap while ops are in
+      flight, RIONotify-failure downgrade to `rio-polling`). The fault is
+      below anything this project can change, so:
+      `auto` will not select or probe RIO; `backend="rio"` stays as an
+      explicit, experimental choice (it warns, and `serve()` also wants
+      `CADELOOP_ALLOW_EXPERIMENTAL_RIO=1`) for anyone who wants to try it
+      on their own machines; no further work is planned on it. The
+      diagnosis tools stay (crates/core/examples/rio_probe.rs,
+      tools/windows/rio_smoke.py, rio_bisect.py). IOCP is the Windows
+      backend, and what every Windows benchmark here measures
 - [x] Fork-free worker model (Windows flavor, §8): supervisor binds one
       listener and hands it to spawned workers — WSADuplicateSocketW
       (socket.share over stdin) on win32, fd inheritance on POSIX so the
@@ -155,10 +161,19 @@ benchmark regression >5%, soak clean (R-113, §14 exit criteria).
       at the wire boundary (TlsFlush); inbound records decrypt straight
       into the native HTTP/WS engine (https/wss schemes).
       `cadeloop.serve(ssl=ctx)` works (fork workers inherit the ctx;
-      spawn model rejects it explicitly). Client-side `ssl=` /
-      `start_tls` remain on the stdlib sslproto path (R-059's blessed
-      fallback). Tested against the stdlib client: HTTPS keep-alive,
-      WSS, plaintext-to-TLS-port drop, trustme certs
+      spawn model rejects it explicitly). Tested against the stdlib
+      client: HTTPS keep-alive, WSS, plaintext-to-TLS-port drop, trustme
+      certs
+- [x] Native TLS for the loop's own transports (R-059, ADR-38):
+      `create_connection(ssl=)`, `create_server(ssl=)` and `start_tls`
+      through a Rust port of asyncio.sslproto (`Loop(native_tls=True)`,
+      `CADELOOP_NATIVE_TLS=1`) -- same SSLObject/MemoryBIO, same state
+      machine, none of its Python frames and no 256 KiB buffer per
+      connection. Passes CPython's test_sslproto and test_ssl and the
+      generated TLS scenarios against asyncio. Opt-in for now; the
+      stdlib sslproto path is the default and the fallback
+- [ ] Flip `native_tls` on by default once it has run in production
+      (and on Windows hardware: CI covers it there, a soak has not)
 - [x] RFC 6455 WebSockets (R-087): upgrade via llhttp pause semantics,
       handshake validation + accept-key (inline SHA-1/base64, zero new
       deps), Rust frame codec (masking, fragmentation, control frames,
@@ -166,8 +181,9 @@ benchmark regression >5%, soak clean (R-113, §14 exit criteria).
       full ASGI websocket scope/accept/receive/send/close/disconnect on
       the native engine (same eager stepping as HTTP), 403 reject path,
       auto-pong, close handshake; Starlette WebSocketRoute green.
-      permessage-deflate is declined at negotiation (protocol-legal;
-      clients fall back to uncompressed) — a later refinement
+      permessage-deflate is opt-in (`ws_compression`, ADR-42): no
+      context takeover, so no memory per connection; declined otherwise
+      (protocol-legal; clients fall back to uncompressed)
 - [x] UDP endpoints (R-058): create_datagram_endpoint over native
       recv_from/send_to ops on both backends (WSARecvFrom/WSASendTo on
       IOCP — readiness probes would truncate datagrams there; recvfrom/
