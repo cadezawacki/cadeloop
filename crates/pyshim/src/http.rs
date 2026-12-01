@@ -2604,6 +2604,7 @@ pub(crate) fn tls_ingest(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64, da
 
     // Decrypt everything available, then feed the engine.
     let mut plaintext: Vec<u8> = Vec::new();
+    let mut peer_closed = false;
     loop {
         match sslobj.call_method1(py, intern!(py, "read"), (65536,)) {
             Ok(obj) => {
@@ -2612,10 +2613,9 @@ pub(crate) fn tls_ingest(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64, da
                 let obj = obj.into_bound(py);
                 let chunk = obj.cast::<PyBytes>()?.as_bytes();
                 if chunk.is_empty() {
-                    // close_notify: orderly TLS shutdown.
-                    core.with_net(|net, reactor| {
-                        net::http_close_after_write(py, net, reactor.backend_mut(), tid);
-                    })?;
+                    // close_notify: handled once what came before it is
+                    // delivered (http_peer_finished).
+                    peer_closed = true;
                     break;
                 }
                 plaintext.extend_from_slice(chunk);
@@ -2653,7 +2653,17 @@ pub(crate) fn tls_ingest(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64, da
     if restaged {
         tls_flush_conn(py, slf, tid)?;
     }
-    tls_deliver(py, slf, tid, plaintext)
+    tls_deliver(py, slf, tid, plaintext)?;
+    if peer_closed {
+        tls_peer_finished(py, core, tid)?;
+    }
+    Ok(())
+}
+
+/// The peer's `close_notify`, after the plaintext that preceded it.
+fn tls_peer_finished(py: Python<'_>, core: &CoreLoop, tid: u64) -> PyResult<()> {
+    core.with_net(|net, reactor| net::http_peer_finished(py, net, reactor.backend_mut(), tid))?;
+    core.drain_graveyards(py)
 }
 
 /// Decrypted bytes into the HTTP/WS engine, exactly as the plain receive
@@ -2853,23 +2863,23 @@ fn tls_ingest_rustls(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64, data: 
                 net::teardown_with(py, net, backend, tid, None);
                 None
             }
-            Ingested::Ok { peer_closed } => {
-                if peer_closed {
-                    // close_notify: orderly TLS shutdown.
-                    net::http_close_after_write(py, net, backend, tid);
-                }
-                Some((plaintext, flush))
-            }
+            // A close_notify is handled once the plaintext before it is
+            // delivered (http_peer_finished).
+            Ingested::Ok { peer_closed } => Some((plaintext, flush, peer_closed)),
         })
     })?;
     match step {
         None => Ok(()),
         Some(None) => core.drain_graveyards(py),
-        Some(Some((plaintext, flush))) => {
+        Some(Some((plaintext, flush, peer_closed))) => {
             if flush {
                 tls_flush_conn(py, slf, tid)?;
             }
-            tls_deliver(py, slf, tid, plaintext)
+            tls_deliver(py, slf, tid, plaintext)?;
+            if peer_closed {
+                tls_peer_finished(py, core, tid)?;
+            }
+            Ok(())
         }
     }
 }

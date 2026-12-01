@@ -433,6 +433,88 @@ def test_close_sends_a_tls_close_notify(loop, certs):
     assert result.get("unwrapped"), "TLS shutdown handshake never completed"
 
 
+def test_a_client_close_notify_does_not_cost_it_the_response(loop, certs):
+    """A client that half-closes its TLS session right after the request
+    (close_notify, as SSLObject.unwrap() sends it) is owed the response, as
+    a plaintext client that shuts down its write side is. The close_notify
+    used to close the connection at once: the response, still being
+    produced, was discarded and the client got only the server's alert."""
+    import socket as _socket
+    import threading
+
+    server_ctx, client_ctx = certs
+
+    async def slow_app(scope, receive, send):
+        await receive()
+        await asyncio.sleep(0.2)
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-length", b"4")]})
+        await send({"type": "http.response.body", "body": b"late"})
+
+    lid, port = listen_tls(loop, slow_app, server_ctx)
+    result = {}
+
+    def client():
+        raw = _socket.create_connection(("127.0.0.1", port), timeout=10)
+        incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+        obj = client_ctx.wrap_bio(incoming, outgoing, server_hostname="localhost")
+
+        def send_out():
+            data = outgoing.read()
+            if data:
+                raw.sendall(data)
+
+        def take_in():
+            data = raw.recv(65536)
+            if data:
+                incoming.write(data)
+            return bool(data)
+
+        try:
+            while True:
+                try:
+                    obj.do_handshake()
+                    break
+                except ssl.SSLWantReadError:
+                    send_out()
+                    if not take_in():
+                        raise ConnectionError("EOF in handshake") from None
+            obj.write(b"GET /slow HTTP/1.1\r\nhost: localhost\r\n\r\n")
+            try:
+                obj.unwrap()  # our close_notify, right behind the request
+            except ssl.SSLWantReadError:
+                pass
+            send_out()
+            body = b""
+            while True:
+                try:
+                    body += obj.read(65536)
+                except ssl.SSLWantReadError:
+                    if not take_in():
+                        break
+                except ssl.SSLZeroReturnError:
+                    break  # the server's close_notify
+            result["body"] = body
+        except Exception as exc:
+            result["error"] = exc
+        finally:
+            raw.close()
+
+    t = threading.Thread(target=client, daemon=True)
+    t.start()
+
+    async def tick_until_done():
+        for _ in range(500):
+            if not t.is_alive():
+                return
+            await asyncio.sleep(0.02)
+
+    loop.run_until_complete(tick_until_done())
+    t.join(timeout=5)
+    loop._core.listener_close(lid)
+    assert "error" not in result, repr(result.get("error"))
+    assert result.get("body", b"").endswith(b"late"), result.get("body")
+
+
 def test_silent_tls_connection_is_torn_down_at_head_timeout(loop, certs):
     """A peer that connects to a TLS listener and never sends a
     ClientHello must be torn down at the head deadline. Staging a

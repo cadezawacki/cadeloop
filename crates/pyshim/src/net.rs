@@ -2569,6 +2569,27 @@ pub(crate) fn http_parked(py: Python<'_>, net: &NetState) -> Vec<Py<PyAny>> {
 
 /// Mark a native HTTP connection to close once its write queue drains
 /// (`connection: close`, parse errors, app failures). In-cell.
+/// The peer has finished sending over TLS: its `close_notify`. Handled as
+/// the plaintext EOF is (see the `bytes == 0` arm of the receive path): the
+/// connection is marked disconnected, parked receives learn so, and an idle
+/// connection closes -- with our own `close_notify` -- while one with a
+/// request in flight keeps writing its response, which `finish_request`
+/// then closes. Closing at once, as both TLS paths did, discarded the
+/// response to a request the client had half-closed after.
+pub(crate) fn http_peer_finished(py: Python<'_>, net: &mut NetState, backend: Backend<'_>, tid: u64) {
+    let Some(entry) = net.transports.get_mut(&tid) else { return };
+    let ProtoKind::Http(conn) = &mut entry.proto else { return };
+    conn.disconnected = true;
+    let ws = conn.ws.as_ref().map(|w| w.close_code.unwrap_or(1006));
+    let idle = !conn.active && conn.pending.is_empty();
+    for fut in conn.take_recv_waiters() {
+        net.events.push(NetEvent::HttpDisconnect { fut, ws });
+    }
+    if idle {
+        http_close_after_write(py, net, backend, tid);
+    }
+}
+
 pub(crate) fn http_close_after_write(py: Python<'_>, net: &mut NetState, backend: Backend<'_>, tid: u64) {
     let Some(entry) = net.transports.get_mut(&tid) else { return };
     let healthy = !entry.conn_lost && !entry.closing;
