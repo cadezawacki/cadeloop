@@ -67,6 +67,10 @@ impl AccessLog {
         self.lines.write_failed_records()
     }
 
+    pub(crate) fn reopen_failures(&self) -> u64 {
+        self.lines.reopen_failures()
+    }
+
     /// Record one finished request. Runs in the state cell: no Python
     /// beyond taking a reference to `peer`.
     ///
@@ -102,6 +106,12 @@ impl AccessLog {
         }
         self.tap_scheduled = true;
         Some(flush.clone_ref(py))
+    }
+
+    /// The flush `record` asked for could not be scheduled: let the next
+    /// record ask again.
+    pub(crate) fn unschedule_tap(&mut self) {
+        self.tap_scheduled = false;
     }
 
     /// For the loop's `__traverse__`: the tap is paired with the loop's own

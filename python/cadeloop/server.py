@@ -1441,11 +1441,29 @@ def _open_native_access_log(loop, config: Config) -> bool:
 
 
 def _close_native_access_log(loop) -> None:
-    """Deliver the tap's last batch and let the writer finish the file."""
+    """Deliver the tap's last batch and let the writer finish the file.
+
+    What the log lost is said once here: its totals leave ``stats()``
+    with it, and a writer that missed its shutdown budget was otherwise
+    reported nowhere at all."""
     try:
-        loop._core.close_access_log()
+        summary = loop._core.close_access_log()
     except Exception:  # the tap's own failure must not undo the shutdown
         logger.exception("access log tap raised while the server was stopping")
+        return
+    if not summary:
+        return
+    lost = summary["dropped"] or summary["reopen_failures"]
+    if lost or not summary["finished"]:
+        logger.warning(
+            "cadeloop: native access log closed after %d record(s): %d dropped "
+            "(%d in failed writes), %d failed reopen(s) after rotation%s",
+            summary["records"],
+            summary["dropped"],
+            summary["write_failed_records"],
+            summary["reopen_failures"],
+            "" if summary["finished"] else "; its writer did not finish within the shutdown budget",
+        )
 
 
 class _RequestHook:
@@ -1630,9 +1648,15 @@ class _AccessLog:
         self._thread.join(timeout)
         if self._thread.is_alive():
             # The writer is stuck in a handler: whatever it has not taken
-            # is lost, and counted as such rather than silently.
+            # is lost, and counted as such rather than silently. The count
+            # is the writer's to report, once its handler returns: a
+            # handler runs holding its own lock, so a warning through the
+            # same logger from here would wait on that lock -- past
+            # `timeout`, for as long as the handler is stuck -- and hold
+            # up the shutdown this timeout exists to bound.
             self._dropped += len(self._records)
             self._records.clear()
+            return
         # Anything counted after the writer's last report would otherwise
         # go unsaid.
         self._report_drops()

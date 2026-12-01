@@ -1174,7 +1174,9 @@ What to know:
   line.
 - The file is opened for appending and each write is whole lines, so
   several workers can share one file. A file that a log rotator renames or
-  removes is reopened under the same name within a second.
+  removes -- or renames and recreates at once -- is reopened under the
+  same name within a second. If the new file cannot be opened, lines keep
+  going to the old one and `access_log_reopen_failures` counts the tries.
 - Lines reach the writer once per tick and the file as fast as it takes
   them. If the writer falls more than 8 MiB behind, new records are dropped
   and counted, and the count is written into the log when it catches up.
@@ -1183,7 +1185,9 @@ What to know:
   `access_log_write_failed_records`, the number of records in batches
   affected by a writer I/O error (some may have been partially written).
 - A process killed outright may lose queued lines; a normal shutdown
-  attempts to flush them within the writer's shutdown budget.
+  flushes them within the writer's shutdown budget (2 s) and logs a
+  warning with the totals if anything was dropped or the writer did not
+  finish in time.
 - It does not go through `logging`, so handlers and filters do not apply.
   `access_log=True` still does, and both can be on at once.
 

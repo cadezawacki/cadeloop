@@ -3873,6 +3873,13 @@ fn emit_access_record(py: Python<'_>, core: &CoreLoop, logged: Option<Logged>) {
         // Runs at the next tick, after every request this one finishes:
         // the tap is called once for all of them.
         if let Err(e) = core.hand_over(py, flush.bind(py), crate::handles::CallArgs::Zero) {
+            // Not scheduled after all: left latched, no later record would
+            // schedule it again and the tap would never be called.
+            let _ = core.with_net(|net, _| {
+                if let Some(access) = net.access.as_mut() {
+                    access.unschedule_tap();
+                }
+            });
             e.write_unraisable(py, None);
         }
     }

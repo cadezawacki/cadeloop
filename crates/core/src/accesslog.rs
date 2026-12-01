@@ -40,6 +40,11 @@ const REOPEN_CHECK: Duration = Duration::from_secs(1);
 /// How long `close` waits for the writer to finish what it was handed.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
+/// Capacity the staging buffer keeps between ticks. One busy tick can grow
+/// it to the backlog bound; holding that for the process's life is the
+/// peak, kept for nothing.
+const LINES_RETAIN: usize = 64 << 10;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Format {
     /// `2026-11-27T15:38:01.123Z 127.0.0.1:41692 "GET /path" 200 0.12ms`
@@ -76,6 +81,9 @@ pub struct LineLog {
     /// Records in batches whose write/flush failed. Separate because the
     /// OS may have accepted a partial batch before reporting an error.
     write_failed_records: Arc<AtomicU64>,
+    /// Times the writer found the file rotated away and could not open a
+    /// new one under its name (it carries on in the old file).
+    reopen_failures: Arc<AtomicU64>,
 }
 
 struct Chunk {
@@ -94,6 +102,7 @@ impl LineLog {
     /// a log nobody writes (its records are formatted nowhere).
     pub fn open(path: Option<&str>, format: Format) -> std::io::Result<LineLog> {
         let write_failed_records = Arc::new(AtomicU64::new(0));
+        let reopen_failures = Arc::new(AtomicU64::new(0));
         let writer = match path {
             None => None,
             Some(path) => {
@@ -103,9 +112,10 @@ impl LineLog {
                 let queued = Arc::new(AtomicUsize::new(0));
                 let counter = queued.clone();
                 let failed = write_failed_records.clone();
+                let reopen = reopen_failures.clone();
                 std::thread::Builder::new()
                     .name("cadeloop-access-log".into())
-                    .spawn(move || write_loop(rx, target, counter, failed, done_tx))?;
+                    .spawn(move || write_loop(rx, target, counter, failed, reopen, done_tx))?;
                 Some(Writer { tx: Some(tx), queued, done })
             }
         };
@@ -119,6 +129,7 @@ impl LineLog {
             dropped: 0,
             total_dropped: 0,
             write_failed_records,
+            reopen_failures,
         })
     }
 
@@ -126,13 +137,31 @@ impl LineLog {
         self.write_failed_records.load(Ordering::Relaxed)
     }
 
+    pub fn reopen_failures(&self) -> u64 {
+        self.reopen_failures.load(Ordering::Relaxed)
+    }
+
     /// Format one finished request, stamped with the current time. Does
     /// nothing without a writer.
+    ///
+    /// The backlog bound is applied here, a record at a time: applied at
+    /// the hand-off, a tick that formatted more than the bound -- a few
+    /// hundred long, escaped targets finishing together will do it --
+    /// lost every one of its records, other clients' included, with the
+    /// writer idle. Only this thread adds to `queued`, so a batch that
+    /// passed here still fits when it is handed off.
     #[inline]
     pub fn record(&mut self, client: &str, method: &str, target: &[u8], status: u16, dur_ms: f64) {
-        if self.writer.is_some() {
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-            self.format_line(now, client, method, target, status, dur_ms);
+        let Some(writer) = &self.writer else { return };
+        let queued = writer.queued.load(Ordering::Relaxed);
+        let mark = self.lines.len();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        self.format_line(now, client, method, target, status, dur_ms);
+        if queued + self.lines.len() > QUEUE_LIMIT {
+            self.lines.truncate(mark);
+            self.dropped += 1;
+            self.total_dropped += 1;
+        } else {
             self.pending += 1;
         }
     }
@@ -200,18 +229,14 @@ impl LineLog {
         let mut chunk = Vec::with_capacity(self.lines.len() + 64);
         let missed = self.dropped;
         if self.dropped > 0 {
-            match self.format {
-                Format::Text => {
-                    let _ = writeln!(chunk, "# access log fell behind: {} record(s) dropped", self.dropped);
-                }
-                Format::Json => {
-                    let _ = writeln!(chunk, "{{\"dropped\":{}}}", self.dropped);
-                }
-            }
+            drop_note(self.format, self.dropped, &mut chunk);
             self.dropped = 0;
         }
         chunk.extend_from_slice(&self.lines);
         self.lines.clear();
+        if self.lines.capacity() > LINES_RETAIN * 16 {
+            self.lines.shrink_to(LINES_RETAIN);
+        }
         let records = std::mem::take(&mut self.pending);
         let size = chunk.len();
         writer.queued.fetch_add(size, Ordering::Relaxed);
@@ -229,12 +254,41 @@ impl LineLog {
     /// writer did not finish.
     pub fn finish(&mut self) -> bool {
         self.hand_off();
+        // Drops are reported in the next chunk, and after this there is
+        // none: the count of the last ones went unsaid. A line, sent past
+        // the backlog bound -- the writer is about to drain and stop.
+        if self.dropped > 0 {
+            if let Some(writer) = &self.writer {
+                let mut note = Vec::with_capacity(64);
+                drop_note(self.format, self.dropped, &mut note);
+                let size = note.len();
+                writer.queued.fetch_add(size, Ordering::Relaxed);
+                let sent = writer.tx.as_ref().is_some_and(|tx| tx.send(Chunk { bytes: note, records: 0 }).is_ok());
+                if sent {
+                    self.dropped = 0;
+                } else {
+                    writer.queued.fetch_sub(size, Ordering::Relaxed);
+                }
+            }
+        }
         match self.writer.take() {
             Some(mut writer) => {
                 drop(writer.tx.take()); // the writer drains its queue and exits
                 writer.done.recv_timeout(CLOSE_WAIT).is_ok()
             }
             None => true,
+        }
+    }
+}
+
+/// The line that says `dropped` records were lost before the ones after it.
+fn drop_note(format: Format, dropped: u64, out: &mut Vec<u8>) {
+    match format {
+        Format::Text => {
+            let _ = writeln!(out, "# access log fell behind: {dropped} record(s) dropped");
+        }
+        Format::Json => {
+            let _ = writeln!(out, "{{\"dropped\":{dropped}}}");
         }
     }
 }
@@ -324,7 +378,7 @@ impl Target {
         Ok(Target::File { path, file, checked: Instant::now() })
     }
 
-    fn write(&mut self, chunk: &[u8]) -> std::io::Result<()> {
+    fn write(&mut self, chunk: &[u8], reopen_failures: &AtomicU64) -> std::io::Result<()> {
         match self {
             Target::Stdout => {
                 let mut out = std::io::stdout().lock();
@@ -337,9 +391,16 @@ impl Target {
                     if moved_away(path, file) {
                         // Rotated out from under us: whatever tool renamed
                         // or removed the file expects the next line in a
-                        // new one of the same name.
-                        if let Ok(new) = append_to(path) {
-                            *file = new;
+                        // new one of the same name. If that cannot be
+                        // opened (a rotation that recreates it with an
+                        // owner this process cannot write as), the lines
+                        // keep going to the old file -- counted, since
+                        // nothing else would ever say so.
+                        match append_to(path) {
+                            Ok(new) => *file = new,
+                            Err(_) => {
+                                reopen_failures.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     }
                 }
@@ -369,11 +430,39 @@ fn moved_away(path: &PathBuf, file: &File) -> bool {
     }
 }
 
-/// Does `path` no longer name the file we have open? Without a stable way
-/// to compare file identities here, "the name is gone" is the test: a
-/// rotation that renames the file away is seen, one that swaps another
-/// file in under the name within the same second is not.
-#[cfg(not(unix))]
+/// Does `path` no longer name the file we have open? By file identity
+/// (volume serial and file index), as on Unix by device and inode.
+/// "Is the name gone" missed the usual Windows rotation: rename, then
+/// create the new file at once. The name was never gone when the writer
+/// looked, so it appended to the rotated file for good.
+#[cfg(windows)]
+fn moved_away(path: &PathBuf, file: &File) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+
+    fn identity(f: &File) -> Option<(u32, u32, u32)> {
+        // SAFETY: plain data, filled in by the call below.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a handle `f` owns for the duration of the call.
+        let ok = unsafe { GetFileInformationByHandle(f.as_raw_handle() as _, &mut info) };
+        (ok != 0).then_some((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+    }
+
+    // Opened for its identity alone -- no access, shared every way -- so
+    // a rotation tool renaming or deleting it meanwhile is not refused.
+    let Ok(on_disk) = OpenOptions::new().access_mode(0).share_mode(7).open(path) else {
+        return true;
+    };
+    match (identity(&on_disk), identity(file)) {
+        (Some(named), Some(open)) => named != open,
+        _ => false,
+    }
+}
+
+/// Does `path` no longer name the file we have open? Without a way to
+/// compare file identities here, "the name is gone" is the test.
+#[cfg(not(any(unix, windows)))]
 fn moved_away(path: &PathBuf, _file: &File) -> bool {
     std::fs::metadata(path).is_err()
 }
@@ -383,10 +472,11 @@ fn write_loop(
     mut target: Target,
     queued: Arc<AtomicUsize>,
     failed: Arc<AtomicU64>,
+    reopen_failures: Arc<AtomicU64>,
     done: Sender<()>,
 ) {
     while let Ok(chunk) = rx.recv() {
-        if target.write(&chunk.bytes).is_err() {
+        if target.write(&chunk.bytes, &reopen_failures).is_err() {
             failed.fetch_add(chunk.records, Ordering::Relaxed);
         }
         queued.fetch_sub(chunk.bytes.len(), Ordering::Relaxed);
@@ -497,6 +587,99 @@ mod tests {
     }
 
     #[test]
+    fn an_oversized_tick_keeps_what_fits() {
+        let mut log = LineLog::open(None, Format::Text).unwrap();
+        let (tx, rx) = mpsc::channel::<Chunk>();
+        let (_done_tx, done) = mpsc::channel::<()>();
+        log.writer = Some(Writer { tx: Some(tx), queued: Arc::new(AtomicUsize::new(0)), done });
+        // 8 KiB targets of bytes the text format escapes 4:1: ~32 KiB a
+        // record, so 400 of them are more than the backlog bound.
+        let target = vec![0xffu8; 8 << 10];
+        for _ in 0..400 {
+            log.record("-", "GET", &target, 200, 1.0);
+        }
+        assert!(log.lines.len() <= QUEUE_LIMIT);
+        assert!(log.pending > 0 && log.total_dropped > 0);
+        assert_eq!(log.pending + log.total_dropped, 400);
+        let kept = log.pending;
+        log.hand_off();
+        let chunk = rx.try_recv().expect("the records that fit were handed off");
+        assert_eq!(chunk.records, kept);
+    }
+
+    #[test]
+    fn finish_reports_the_last_drops() {
+        let mut log = LineLog::open(None, Format::Text).unwrap();
+        let (tx, rx) = mpsc::channel::<Chunk>();
+        let (done_tx, done) = mpsc::channel::<()>();
+        drop(done_tx);
+        let queued = Arc::new(AtomicUsize::new(QUEUE_LIMIT));
+        log.writer = Some(Writer { tx: Some(tx), queued, done });
+        for _ in 0..3 {
+            log.record("-", "GET", b"/late", 200, 1.0);
+        }
+        assert_eq!(log.total_dropped, 3);
+        log.finish();
+        let note = String::from_utf8(rx.try_recv().expect("a note was sent").bytes).unwrap();
+        assert_eq!(note, "# access log fell behind: 3 record(s) dropped\n");
+    }
+
+    #[test]
+    fn writer_follows_a_rotation_that_recreates_the_file_at_once() {
+        let dir = std::env::temp_dir().join(format!("cadeloop-accesslog-recreate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("access.log");
+        let _ = std::fs::remove_file(&path);
+        let mut log = LineLog::open(path.to_str(), Format::Text).unwrap();
+        log.record("-", "GET", b"/one", 200, 1.0);
+        log.hand_off();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while std::fs::read_to_string(&path).map(|s| s.is_empty()).unwrap_or(true) {
+            assert!(Instant::now() < deadline, "first record never written");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Rename and recreate in one step, as rotation tools on Windows do:
+        // the name is never missing when the writer looks.
+        let rotated = dir.join("access.log.1");
+        std::fs::rename(&path, &rotated).unwrap();
+        std::fs::write(&path, b"").unwrap();
+        std::thread::sleep(REOPEN_CHECK + Duration::from_millis(100));
+        log.record("-", "GET", b"/two", 200, 1.0);
+        assert!(log.finish(), "the writer did not finish");
+        let fresh = std::fs::read_to_string(&path).unwrap();
+        assert!(fresh.contains("/two"), "{fresh:?}");
+        assert!(!std::fs::read_to_string(&rotated).unwrap().contains("/two"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writer_counts_a_rotation_it_cannot_follow() {
+        let dir = std::env::temp_dir().join(format!("cadeloop-accesslog-noreopen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("access.log");
+        let _ = std::fs::remove_file(&path);
+        let mut log = LineLog::open(path.to_str(), Format::Text).unwrap();
+        log.record("-", "GET", b"/one", 200, 1.0);
+        log.hand_off();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while std::fs::read_to_string(&path).map(|s| s.is_empty()).unwrap_or(true) {
+            assert!(Instant::now() < deadline, "first record never written");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let rotated = dir.join("access.log.1");
+        std::fs::rename(&path, &rotated).unwrap();
+        // Something no one can append to, under the log's name.
+        std::fs::create_dir(&path).unwrap();
+        std::thread::sleep(REOPEN_CHECK + Duration::from_millis(100));
+        log.record("-", "GET", b"/two", 200, 1.0);
+        assert!(log.finish(), "the writer did not finish");
+        assert!(log.reopen_failures() >= 1);
+        // Still written, to the file it had.
+        assert!(std::fs::read_to_string(&rotated).unwrap().contains("/two"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn disconnected_writer_releases_charge_and_counts_records() {
         let mut log = LineLog::open(None, Format::Text).unwrap();
         let (tx, rx) = mpsc::channel::<Chunk>();
@@ -528,7 +711,7 @@ mod tests {
         let failed = Arc::new(AtomicU64::new(0));
         tx.send(Chunk { bytes: b"ok\n".to_vec(), records: 1 }).unwrap();
         drop(tx);
-        write_loop(rx, target, queued.clone(), failed.clone(), done_tx);
+        write_loop(rx, target, queued.clone(), failed.clone(), Arc::new(AtomicU64::new(0)), done_tx);
         assert!(done.try_recv().is_ok());
         assert_eq!(queued.load(Ordering::Relaxed), 0);
         assert_eq!(failed.load(Ordering::Relaxed), 1);

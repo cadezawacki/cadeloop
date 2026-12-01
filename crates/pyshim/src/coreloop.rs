@@ -79,6 +79,27 @@ impl Drop for LoopState {
     }
 }
 
+/// What a native access log did, reported when it is closed.
+struct AccessLogSummary {
+    finished: bool,
+    records: u64,
+    dropped: u64,
+    write_failed_records: u64,
+    reopen_failures: u64,
+}
+
+impl AccessLogSummary {
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("finished", self.finished)?;
+        d.set_item("records", self.records)?;
+        d.set_item("dropped", self.dropped)?;
+        d.set_item("write_failed_records", self.write_failed_records)?;
+        d.set_item("reopen_failures", self.reopen_failures)?;
+        Ok(d)
+    }
+}
+
 #[pyclass(frozen, module = "cadeloop._core")]
 pub struct CoreLoop {
     state: StateCell<LoopState>,
@@ -234,13 +255,26 @@ impl CoreLoop {
     /// gets a moment to write what it was handed (GIL released -- it may
     /// be waiting on a disk), and the log's Python references are dropped
     /// here, attached.
-    fn retire_access_log(&self, py: Python<'_>, old: Option<Box<crate::accesslog::AccessLog>>) {
-        if let Some(mut log) = old {
-            py.detach(|| {
-                log.finish();
-            });
-            drop(log);
-        }
+    /// Stop the writer (GIL released while it drains) and drop the log
+    /// outside the state cell. Returns what it did in all: the totals are
+    /// gone from `stats()` with it, and a writer that did not finish, or
+    /// records lost at the very end, would otherwise go unsaid.
+    fn retire_access_log(
+        &self,
+        py: Python<'_>,
+        old: Option<Box<crate::accesslog::AccessLog>>,
+    ) -> Option<AccessLogSummary> {
+        let mut log = old?;
+        let finished = py.detach(|| log.finish());
+        let summary = AccessLogSummary {
+            finished,
+            records: log.total_records,
+            dropped: log.total_dropped(),
+            write_failed_records: log.write_failed_records(),
+            reopen_failures: log.reopen_failures(),
+        };
+        drop(log);
+        Some(summary)
     }
 
     /// `listener_close`, carried out on this thread.
@@ -1540,11 +1574,12 @@ impl CoreLoop {
 
     /// Stop the native access log: deliver the tap's last batch, hand the
     /// writer what is left and wait (briefly) for it to be written.
-    fn close_access_log(&self, py: Python<'_>) -> PyResult<()> {
+    fn close_access_log<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
         let flushed = self._flush_access_tap(py);
         let old = self.with_net(|net, _| net.access.take())?;
-        self.retire_access_log(py, old);
-        flushed
+        let summary = self.retire_access_log(py, old);
+        flushed?;
+        summary.map(|s| s.to_dict(py)).transpose()
     }
 
     /// Deliver the tap's batch. Scheduled by the first finished request of
@@ -2267,12 +2302,15 @@ impl CoreLoop {
         d.set_item("timers_len", timers)?;
         // The native access log: requests recorded, and records lost to a
         // writer that fell behind or a tap that could not be called.
-        if let Some((records, dropped, write_failed)) = self.with_net(|net, _| {
-            net.access.as_ref().map(|a| (a.total_records, a.total_dropped(), a.write_failed_records()))
+        if let Some((records, dropped, write_failed, reopen)) = self.with_net(|net, _| {
+            net.access.as_ref().map(|a| {
+                (a.total_records, a.total_dropped(), a.write_failed_records(), a.reopen_failures())
+            })
         })? {
             d.set_item("access_log_records", records)?;
             d.set_item("access_log_dropped", dropped)?;
             d.set_item("access_log_write_failed_records", write_failed)?;
+            d.set_item("access_log_reopen_failures", reopen)?;
         }
         d.set_item("connections", netstats.0)?;
         d.set_item("listeners", netstats.1)?;
