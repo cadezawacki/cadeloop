@@ -214,10 +214,21 @@ pub(crate) struct HttpConn {
 /// phase 2 — full SSLContext fidelity, zero new dependencies, and none
 /// of asyncio.sslproto's Python-side state machine. Outbound plaintext
 /// stages here; a TlsFlush event encrypts it at the wire boundary.
+/// One connection's TLS session: OpenSSL through Python's `ssl` module
+/// (an `SSLContext` was given), or rustls (cadeloop loaded the
+/// certificate itself; ADR-51).
+pub(crate) enum TlsSession {
+    OpenSsl {
+        sslobj: Py<PyAny>,
+        inbio: Py<PyAny>,
+        outbio: Py<PyAny>,
+    },
+    #[cfg(feature = "rustls")]
+    Rustls(Box<rustls::ServerConnection>),
+}
+
 pub(crate) struct TlsState {
-    pub(crate) sslobj: Py<PyAny>,
-    pub(crate) inbio: Py<PyAny>,
-    pub(crate) outbio: Py<PyAny>,
+    pub(crate) session: TlsSession,
     pub(crate) handshaking: bool,
     pub(crate) staged: Vec<u8>,
     pub(crate) close_after: bool,
@@ -2423,23 +2434,50 @@ fn ssl_exc<'py>(
     cell.get_or_try_init(py, || Ok(py.import("ssl")?.getattr(name)?.unbind()))
 }
 
-/// Build the per-connection SSLObject over a MemoryBIO pair (phase 2).
+impl TlsState {
+    fn new(session: TlsSession) -> Self {
+        TlsState { session, handshaking: true, staged: Vec::new(), close_after: false, shutdown_sent: false }
+    }
+
+    /// Encrypt `data` here, in the cell, if this is a rustls session that
+    /// can send now (handshake done, nothing staged ahead of it, no
+    /// `close_notify` sent): the ciphertext, and whether some of `data`
+    /// was left staged for a flush to settle. `None`: stage it all.
+    #[cfg(feature = "rustls")]
+    pub(crate) fn encrypt_now(&mut self, data: &[u8]) -> Option<(Vec<u8>, bool)> {
+        if self.handshaking || !self.staged.is_empty() || self.shutdown_sent {
+            return None;
+        }
+        let TlsSession::Rustls(sess) = &mut self.session else { return None };
+        let mut out = Vec::with_capacity(data.len() + data.len() / 256 + 64);
+        let taken = crate::rustls_tls::encrypt(sess, data, &mut out);
+        let rest = taken < data.len();
+        if rest {
+            self.staged.extend_from_slice(&data[taken..]);
+        }
+        Some((out, rest))
+    }
+}
+
+/// Build the per-connection TLS session (phase 2): a rustls session for a
+/// `RustlsConfig`, else an SSLObject over a MemoryBIO pair.
 pub(crate) fn tls_wrap(py: Python<'_>, ctx: &Py<PyAny>) -> PyResult<TlsState> {
+    #[cfg(feature = "rustls")]
+    if let Ok(config) = ctx.bind(py).cast::<crate::rustls_tls::RustlsConfig>() {
+        let sess = crate::rustls_tls::new_session(config.get())?;
+        return Ok(TlsState::new(TlsSession::Rustls(Box::new(sess))));
+    }
     let ssl_mod = py.import("ssl")?;
     let inbio = ssl_mod.call_method0(intern!(py, "MemoryBIO"))?;
     let outbio = ssl_mod.call_method0(intern!(py, "MemoryBIO"))?;
     let kwargs = PyDict::new(py);
     kwargs.set_item(intern!(py, "server_side"), true)?;
     let sslobj = ctx.bind(py).call_method(intern!(py, "wrap_bio"), (&inbio, &outbio), Some(&kwargs))?;
-    Ok(TlsState {
+    Ok(TlsState::new(TlsSession::OpenSsl {
         sslobj: sslobj.unbind(),
         inbio: inbio.unbind(),
         outbio: outbio.unbind(),
-        handshaking: true,
-        staged: Vec::new(),
-        close_after: false,
-        shutdown_sent: false,
-    })
+    }))
 }
 
 /// Drain the outgoing BIO onto the wire (ciphertext).
@@ -2481,13 +2519,23 @@ fn alpn_unsupported(py: Python<'_>, sslobj: &Py<PyAny>) -> PyResult<Option<Strin
 /// HTTP/WS engine exactly as the plain recv path would.
 pub(crate) fn tls_ingest(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64, data: &[u8]) -> PyResult<()> {
     let core = slf.get();
-    let Some((sslobj, inbio, outbio, mut handshaking)) = core.with_net(|net, _| {
-        net.http_conn_mut(tid)
-            .and_then(|c| c.tls.as_ref())
-            .map(|t| (t.sslobj.clone_ref(py), t.inbio.clone_ref(py), t.outbio.clone_ref(py), t.handshaking))
+    let Some(session) = core.with_net(|net, _| {
+        net.http_conn_mut(tid).and_then(|c| c.tls.as_ref()).map(|t| match &t.session {
+            TlsSession::OpenSsl { sslobj, inbio, outbio } => {
+                Some((sslobj.clone_ref(py), inbio.clone_ref(py), outbio.clone_ref(py), t.handshaking))
+            }
+            #[cfg(feature = "rustls")]
+            TlsSession::Rustls(_) => None,
+        })
     })?
     else {
         return Ok(());
+    };
+    let Some((sslobj, inbio, outbio, mut handshaking)) = session else {
+        #[cfg(feature = "rustls")]
+        return tls_ingest_rustls(py, slf, tid, data);
+        #[cfg(not(feature = "rustls"))]
+        unreachable!();
     };
     inbio.call_method1(py, intern!(py, "write"), (PyBytes::new(py, data),))?;
 
@@ -2605,6 +2653,13 @@ pub(crate) fn tls_ingest(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64, da
     if restaged {
         tls_flush_conn(py, slf, tid)?;
     }
+    tls_deliver(py, slf, tid, plaintext)
+}
+
+/// Decrypted bytes into the HTTP/WS engine, exactly as the plain receive
+/// path hands it what it read.
+fn tls_deliver(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64, plaintext: Vec<u8>) -> PyResult<()> {
+    let core = slf.get();
     if plaintext.is_empty() {
         return Ok(());
     }
@@ -2658,19 +2713,27 @@ pub(crate) fn tls_ingest(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64, da
 /// (phase 2, R-059). Consumes a deferred close once the stage is empty.
 pub(crate) fn tls_flush_conn(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64) -> PyResult<()> {
     let core = slf.get();
-    let Some((sslobj, outbio, staged, close_after, handshaking)) = core.with_net(|net, _| {
-        net.http_conn_mut(tid).and_then(|c| c.tls.as_mut()).map(|t| {
-            (
-                t.sslobj.clone_ref(py),
-                t.outbio.clone_ref(py),
+    let Some(session) = core.with_net(|net, _| {
+        net.http_conn_mut(tid).and_then(|c| c.tls.as_mut()).map(|t| match &t.session {
+            TlsSession::OpenSsl { sslobj, outbio, .. } => Some((
+                sslobj.clone_ref(py),
+                outbio.clone_ref(py),
                 std::mem::take(&mut t.staged),
                 t.close_after,
                 t.handshaking,
-            )
+            )),
+            #[cfg(feature = "rustls")]
+            TlsSession::Rustls(_) => None,
         })
     })?
     else {
         return Ok(());
+    };
+    let Some((sslobj, outbio, staged, close_after, handshaking)) = session else {
+        #[cfg(feature = "rustls")]
+        return tls_flush_rustls(py, slf, tid);
+        #[cfg(not(feature = "rustls"))]
+        unreachable!();
     };
     if handshaking {
         // Not ready: re-stage; the handshake completion re-flushes.
@@ -2757,6 +2820,101 @@ pub(crate) fn tls_flush_conn(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64
             }
             net::http_close_after_write(py, net, reactor.backend_mut(), tid);
         })?;
+    }
+    Ok(())
+}
+
+/// Inbound ciphertext on a rustls session (ADR-51): decrypted inside the
+/// state cell, with no Python call per record, and the plaintext handed
+/// to the engine as the OpenSSL path hands it. A handshake that finishes
+/// here releases whatever response bytes were staged behind it.
+#[cfg(feature = "rustls")]
+fn tls_ingest_rustls(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64, data: &[u8]) -> PyResult<()> {
+    use crate::rustls_tls::Ingested;
+    let core = slf.get();
+    let step = core.with_net(|net, reactor| {
+        let backend = reactor.backend_mut();
+        let mut plaintext = Vec::new();
+        let mut out = Vec::new();
+        let (result, flush) = {
+            let tls = net.http_conn_mut(tid).and_then(|c| c.tls.as_mut())?;
+            let TlsSession::Rustls(sess) = &mut tls.session else { return None };
+            let result = crate::rustls_tls::ingest(sess, data, &mut plaintext, &mut out);
+            let was = tls.handshaking;
+            tls.handshaking = sess.is_handshaking();
+            (result, was && !tls.handshaking && !tls.staged.is_empty())
+        };
+        net::http_enqueue_raw(py, net, backend, tid, out);
+        Some(match result {
+            Ingested::Failed => {
+                // A failed handshake (a bad ClientHello, an unacceptable
+                // client certificate, plain HTTP on the TLS port) or a
+                // corrupt record: dropped, as the OpenSSL path drops it.
+                net::teardown_with(py, net, backend, tid, None);
+                None
+            }
+            Ingested::Ok { peer_closed } => {
+                if peer_closed {
+                    // close_notify: orderly TLS shutdown.
+                    net::http_close_after_write(py, net, backend, tid);
+                }
+                Some((plaintext, flush))
+            }
+        })
+    })?;
+    match step {
+        None => Ok(()),
+        Some(None) => core.drain_graveyards(py),
+        Some(Some((plaintext, flush))) => {
+            if flush {
+                tls_flush_conn(py, slf, tid)?;
+            }
+            tls_deliver(py, slf, tid, plaintext)
+        }
+    }
+}
+
+/// Staged plaintext on a rustls session -- held back by its handshake --
+/// and the deferred close: encrypted in the cell, then the `close_notify`
+/// alert when a close is owed.
+#[cfg(feature = "rustls")]
+fn tls_flush_rustls(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64) -> PyResult<()> {
+    let core = slf.get();
+    let failed = core.with_net(|net, reactor| {
+        let backend = reactor.backend_mut();
+        let (out, close, failed) = {
+            let Some(tls) = net.http_conn_mut(tid).and_then(|c| c.tls.as_mut()) else { return false };
+            if tls.handshaking {
+                return false; // its completion flushes (tls_ingest_rustls)
+            }
+            let TlsSession::Rustls(sess) = &mut tls.session else { return false };
+            let staged = std::mem::take(&mut tls.staged);
+            let mut out = Vec::with_capacity(staged.len() + staged.len() / 256 + 64);
+            let taken =
+                if tls.shutdown_sent { 0 } else { crate::rustls_tls::encrypt(sess, &staged, &mut out) };
+            // A session that cannot take a response it owes cannot finish
+            // it either: dropped, not truncated on the wire.
+            let failed = taken < staged.len();
+            let close = tls.close_after && !failed;
+            if close {
+                tls.close_after = false;
+                if !tls.shutdown_sent {
+                    tls.shutdown_sent = true;
+                    crate::rustls_tls::close_notify(sess, &mut out);
+                }
+            }
+            (out, close, failed)
+        };
+        net::http_enqueue_raw(py, net, backend, tid, out);
+        if failed {
+            net::teardown_with(py, net, backend, tid, None);
+        } else if close {
+            net::http_close_after_write(py, net, backend, tid);
+        }
+        failed
+    })?;
+    if failed {
+        core.drain_graveyards(py)?;
     }
     Ok(())
 }

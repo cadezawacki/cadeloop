@@ -28,6 +28,8 @@ LATENCY_PRESETS = {"throughput": 0, "balanced": 20, "spin": 200}
 _BACKENDS = ("auto", "iocp", "rio", "epoll")
 _GC_MODES = ("default", "freeze", "refreeze", "disable")  # R-075
 _ACCESS_LOG_FORMATS = ("text", "json")  # R-140, the native access log
+_TLS_BACKENDS = ("rustls", "openssl")  # ADR-51
+_TLS_FILE_FIELDS = ("ssl_certfile", "ssl_keyfile", "ssl_keyfile_password", "ssl_ca_certs")
 
 _BOOL_FIELDS = (
     "loopback_fast_path",
@@ -62,6 +64,7 @@ _INT_FIELDS = {
     "spin_us": (0, 2**64 - 1),
     "write_high_water": (0, _USIZE_MAX),
     "write_low_water": (0, _USIZE_MAX),
+    "ssl_cert_reqs": (0, 2),
 }
 _OPTIONAL_INT_FIELDS = {"max_body": (0, _USIZE_MAX), "stats_endpoint": (1, 65535)}
 _FLOAT_FIELDS = ("request_line_timeout", "keepalive_idle", "grace", "dns_cache_ttl")
@@ -153,6 +156,18 @@ class Config:
     # either way.) False, or CADELOOP_NATIVE_TLS=0 for any cadeloop loop,
     # selects the standard library's.
     native_tls: bool = True
+    # --- HTTPS from certificate files (ADR-51) ------------------------------
+    # uvicorn's names. With these, serve() loads the certificate itself and
+    # terminates TLS with rustls -- TLS 1.2/1.3, ALPN http/1.1, no Python
+    # per record -- or, with tls_backend="openssl", with an SSLContext built
+    # from the same files. serve(ssl=SSLContext) remains for a context of
+    # your own (it is always OpenSSL's).
+    ssl_certfile: str | None = None  # PEM: the certificate chain, leaf first
+    ssl_keyfile: str | None = None  # PEM private key; default: in ssl_certfile
+    ssl_keyfile_password: str | None = None  # an encrypted key: OpenSSL only
+    ssl_ca_certs: str | None = None  # PEM CAs that client certificates must chain to
+    ssl_cert_reqs: int = 0  # client certificates: 0 none, 1 optional, 2 required (ssl.CERT_*)
+    tls_backend: str = "rustls"
     # --- multi-process (§8) --------------------------------------------------
     workers: int = 0  # 0 -> one per CPU the process may run on (R-090)
     # R-091: pin each worker's loop thread to one CPU. Off by default:
@@ -220,6 +235,16 @@ class Config:
             raise ValueError(
                 f"access_log_format must be one of {_ACCESS_LOG_FORMATS}, got {self.access_log_format!r}"
             )
+        if self.tls_backend not in _TLS_BACKENDS:
+            raise ValueError(f"tls_backend must be one of {_TLS_BACKENDS}, got {self.tls_backend!r}")
+        for field in _TLS_FILE_FIELDS:
+            value = getattr(self, field)
+            if value is not None and (not isinstance(value, str) or not value):
+                raise TypeError(f"{field} must be a non-empty str or None, got {value!r}")
+        if self.ssl_certfile is None:
+            stray = [f for f in _TLS_FILE_FIELDS[1:] if getattr(self, f) is not None]
+            if stray:
+                raise ValueError(f"{', '.join(stray)} given without ssl_certfile")
         for field in ("access_log_file", "access_log_tap"):
             value = getattr(self, field)
             if value is not None and (not isinstance(value, str) or not value):
@@ -277,6 +302,13 @@ class Config:
         # and past the queue's cap every connection's registration failed.
         if self.rio_rq_recv + self.rio_rq_send > _RIO_CQ_MAX:
             raise ValueError(f"rio_rq_recv + rio_rq_send must be <= {_RIO_CQ_MAX}")
+        if self.ssl_cert_reqs and self.ssl_ca_certs is None:
+            raise ValueError("ssl_cert_reqs verifies client certificates against ssl_ca_certs: set it")
+        if self.ssl_keyfile_password is not None and self.tls_backend == "rustls":
+            raise ValueError(
+                "ssl_keyfile_password: rustls does not decrypt private keys -- "
+                "use tls_backend='openssl', or an unencrypted key"
+            )
 
     @classmethod
     def from_env(cls, prefix: str = "CADELOOP_") -> "Config":

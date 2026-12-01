@@ -16,8 +16,13 @@ doctest = false
 # R-070: mimalloc as the extension's global allocator. Default-on (all
 # shipped builds); disable only for cross-checks on hosts without an MSVC C
 # toolchain (`cargo check --no-default-features --target x86_64-pc-windows-msvc`).
-default = ["mimalloc-allocator"]
+default = ["mimalloc-allocator", "rustls"]
 mimalloc-allocator = ["dep:mimalloc"]
+# HTTPS for serve() from certificate files, terminated by rustls instead of
+# OpenSSL (ADR-51). Default-on in every shipped build; like mimalloc, off
+# only for cross-checks on hosts without the target's C toolchain (ring
+# compiles C), where `--no-default-features` already applies.
+rustls = ["dep:rustls"]
 
 [dependencies]
 cadeloop-core = { path = "../core" }
@@ -28,6 +33,9 @@ mimalloc = { version = "0.1", default-features = false, optional = true }
 # indices and descriptor numbers -- never attacker-chosen -- so SipHash's
 # DoS resistance buys nothing and costs a hash per lookup on every op.
 rustc-hash = "2"
+# ADR-51: TLS 1.2/1.3 for the native HTTP engine when it loads the
+# certificate itself. The ring provider (no cmake, no NASM); no logging.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 
 [build-dependencies]
 # The same crate PyO3 itself builds with (build.rs): the interpreter's

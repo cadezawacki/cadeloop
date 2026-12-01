@@ -32,6 +32,7 @@ import threading
 import time
 import warnings
 
+from . import _core
 from .config import Config
 from .loop import Loop, _run_until_complete_cb
 
@@ -491,6 +492,15 @@ def serve(
         # unsupported ALPN selection at handshake time, which covers the
         # contexts that reach it without passing through here.)
         ssl.set_alpn_protocols(["http/1.1"])
+    if config.ssl_certfile is not None:
+        if ssl is not None:
+            raise ValueError("pass ssl= (an SSLContext of your own) or ssl_certfile, not both")
+        # Built here so a missing or unreadable file fails before any
+        # worker starts or the application's startup runs. Forked workers
+        # inherit it; spawned ones build their own from the same settings
+        # (_serve_single), which is what lets HTTPS cross a spawn boundary
+        # that an SSLContext cannot.
+        ssl = _server_tls(config)
     n = _worker_count(config.workers)
     spawn = n > 1 and not hasattr(os, "fork")
     app_spec = app if isinstance(app, str) else None
@@ -505,11 +515,12 @@ def serve(
     if n > 1:
         if hasattr(os, "fork"):
             return _serve_multi(app, host, port, config, n, ssl_ctx=ssl)
-        if ssl is not None:
+        if ssl is not None and config.ssl_certfile is None:
             raise ValueError(
                 "workers > 1 with ssl requires the fork worker model "
-                "(an SSLContext cannot cross a spawn boundary); run one "
-                "worker or terminate TLS upstream"
+                "(an SSLContext cannot cross a spawn boundary); use "
+                "ssl_certfile/ssl_keyfile instead, run one worker, or "
+                "terminate TLS upstream"
             )
         if tap is not None:
             raise ValueError(
@@ -537,6 +548,35 @@ def serve(
             "with the callable as given."
         )
     _serve_single(app, host, port, config, ssl_ctx=ssl)
+
+
+_CLIENT_AUTH = {0: "none", 1: "optional", 2: "required"}
+
+
+def _server_tls(config: Config):
+    """What the engine terminates HTTPS with when cadeloop loads the
+    certificate itself (ADR-51): a rustls configuration, or with
+    ``tls_backend="openssl"`` (or a build without rustls) an SSLContext
+    made from the same files. Either way ALPN offers only http/1.1."""
+    keyfile = config.ssl_keyfile or config.ssl_certfile
+    if config.tls_backend == "rustls":
+        if getattr(_core, "HAS_RUSTLS", False):
+            return _core.rustls_server_config(
+                config.ssl_certfile,
+                keyfile,
+                ca_certs=config.ssl_ca_certs,
+                client_auth=_CLIENT_AUTH[config.ssl_cert_reqs],
+            )
+        logger.warning("cadeloop: this build has no rustls; serving HTTPS with OpenSSL")
+    import ssl as _ssl_mod
+
+    ctx = _ssl_mod.SSLContext(_ssl_mod.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(config.ssl_certfile, keyfile, password=config.ssl_keyfile_password)
+    if config.ssl_ca_certs is not None:
+        ctx.load_verify_locations(config.ssl_ca_certs)
+    ctx.verify_mode = _ssl_mod.VerifyMode(config.ssl_cert_reqs)
+    ctx.set_alpn_protocols(["http/1.1"])
+    return ctx
 
 
 def _bind_candidates(host, port):
@@ -748,6 +788,10 @@ def _serve_single(
     Returns why it stopped: ``"app"`` (the application stopped the loop
     itself), ``"signal"``, ``"supervisor"`` or ``"lifespan"``.
     """
+    if ssl_ctx is None and config.ssl_certfile is not None:
+        # A spawned worker: the supervisor's TLS object cannot be sent
+        # across, so each worker builds its own from the same files.
+        ssl_ctx = _server_tls(config)
     loop = Loop(
         backend=config.backend,
         spin_us=config.spin_us,

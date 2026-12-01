@@ -1666,9 +1666,18 @@ pub(crate) fn http_enqueue(
         return;
     }
     // R-059: TLS connections stage plaintext; a TlsFlush event encrypts
-    // it (needs _ssl, so phase 2) and re-enters via http_enqueue_raw.
+    // it (OpenSSL needs _ssl, so phase 2) and re-enters via
+    // http_enqueue_raw. A rustls session encrypts it here, in the cell,
+    // unless its handshake is still going (ADR-51).
     if let Some(ProtoKind::Http(conn)) = net.transports.get_mut(&tid).map(|e| &mut e.proto) {
         if let Some(tls) = conn.tls.as_mut() {
+            #[cfg(feature = "rustls")]
+            if let Some((out, rest_staged)) = tls.encrypt_now(&data) {
+                if rest_staged {
+                    net.events.push(NetEvent::TlsFlush { tid });
+                }
+                return http_enqueue_raw(py, net, backend, tid, out);
+            }
             let first = tls.staged.is_empty();
             tls.staged.extend_from_slice(&data);
             if first {

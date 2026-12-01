@@ -1,8 +1,9 @@
 """R-059 native TLS termination (M4): the engine drives OpenSSL via the
 interpreter's own SSLContext.wrap_bio memory-BIO pair from Rust — no
-asyncio.sslproto on the server side. The client side of each test uses
-the stdlib ssl path, so the server is validated against an independent
-implementation."""
+asyncio.sslproto on the server side — or, given certificate files, rustls
+(ADR-51). Every test that takes `certs` runs against both. The client side
+of each test uses the stdlib ssl path, so the server is validated against
+an independent implementation."""
 
 import asyncio
 import ssl
@@ -15,15 +16,30 @@ import cadeloop  # noqa: E402
 from test_websocket import client_frame, read_server_frame  # noqa: E402
 
 
-@pytest.fixture(scope="module")
-def certs():
+def write_cert_files(cert, directory):
+    """A trustme leaf certificate as the PEM files ssl_certfile/ssl_keyfile
+    take: the chain, leaf first, and the private key."""
+    certfile, keyfile = directory / "cert.pem", directory / "key.pem"
+    certfile.write_bytes(b"".join(pem.bytes() for pem in cert.cert_chain_pems))
+    cert.private_key_pem.write_to_path(str(keyfile))
+    return str(certfile), str(keyfile)
+
+
+@pytest.fixture(scope="module", params=["openssl", "rustls"])
+def certs(request, tmp_path_factory):
     ca = trustme.CA()
     server_cert = ca.issue_cert("localhost", "127.0.0.1")
-    server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    server_cert.configure_cert(server_ctx)
+    if request.param == "openssl":
+        server_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_cert.configure_cert(server_tls)
+    else:
+        if not cadeloop._core.HAS_RUSTLS:
+            pytest.skip("built without rustls")
+        certfile, keyfile = write_cert_files(server_cert, tmp_path_factory.mktemp("tls"))
+        server_tls = cadeloop._core.rustls_server_config(certfile, keyfile)
     client_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ca.configure_trust(client_ctx)
-    return server_ctx, client_ctx
+    return server_tls, client_ctx
 
 
 @pytest.fixture()

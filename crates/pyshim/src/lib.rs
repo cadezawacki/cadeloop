@@ -16,6 +16,8 @@ mod gil_boundary;
 mod handles;
 mod http;
 mod net;
+#[cfg(feature = "rustls")]
+mod rustls_tls;
 mod taskfast;
 mod tls;
 
@@ -46,6 +48,12 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<http::HttpSend>()?;
     m.add_class::<http::AppTask>()?;
     m.add_class::<http::HttpTaskDone>()?;
+    #[cfg(feature = "rustls")]
+    {
+        m.add_class::<rustls_tls::RustlsConfig>()?;
+        m.add_function(wrap_pyfunction!(rustls_tls::rustls_server_config, m)?)?;
+    }
+    m.add("HAS_RUSTLS", cfg!(feature = "rustls"))?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

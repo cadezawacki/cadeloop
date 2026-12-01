@@ -1484,3 +1484,50 @@ of an iteration. Run with every read re-posted at translation on Linux
 (a temporary switch, not in the tree), 60 of 60 streams arrived intact
 and the transport, TLS, parity, generated-scenario and stress suites
 passed.
+
+## ADR-51: rustls terminates HTTPS when cadeloop loads the certificate
+
+`serve()` accepted TLS only as an `ssl.SSLContext`, so HTTPS was always
+OpenSSL through Python's `ssl` module: an `SSLObject` over two
+`MemoryBIO`s, each record a round trip through the interpreter outside
+the state cell. Profiled on handshake-heavy load, two thirds of the
+server's CPU was inside OpenSSL; granian, on rustls, served 1.6× the
+requests.
+
+rustls cannot stand behind an `SSLContext`: a context's certificate and
+key cannot be read back out of it, and asyncio's `ssl=` contract hands
+applications OpenSSL objects and exceptions. So the split is by who loads
+the certificate:
+
+- `serve(ssl_certfile=..., ssl_keyfile=...)` (uvicorn's names, also
+  `ssl_ca_certs` and `ssl_cert_reqs` for client certificates): cadeloop
+  builds a rustls `ServerConfig` (ring provider, TLS 1.2/1.3, ALPN
+  `http/1.1` only, stateless TLS 1.3 tickets). Each connection is a
+  `rustls::ServerConnection` driven from Rust inside the state cell:
+  ciphertext in, plaintext out, responses encrypted where they are
+  queued. No Python call per record.
+- `tls_backend="openssl"` builds an `SSLContext` from the same files
+  instead (needed for an encrypted key: rustls does not decrypt keys).
+- `serve(ssl=SSLContext)`, and every TLS connection the loop makes or
+  accepts for application code, stay OpenSSL's.
+
+Cert files also cross a spawn boundary where a context cannot, so HTTPS
+now works with `workers > 1` on Windows: each worker loads the files.
+
+rustls is a default cargo feature of the extension. `--no-default-features`
+drops it (ring compiles C, which a cross-check host may lack), and
+`_core.HAS_RUSTLS` tells the server to fall back to OpenSSL.
+
+Measured on the Linux VM, one server process, a 13-byte response, the Go
+load generator over TLS 1.3:
+
+| | OpenSSL | rustls |
+|---|---:|---:|
+| ECDSA P-256, 64 keep-alive connections | 76.3 K req/s | 116.5 K req/s |
+| ECDSA P-256, new connection per request | 2.83 K req/s | 4.28 K req/s |
+| RSA 2048, 64 keep-alive connections | 83.3 K req/s | 109.0 K req/s |
+| RSA 2048, new connection per request | 1.37 K req/s | 1.30 K req/s |
+
+With RSA the handshake is the private-key operation, about equal in both
+libraries; everywhere else the gain is what used to be spent in the
+interpreter around each record.
