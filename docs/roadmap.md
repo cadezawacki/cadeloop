@@ -170,10 +170,11 @@ benchmark regression >5%, soak clean (R-113, §14 exit criteria).
       `CADELOOP_NATIVE_TLS=1`) -- same SSLObject/MemoryBIO, same state
       machine, none of its Python frames and no 256 KiB buffer per
       connection. Passes CPython's test_sslproto and test_ssl and the
-      generated TLS scenarios against asyncio. Opt-in for now; the
-      stdlib sslproto path is the default and the fallback
-- [ ] Flip `native_tls` on by default once it has run in production
-      (and on Windows hardware: CI covers it there, a soak has not)
+      generated TLS scenarios against asyncio. The default after 1.1.5;
+      the stdlib sslproto path is the fallback
+- [x] `native_tls` on by default (after 1.1.5); `native_tls=False` /
+      `CADELOOP_NATIVE_TLS=0` keep the stdlib sslproto path, which CI
+      still runs every suite against
 - [x] RFC 6455 WebSockets (R-087): upgrade via llhttp pause semantics,
       handshake validation + accept-key (inline SHA-1/base64, zero new
       deps), Rust frame codec (masking, fragmentation, control frames,

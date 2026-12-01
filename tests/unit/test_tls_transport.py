@@ -80,16 +80,21 @@ async def _dial(loop, factory, port, client_ctx):
 # --------------------------------------------------------------------- #
 
 
-def test_native_tls_is_opt_in_and_the_environment_can_turn_it_on(monkeypatch):
+def test_native_tls_is_the_default_and_the_environment_can_turn_it_off(monkeypatch):
     monkeypatch.delenv("CADELOOP_NATIVE_TLS", raising=False)  # CI runs this suite with it set, too
-    lp = cadeloop.Loop()
-    assert lp._native_tls is False
-    lp.close()
-    monkeypatch.setenv("CADELOOP_NATIVE_TLS", "1")
     lp = cadeloop.Loop()
     assert lp._native_tls is True
     lp.close()
+    for off in ("0", "false", "off"):
+        monkeypatch.setenv("CADELOOP_NATIVE_TLS", off)
+        lp = cadeloop.Loop()
+        assert lp._native_tls is False
+        lp.close()
     # An explicit argument wins over the environment.
+    lp = cadeloop.Loop(native_tls=True)
+    assert lp._native_tls is True
+    lp.close()
+    monkeypatch.delenv("CADELOOP_NATIVE_TLS")
     lp = cadeloop.Loop(native_tls=False)
     assert lp._native_tls is False
     lp.close()

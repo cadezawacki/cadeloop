@@ -857,10 +857,13 @@ Result: 111k messages/s at 1 KiB (+47%, and 35% ahead of uvloop), 37k at
 16 KiB (+22%; uvloop is still ahead there, where what is left is the
 MemoryBIO's own copying and the allocator, see the profile in the commit).
 
-It ships off by default (`Loop(native_tls=True)`, `Config.native_tls`,
-`CADELOOP_NATIVE_TLS=1`). sslproto has years of production behind it and
-this has none; the tests say they agree, and a release as an option is how
-that gets confirmed before it becomes what everyone runs.
+It shipped off by default at first: sslproto has years of production
+behind it and this had none. **It is now the default**
+(`Loop(native_tls=False)`, `Config(native_tls=False)` or
+`CADELOOP_NATIVE_TLS=0` select sslproto). It passes everything sslproto
+passes here, on every supported interpreter, and the ways it differs are
+the fixes above. CI runs the whole suite and CPython's TLS suites on both
+paths, so the fallback is held to the same tests as the default.
 
 ## ADR-39: Request headers: fewer allocations in the parser, and no object cache
 A request with a browser's header set costs twice what a bare one does:

@@ -149,10 +149,10 @@ class Config:
     # R-059: TLS on the transports the application opens itself --
     # create_connection(ssl=...), start_tls(), create_server(ssl=...) --
     # driven by the Rust port of asyncio.sslproto rather than the standard
-    # library's. (serve(ssl=...) terminates TLS in the engine either way.)
-    # Off by default while it proves itself; CADELOOP_NATIVE_TLS=1 turns
-    # it on for any cadeloop loop, served or not.
-    native_tls: bool = False
+    # library's (ADR-38). (serve()'s own HTTPS is terminated in the engine
+    # either way.) False, or CADELOOP_NATIVE_TLS=0 for any cadeloop loop,
+    # selects the standard library's.
+    native_tls: bool = True
     # --- multi-process (§8) --------------------------------------------------
     workers: int = 0  # 0 -> one per CPU the process may run on (R-090)
     # R-091: pin each worker's loop thread to one CPU. Off by default:

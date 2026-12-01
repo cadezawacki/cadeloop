@@ -763,8 +763,8 @@ def _serve_single(
         resolver_threads=config.resolver_threads,
         tfo=config.tfo,
         loopback_fast_path=config.loopback_fast_path,
-        # False means "not asked for": the environment may still turn it on.
-        native_tls=True if config.native_tls else None,
+        # True means "not turned off": the environment may still turn it off.
+        native_tls=None if config.native_tls else False,
     )
     # Restored on the way out: serve() is an ordinary callable, and setting
     # None left an embedder's own current loop gone after it returned.

@@ -113,7 +113,8 @@ NATIVE_TLS_ONLY = "[native-tls]"
 
 
 def native_tls_enabled() -> bool:
-    return os.environ.get("CADELOOP_NATIVE_TLS", "").strip().lower() in ("1", "true", "yes", "on")
+    # As Loop() decides it: on unless CADELOOP_NATIVE_TLS turns it off.
+    return os.environ.get("CADELOOP_NATIVE_TLS", "").strip().lower() not in ("0", "false", "no", "off")
 
 
 def load_skiplist(path: pathlib.Path) -> set[str]:

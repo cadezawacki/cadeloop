@@ -61,6 +61,12 @@ def _exception_of_its_own(exc):
 __all__ = ["Loop"]
 
 
+def _native_tls_from_env() -> bool:
+    """CADELOOP_NATIVE_TLS: unset or empty means on; 0/false/no/off, off."""
+    asked = os.environ.get("CADELOOP_NATIVE_TLS", "").strip().lower()
+    return asked not in ("0", "false", "no", "off")
+
+
 async def _write_buffer_at_most(transport, limit):
     """Wait until ``transport`` has at most ``limit`` bytes queued.
 
@@ -189,11 +195,11 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
         self._core = core
         # R-059: TLS for create_connection/create_server/start_tls driven
         # by the Rust port of asyncio.sslproto (cadeloop._core.SSLProtocol)
-        # instead of the standard library's. Explicit argument, else the
-        # CADELOOP_NATIVE_TLS environment variable, else off.
+        # rather than the standard library's (ADR-38): the explicit
+        # argument, else the CADELOOP_NATIVE_TLS environment variable, else
+        # on. `native_tls=False` or CADELOOP_NATIVE_TLS=0 selects sslproto.
         if native_tls is None:
-            asked = os.environ.get("CADELOOP_NATIVE_TLS", "")
-            native_tls = asked.strip().lower() in ("1", "true", "yes", "on")
+            native_tls = _native_tls_from_env()
         self._native_tls = bool(native_tls)
         self._accept_pool = accept_pool  # R-032
         self._signal_handlers = {}
