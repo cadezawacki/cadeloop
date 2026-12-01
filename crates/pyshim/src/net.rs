@@ -44,6 +44,7 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict, PyTuple};
+use pyo3::{PyTraverseError, PyVisit};
 
 use crate::coreloop::CoreLoop;
 use crate::handles::Handle;
@@ -277,6 +278,64 @@ pub(crate) struct ProtoRefs {
     pub connection_lost: Py<PyAny>,
     pub pause_writing: Py<PyAny>,
     pub resume_writing: Py<PyAny>,
+}
+
+impl ProtoRefs {
+    fn visit(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
+        // Each bound method is its own strong reference (to the protocol).
+        visit.call(&self.protocol)?;
+        visit.call(&self.data_received)?;
+        visit.call(&self.get_buffer)?;
+        visit.call(&self.buffer_updated)?;
+        visit.call(&self.eof_received)?;
+        visit.call(&self.connection_lost)?;
+        visit.call(&self.pause_writing)?;
+        visit.call(&self.resume_writing)
+    }
+}
+
+/// The Python objects the loop's network state owns that can lead back to
+/// the loop, for its `__traverse__`: transports (the facade, the caller's
+/// socket object, the server, the protocol and its cached methods),
+/// listeners (factory or application, server, socket object) and datagram
+/// endpoints (socket object, callbacks).
+///
+/// None of them was reported, so a loop dropped without close() with any
+/// connection, server or endpoint on it -- each of which refers back to
+/// the loop -- was a cycle the collector could not see: never collected,
+/// its sockets open for the life of the process, and the facade's
+/// `__del__`, which closes it, never run. Under-reporting is what is
+/// safe here, so this reports each plainly owned reference once and
+/// leaves the native HTTP engine's (driver, waiters) out.
+pub(crate) fn visit_owned_refs(net: &NetState, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
+    for entry in net.transports.values() {
+        visit.call(&entry.pyobj)?;
+        visit.call(&entry.owner)?;
+        visit.call(&entry.server)?;
+        if let ProtoKind::Py(refs) = &entry.proto {
+            refs.visit(visit)?;
+        }
+    }
+    for listener in net.listeners.values() {
+        visit.call(&listener.owner)?;
+        visit.call(&listener.server)?;
+        match &listener.kind {
+            ListenerKind::Factory(factory) => visit.call(factory)?,
+            ListenerKind::Http { app, pyloop, state, tls, .. } => {
+                visit.call(app)?;
+                visit.call(pyloop)?;
+                visit.call(state)?;
+                visit.call(tls)?;
+            }
+        }
+    }
+    for endpoint in net.datagrams.values() {
+        visit.call(&endpoint.owner)?;
+        visit.call(&endpoint.datagram_received)?;
+        visit.call(&endpoint.error_received)?;
+        visit.call(&endpoint.connection_lost)?;
+    }
+    Ok(())
 }
 
 /// What consumes inbound bytes on a transport: a Python protocol object
@@ -513,8 +572,8 @@ impl Detached {
         Detached { run: DetachedRun::Driver(driver), reclaim_ns, anchor_ns: 0 }
     }
 
-    pub(crate) fn task(task: Py<PyAny>) -> Self {
-        Detached { run: DetachedRun::Task(task), reclaim_ns: 0, anchor_ns: 0 }
+    pub(crate) fn task(task: Py<PyAny>, reclaim_ns: u64) -> Self {
+        Detached { run: DetachedRun::Task(task), reclaim_ns, anchor_ns: 0 }
     }
 
     fn key(&self) -> usize {
@@ -590,12 +649,14 @@ pub(crate) struct NetState {
     /// Python refs & buffers to drop outside the cell (see gil_boundary).
     /// Buffers owned by cancelled-but-unreaped ops, keyed by op.
     pub reap_guards: HashMap<OpId, ReapGuard>,
-    /// Close codes of recently torn-down WebSocket connections, so a
-    /// receive() arriving after teardown still reports
-    /// `websocket.disconnect` with the peer's code instead of
-    /// `http.disconnect`. Bounded: a late receive lands within a tick or
-    /// two of the teardown, never thousands of connections later.
-    pub recent_ws_closes: VecDeque<(u64, u16)>,
+    /// WebSocket connections torn down while their application still
+    /// runs: what it has not read yet and the code it closed with, kept
+    /// with the request until it ends (`forget_ws_orphan`) rather than for
+    /// the next 64 closes of any connection. Evicted early, a late
+    /// receive() got `http.disconnect` -- not even a WebSocket event --
+    /// and messages sent before the close were lost. Bounded by the
+    /// WebSocket applications still running, each by the inbox budget.
+    pub ws_orphans: HashMap<u64, WsOrphan>,
     /// Pipe ops cancelled during loop close. Their buffers must outlive
     /// the cancellation request; they are released when the state is
     /// dropped, after the backend (and with it the handles) has gone.
@@ -934,10 +995,11 @@ pub(crate) enum NetEvent {
         epoch: u64,
     },
     /// Native HTTP: resolve a pending `receive()` waiter with
-    /// `http.disconnect` (or `websocket.disconnect` for WS sessions).
+    /// `http.disconnect`, or for a WebSocket `websocket.disconnect` with
+    /// this close code (1006 when the peer sent no close frame).
     HttpDisconnect {
         fut: Py<PyAny>,
-        ws: bool,
+        ws: Option<u16>,
     },
     /// R-051: a pipe ReadFile completed — `buf[..bytes]` is the data (0
     /// bytes = EOF, matching stdlib's proactor `recv()` convention).
@@ -1341,14 +1403,19 @@ fn teardown_lost(
                 net.graveyard_py.push(exc);
             }
             conn.disconnected = true;
-            let ws = conn.ws.is_some();
-            if let Some(wsc) = conn.ws.as_ref() {
-                // Outlives the entry so a receive() that arrives after
-                // this teardown still answers `websocket.disconnect` with
-                // the peer's code. 1006 = "closed abnormally, no close
-                // frame", the honest answer when it never sent one.
-                let code = wsc.close_code.unwrap_or(1006);
-                net.note_ws_close(tid, code);
+            // 1006 = "closed abnormally, no close frame", the honest answer
+            // when the peer never sent one.
+            let ws = conn.ws.as_ref().map(|w| w.close_code.unwrap_or(1006));
+            if let (Some(code), Some(wsc)) = (ws, conn.ws.as_mut()) {
+                if conn.active {
+                    // Outlives the entry, with the request: a receive()
+                    // after this teardown still gets the messages the peer
+                    // sent before closing, then `websocket.disconnect`
+                    // with its code.
+                    wsc.inbox_bytes = 0;
+                    let rest = std::mem::take(&mut wsc.inbox);
+                    net.ws_orphans.insert(tid, WsOrphan { code, rest });
+                }
             }
             // The queue will never drain now; releasing every parked
             // producer lets each one's next send() raise properly instead
@@ -1360,18 +1427,21 @@ fn teardown_lost(
                 net.events.push(NetEvent::HttpDisconnect { fut, ws });
             }
             // The request running on it, if any, runs on without it: kept
-            // where shutdown can still cancel it, and an eager one is
-            // reclaimed after the dead-peer deadline unless it finishes.
+            // where shutdown can still cancel it, and reclaimed after the
+            // dead-peer deadline unless it finishes (ADR-18) -- an asyncio
+            // Task (eager_tasks=False) as much as an eager driver. The
+            // Task's was 0, never: an abandoned request held its frame
+            // until shutdown, and a graceful drain waited out its grace.
+            let reclaim = if conn.idle_timeout_ns > 0 {
+                conn.idle_timeout_ns
+            } else {
+                DISCONNECTED_RECLAIM_FALLBACK_NS
+            };
             if let Some(driver) = conn.driver.take() {
-                let reclaim = if conn.idle_timeout_ns > 0 {
-                    conn.idle_timeout_ns
-                } else {
-                    DISCONNECTED_RECLAIM_FALLBACK_NS
-                };
                 net.detach(Detached::driver(driver, reclaim));
             }
             if let Some(task) = conn.task.take() {
-                net.detach(Detached::task(task));
+                net.detach(Detached::task(task, reclaim));
             }
         }
     }
@@ -1440,24 +1510,28 @@ pub(crate) fn teardown(net: &mut NetState, backend: Backend<'_>, tid: u64, _err:
     net.graveyard_entries.push(entry);
 }
 
-/// How many torn-down WebSocket close codes to remember. A receive() that
-/// races a teardown lands within a tick or two of it, so this only has to
-/// outlive the handful of connections closed in that window.
-const RECENT_WS_CLOSES: usize = 64;
+/// A WebSocket whose connection is gone while its application runs.
+pub(crate) struct WsOrphan {
+    pub(crate) code: u16,
+    /// Messages received before the teardown and not read yet.
+    pub(crate) rest: VecDeque<crate::http::WsMsg>,
+}
 
 impl NetState {
-    /// Remember a WebSocket's close code as its connection goes away.
-    fn note_ws_close(&mut self, tid: u64, code: u16) {
-        if self.recent_ws_closes.len() == RECENT_WS_CLOSES {
-            self.recent_ws_closes.pop_front();
-        }
-        self.recent_ws_closes.push_back((tid, code));
+    /// What a receive() on a torn-down WebSocket gets while its request
+    /// runs: each message it had not read, then its close, every time.
+    /// None for a connection that left nothing (not a WebSocket, or its
+    /// request had already finished).
+    pub(crate) fn ws_orphan_message(&mut self, tid: u64) -> Option<crate::http::WsMsg> {
+        let orphan = self.ws_orphans.get_mut(&tid)?;
+        Some(orphan.rest.pop_front().unwrap_or(crate::http::WsMsg::Disconnect(orphan.code)))
     }
 
-    /// The close code of a WebSocket connection that has already been torn
-    /// down, if it is still remembered.
-    pub(crate) fn recent_ws_close(&self, tid: u64) -> Option<u16> {
-        self.recent_ws_closes.iter().rev().find(|(t, _)| *t == tid).map(|(_, c)| *c)
+    /// The request on `tid` has ended: nothing will receive on it again.
+    pub(crate) fn forget_ws_orphan(&mut self, tid: u64) {
+        if !self.ws_orphans.is_empty() {
+            self.ws_orphans.remove(&tid);
+        }
     }
 }
 
@@ -1553,14 +1627,11 @@ pub(crate) fn reap_at_close(py: Python<'_>, net: &mut NetState, backend: Backend
     let mut comps: Vec<Completion> = Vec::new();
     let deadline = Instant::now() + CLOSE_REAP_BUDGET;
     loop {
-        // Accepts too: a cancelled AcceptEx owns the socket it pre-created,
-        // and only reaping its completion closes it. Waiting on guards and
-        // pipes alone left every pooled accept socket of every listener the
-        // close tore down -- 64 apiece by default -- open for good.
-        let ops_left = net.ops.values().any(|t| {
-            matches!(t, OpTarget::PipeRead { .. } | OpTarget::PipeWrite { .. } | OpTarget::Accept(_))
-        });
-        if net.reap_guards.is_empty() && !ops_left {
+        // All remaining targets belong to the cancelled operations. Stream
+        // receives own a slot reference in OpTarget::Recv (not reap_guards),
+        // and accepts own their pre-created sockets. Waiting only on the
+        // guards, pipes and accepts skipped an ordinary idle stream recv.
+        if net.reap_guards.is_empty() && net.ops.is_empty() {
             break;
         }
         comps.clear();
@@ -1595,9 +1666,18 @@ pub(crate) fn http_enqueue(
         return;
     }
     // R-059: TLS connections stage plaintext; a TlsFlush event encrypts
-    // it (needs _ssl, so phase 2) and re-enters via http_enqueue_raw.
+    // it (OpenSSL needs _ssl, so phase 2) and re-enters via
+    // http_enqueue_raw. A rustls session encrypts it here, in the cell,
+    // unless its handshake is still going (ADR-51).
     if let Some(ProtoKind::Http(conn)) = net.transports.get_mut(&tid).map(|e| &mut e.proto) {
         if let Some(tls) = conn.tls.as_mut() {
+            #[cfg(feature = "rustls")]
+            if let Some((out, rest_staged)) = tls.encrypt_now(&data) {
+                if rest_staged {
+                    net.events.push(NetEvent::TlsFlush { tid });
+                }
+                return http_enqueue_raw(py, net, backend, tid, out);
+            }
             let first = tls.staged.is_empty();
             tls.staged.extend_from_slice(&data);
             if first {
@@ -1872,11 +1952,20 @@ fn on_dgram_recv_done(
     if os_error == 0 {
         let slot = entry.recv_slot.expect("recv op had a slot");
         let ptr = net.buffers.slot_ptr(slot);
-        let payload = unsafe {
-            let obj = ffi::PyBytes_FromStringAndSize(ptr.cast(), bytes as ffi::Py_ssize_t);
-            Bound::from_owned_ptr(py, obj).unbind()
-        };
-        net.events.push(NetEvent::DgramData { did, payload, addr });
+        // SAFETY: `bytes` were just received into this slot.
+        let obj = unsafe { ffi::PyBytes_FromStringAndSize(ptr.cast(), bytes as ffi::Py_ssize_t) };
+        match unsafe { Bound::from_owned_ptr_or_opt(py, obj) } {
+            Some(payload) => net.events.push(NetEvent::DgramData { did, payload: payload.unbind(), addr }),
+            None => {
+                // No memory for the datagram's bytes: it is dropped, and
+                // said so as a full send queue says it (ENOBUFS), and the
+                // endpoint keeps receiving. Unchecked, the NULL panicked
+                // inside the state cell -- in a release build, an abort of
+                // the whole process.
+                unsafe { ffi::PyErr_Clear() };
+                net.events.push(NetEvent::DgramError { did, err: ENOBUFS, callback: None });
+            }
+        }
     } else if !is_cancelled_error(os_error) {
         // Per-packet errors (e.g. ECONNREFUSED surfaced by a connected
         // socket after an ICMP unreachable): report and KEEP receiving —
@@ -2152,8 +2241,11 @@ fn http_conn_busy(entry: &TransportEntry) -> bool {
     }
     let ProtoKind::Http(conn) = &entry.proto else { return false };
     // Done/Idle are between-requests states, so only a live app, a queued
-    // pipeline, or a mid-flight response counts.
-    conn.active
+    // pipeline, or a mid-flight response counts -- and plaintext TLS has
+    // not encrypted yet: staged while a renegotiation waits on the peer,
+    // it is a response still going out, not an idle connection.
+    conn.tls.as_ref().is_some_and(|t| !t.staged.is_empty())
+        || conn.active
         || !conn.pending.is_empty()
         || matches!(conn.resp, crate::http::RespPhase::Started | crate::http::RespPhase::Streaming)
 }
@@ -2206,7 +2298,9 @@ pub(crate) fn http_sweep(
         let busy = http_conn_busy(entry);
         // Nothing is queued or in flight for the peer (checked on `entry`,
         // before the borrow of `entry.proto` below).
-        let nothing_to_send = entry.wq.is_empty() && entry.send_op.is_none();
+        let nothing_to_send = entry.wq.is_empty()
+            && entry.send_op.is_none()
+            && !matches!(&entry.proto, ProtoKind::Http(c) if c.tls.as_ref().is_some_and(|t| !t.staged.is_empty()));
         let ProtoKind::Http(conn) = &mut entry.proto else { continue };
         // `!saw_bytes` is the head phase too: a connection that has sent
         // nothing at all reports `in_head() == false`, and calling that
@@ -2281,6 +2375,13 @@ pub(crate) fn http_sweep(
         if let Some(conn) = net.http_conn_mut(tid) {
             if let Some(driver) = conn.driver.take() {
                 cancel_drivers.push(driver.into_any());
+            }
+            // A Task (eager_tasks=False) too: it waited the same deadline.
+            // Tracked as detached until it is done -- its cleanup may
+            // await -- and its done callback (HttpTaskDone) forgets it.
+            if let Some(task) = conn.task.take() {
+                cancel_drivers.push(task.clone_ref(py));
+                net.detach(Detached::task(task, 0));
             }
         }
         teardown_with(py, net, backend, tid, None);
@@ -2468,6 +2569,27 @@ pub(crate) fn http_parked(py: Python<'_>, net: &NetState) -> Vec<Py<PyAny>> {
 
 /// Mark a native HTTP connection to close once its write queue drains
 /// (`connection: close`, parse errors, app failures). In-cell.
+/// The peer has finished sending over TLS: its `close_notify`. Handled as
+/// the plaintext EOF is (see the `bytes == 0` arm of the receive path): the
+/// connection is marked disconnected, parked receives learn so, and an idle
+/// connection closes -- with our own `close_notify` -- while one with a
+/// request in flight keeps writing its response, which `finish_request`
+/// then closes. Closing at once, as both TLS paths did, discarded the
+/// response to a request the client had half-closed after.
+pub(crate) fn http_peer_finished(py: Python<'_>, net: &mut NetState, backend: Backend<'_>, tid: u64) {
+    let Some(entry) = net.transports.get_mut(&tid) else { return };
+    let ProtoKind::Http(conn) = &mut entry.proto else { return };
+    conn.disconnected = true;
+    let ws = conn.ws.as_ref().map(|w| w.close_code.unwrap_or(1006));
+    let idle = !conn.active && conn.pending.is_empty();
+    for fut in conn.take_recv_waiters() {
+        net.events.push(NetEvent::HttpDisconnect { fut, ws });
+    }
+    if idle {
+        http_close_after_write(py, net, backend, tid);
+    }
+}
+
 pub(crate) fn http_close_after_write(py: Python<'_>, net: &mut NetState, backend: Backend<'_>, tid: u64) {
     let Some(entry) = net.transports.get_mut(&tid) else { return };
     let healthy = !entry.conn_lost && !entry.closing;
@@ -2769,10 +2891,11 @@ pub(crate) fn listener_remove(net: &mut NetState, backend: Backend<'_>, lid: u64
     }
     match listener.kind {
         ListenerKind::Factory(factory) => net.graveyard_py.push(factory),
-        ListenerKind::Http { app, pyloop, state, .. } => {
+        ListenerKind::Http { app, pyloop, state, tls, .. } => {
             net.graveyard_py.push(app);
             net.graveyard_py.push(pyloop);
             net.graveyard_py.push(state);
+            net.graveyard_py.extend(tls);
         }
     }
 }
@@ -2996,7 +3119,7 @@ fn on_recv_done(
                 // Idle keep-alive connection: tear down now. Mid-request:
                 // keep writing the response; finish_request closes it.
                 conn.disconnected = true;
-                let ws = conn.ws.is_some();
+                let ws = conn.ws.as_ref().map(|w| w.close_code.unwrap_or(1006));
                 ((!conn.active && conn.pending.is_empty(), ws), conn.take_recv_waiters())
             }
         };
@@ -3041,16 +3164,33 @@ fn on_recv_done(
         ProtoKind::Py(p) => {
             let plain = p.data_received.is_some();
             let large = plain && net.inline_backend && bytes as usize >= LARGE_READ_MIN;
-            if plain && !large {
-                // Plain Protocol: materialize bytes now (non-GC-tracked
-                // allocation, safe in-cell) and re-post into the SAME slot
-                // immediately so the kernel refills while Python processes.
+            // Plain Protocol: materialize bytes now (non-GC-tracked
+            // allocation, safe in-cell) and re-post into the SAME slot
+            // immediately so the kernel refills while Python processes.
+            let payload = if plain && !large {
                 let ptr = net.buffers.slot_ptr(slot);
-                let payload = unsafe {
-                    let obj = ffi::PyBytes_FromStringAndSize(ptr.cast(), bytes as ffi::Py_ssize_t);
-                    Bound::from_owned_ptr(py, obj).unbind()
-                };
-                net.events.push(NetEvent::Data { tid, payload });
+                // SAFETY: `bytes` were just received into this slot.
+                let obj = unsafe { ffi::PyBytes_FromStringAndSize(ptr.cast(), bytes as ffi::Py_ssize_t) };
+                let payload = unsafe { Bound::from_owned_ptr_or_opt(py, obj) };
+                if payload.is_none() {
+                    // No memory for it now. Unchecked, the NULL panicked
+                    // inside the state cell -- an abort of the whole
+                    // process in a release build. It goes the way a large
+                    // read does instead: the dispatch copies it outside the
+                    // cell, and a second failure there fails this
+                    // connection alone (deliver_slot).
+                    unsafe { ffi::PyErr_Clear() };
+                }
+                payload
+            } else {
+                None
+            };
+            if let Some(payload) = payload {
+                net.events.push(NetEvent::Data { tid, payload: payload.unbind() });
+            } else if plain && !large {
+                entry.recv_slot = None; // ref now owned by the BufData event
+                repost_at_dispatch = true;
+                net.events.push(NetEvent::BufData { tid, slot, len: bytes as usize, repost: true });
             } else {
                 // BufferedProtocol: the transport's slot reference transfers
                 // to the phase-2 event (released there after the copy); a
@@ -3834,10 +3974,9 @@ fn dispatch_one_event(py: Python<'_>, slf: &Bound<'_, CoreLoop>, event: NetEvent
                 let done: bool =
                     fut.call_method0(intern!(py, "done")).and_then(|v| v.extract()).unwrap_or(true);
                 if !done {
-                    let msg = if ws {
-                        crate::http::ws_message_dict(py, crate::http::WsMsg::Disconnect(1006))?
-                    } else {
-                        crate::http::disconnect_message(py)?
+                    let msg = match ws {
+                        Some(code) => crate::http::ws_message_dict(py, crate::http::WsMsg::Disconnect(code))?,
+                        None => crate::http::disconnect_message(py)?,
                     };
                     let _ = fut.call_method1(intern!(py, "set_result"), (msg,));
                 }
@@ -4245,7 +4384,16 @@ pub(crate) fn wire_stream(
     };
 
     let (high, low) = core.water_marks();
-    let reg = core.with_net(|_net, reactor| reactor.backend_mut().register_socket(sock))?;
+    let reg = match core.with_net(|_net, reactor| reactor.backend_mut().register_socket(sock)) {
+        Ok(reg) => reg,
+        Err(e) => {
+            // The state was not reachable, so nothing was registered.
+            if owned {
+                netsys::close(sock);
+            }
+            return Err(e);
+        }
+    };
     if let Err(e) = reg {
         // register_socket failed, so it is NOT associated: a bare close is
         // right here and a detach would be meaningless.
@@ -4254,13 +4402,28 @@ pub(crate) fn wire_stream(
         }
         return Err(io_error(e));
     }
-    let tid = core.with_net(|net, _| net.next_id())?;
-    let transport = Py::new(py, Transport::new(slf.clone().unbind(), tid, peer, name, (high, low)))?;
-    if let Some(server) = &server {
-        // asyncio counts the connection from the transport's creation.
-        core.guard_protocol_call(py, server.call_method0(py, intern!(py, "_attach")))?;
-    }
-    core.with_net(|net, _| {
+    // Registered, and owned by nothing until the entry below is inserted:
+    // every way out before then releases it. Three of them -- an id, the
+    // Transport's allocation, and the server's _attach() raising
+    // KeyboardInterrupt or SystemExit -- left it registered and open past
+    // even loop.close(), with the peer never seeing the connection end.
+    let built = (|| -> PyResult<(u64, Py<Transport>)> {
+        let tid = core.with_net(|net, _| net.next_id())?;
+        let transport = Py::new(py, Transport::new(slf.clone().unbind(), tid, peer, name, (high, low)))?;
+        if let Some(server) = &server {
+            // asyncio counts the connection from the transport's creation.
+            core.guard_protocol_call(py, server.call_method0(py, intern!(py, "_attach")))?;
+        }
+        Ok((tid, transport))
+    })();
+    let (tid, transport) = match built {
+        Ok(built) => built,
+        Err(e) => {
+            discard(core);
+            return Err(e);
+        }
+    };
+    let inserted = core.with_net(|net, _| {
         net.transports.insert(
             tid,
             TransportEntry {
@@ -4299,7 +4462,11 @@ pub(crate) fn wire_stream(
             },
         );
         net.fd_users.insert(sock, FdUser::Stream(tid));
-    })?;
+    });
+    if let Err(e) = inserted {
+        discard(core);
+        return Err(e);
+    }
     // connection_made BEFORE the first recv is posted: no data callback can
     // possibly precede it.
     let made = connection_made.call1((transport.clone_ref(py),));
@@ -4851,6 +5018,12 @@ fn build_transport_socket(py: Python<'_>, raw: RawSocket) -> PyResult<Py<PyAny>>
 
 #[pymethods]
 impl Transport {
+    /// Its loop: the edge back that makes loop -> transport -> loop a
+    /// cycle the collector can see (`net::visit_owned_refs`).
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.core)
+    }
+
     // ---- write path ---------------------------------------------------
 
     fn write(&self, py: Python<'_>, data: Bound<'_, PyAny>) -> PyResult<()> {
@@ -5355,10 +5528,10 @@ impl Transport {
         let core = self.core_ref(py);
         core.with_net(|net, _| {
             if let Some(entry) = net.transports.get_mut(&self.tid) {
-                // Drops must happen out-of-cell — Py refs land in
-                // graveyard_py, an HttpConn (unreachable here in practice:
-                // no Transport pyobj exists for HTTP conns) in
-                // graveyard_protos.
+                // Drops must happen out-of-cell: the old protocol (its
+                // refs, or an HttpConn -- unreachable here in practice, no
+                // Transport pyobj exists for HTTP conns) goes to
+                // graveyard_protos, which is drained after the cell.
                 let old = std::mem::replace(&mut entry.proto, ProtoKind::Py(refs));
                 // A new protocol starts unpaused: pause_writing and
                 // resume_writing come in pairs per protocol, and handing
@@ -5369,27 +5542,12 @@ impl Transport {
                 // still queued for the old protocol is owed to nobody now.
                 entry.proto_paused = false;
                 entry.resume_pending = false;
-                match old {
-                    ProtoKind::Py(old) => {
-                        net.graveyard_py.push(old.protocol);
-                        net.graveyard_py.push(old.connection_lost);
-                        net.graveyard_py.push(old.eof_received);
-                        net.graveyard_py.push(old.pause_writing);
-                        net.graveyard_py.push(old.resume_writing);
-                        if let Some(m) = old.data_received {
-                            net.graveyard_py.push(m);
-                        }
-                        if let Some(m) = old.get_buffer {
-                            net.graveyard_py.push(m);
-                        }
-                        if let Some(m) = old.buffer_updated {
-                            net.graveyard_py.push(m);
-                        }
-                    }
-                    old @ ProtoKind::Http(_) => net.graveyard_protos.push(old),
-                }
+                net.graveyard_protos.push(old);
             } else {
-                net.graveyard_py.push(refs.protocol);
+                // All of it, not only the protocol: the cached methods
+                // dropped here were decrefs inside the state cell, and
+                // one whose last reference that was could run Python.
+                net.graveyard_protos.push(ProtoKind::Py(refs));
             }
         })?;
         core.drain_graveyards(py)

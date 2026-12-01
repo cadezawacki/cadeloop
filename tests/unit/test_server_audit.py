@@ -1548,6 +1548,46 @@ def test_s20_access_log_records_reach_the_handler_with_ipv6_brackets():
     assert lines == ['[::1]:5555 "GET /x" 200 1.50ms', '127.0.0.1:6666 "POST /y" 201 2.50ms'], lines
 
 
+def test_access_log_close_is_bounded_by_its_timeout_with_a_stuck_handler():
+    """A39: close() reported the records it dropped through the same
+    logger whose handler the writer was stuck in -- and a handler runs
+    holding its lock, so close() waited for that handler, however long,
+    and with it serve()'s shutdown. The count is reported by the writer
+    once its handler returns."""
+    from cadeloop.server import _AccessLog
+
+    release = threading.Event()
+    entered = threading.Event()
+    seen = []
+
+    class Stuck(logging.Handler):
+        def emit(self, record):
+            entered.set()
+            release.wait(10)
+            seen.append(record.getMessage())
+
+    lg = logging.getLogger("cadeloop.access.test-a39-stuck")
+    lg.setLevel(logging.INFO)
+    lg.propagate = False
+    handler = Stuck()
+    lg.addHandler(handler)
+    log = _AccessLog(lg, maxsize=1)
+    try:
+        log.sink(("127.0.0.1", 1), "GET", b"/a", 200, 1.0)
+        assert entered.wait(5)
+        log.sink(("127.0.0.1", 1), "GET", b"/b", 200, 1.0)  # queued
+        log.sink(("127.0.0.1", 1), "GET", b"/c", 200, 1.0)  # over maxsize
+        started = time.monotonic()
+        log.close(timeout=0.2)
+        assert time.monotonic() - started < 2.0
+    finally:
+        release.set()
+        log._thread.join(5)
+        lg.removeHandler(handler)
+    # /b, never taken, and /c, refused: both counted, said once.
+    assert seen[-1] == "access log fell behind: 2 record(s) dropped", seen
+
+
 # --------------------------------------------------------------------- #
 # S8, S24, S25: CLI and Config                                           #
 # --------------------------------------------------------------------- #

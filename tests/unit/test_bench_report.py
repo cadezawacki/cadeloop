@@ -124,3 +124,40 @@ def test_median_ci_coverage_is_what_it_says(n):
     observed = inside / trials
     assert observed >= stated - 4 * math.sqrt(stated * (1 - stated) / trials) - 1e-9, (n, observed, stated)
     assert stated >= 0.95 or n < 6
+
+
+def _run(suite, workload, server, rep, rate):
+    result = None
+    if rate is not None:
+        result = {
+            "rate": rate,
+            "hist_ns": [[1000, 1]],
+            "errors": {},
+            "ok": 1,
+            "latency_us": {"p50": 1, "p99": 1, "p999": 1, "max": 1},
+            "client_cpu_s": {},
+        }
+    return {"suite": suite, "workload": workload, "server": server, "rep": rep, "result": result,
+            "tcp_delta": {"RetransSegs": 0}}
+
+
+def test_failed_runs_are_counted_with_their_cell():
+    """A49: the report grouped only runs with a result, so a cell where
+    three of five reps failed read as "2 runs" and was ranked."""
+    from report import aggregate
+
+    runs = [_run("http", "plain", "a", rep, 100.0 + rep) for rep in (0, 1)]
+    runs += [_run("http", "plain", "a", rep, None) for rep in (2, 3, 4)]
+    # A server that never started: its error row names the workloads.
+    runs.append({"suite": "http", "rep": 5, "workloads": ["plain"], "server": "a", "error": "boom"})
+    rows, _ = aggregate(runs)
+    (row,) = rows
+    assert row["reps"] == 2
+    assert row["failed_runs"] == 4
+
+
+def test_a_cell_of_zero_rates_does_not_crash_the_report():
+    from report import aggregate
+
+    rows, _ = aggregate([_run("http", "plain", "a", rep, 0.0) for rep in (0, 1, 2)])
+    assert rows[0]["rate_cv_pct"] is None

@@ -18,6 +18,8 @@ import contextvars
 import errno
 import functools
 import io
+import math
+import numbers
 import os
 import signal as signal_module
 import socket
@@ -36,6 +38,7 @@ from asyncio import base_events, constants, events, format_helpers, futures, tas
 # routed, filtered and silenced through logging.getLogger("asyncio") by
 # applications and test harnesses alike.
 from asyncio.log import logger
+from collections import OrderedDict
 
 from . import _core
 from .tcp import _PY312, _PY313, TcpSurface, _DatagramTransport, _fileno, _seekable
@@ -56,6 +59,32 @@ def _exception_of_its_own(exc):
     return own.with_traceback(exc.__traceback__)
 
 __all__ = ["Loop"]
+
+
+def _native_tls_from_env() -> bool:
+    """CADELOOP_NATIVE_TLS: unset or empty means on; 0/false/no/off, off."""
+    asked = os.environ.get("CADELOOP_NATIVE_TLS", "").strip().lower()
+    return asked not in ("0", "false", "no", "off")
+
+
+async def _write_buffer_at_most(transport, limit):
+    """Wait until ``transport`` has at most ``limit`` bytes queued.
+
+    Polled, as there is no event for "the queue fell below N" to wait on --
+    but backing off, 1 ms doubling to 20 ms: a 1 ms poll was a thousand
+    wakeups a second for every transfer to a slow reader. The doubling
+    never sleeps past twice the time the queue took to drain to the
+    limit, and the ``limit`` bytes still queued cover that for the 16 KiB
+    blocks the fallback writes, so the connection is not left idle.
+    """
+    delay = 0.001
+    while transport.get_write_buffer_size() > limit:
+        if transport.is_closing():
+            raise ConnectionResetError("transport closed while sending file")
+        await tasks.sleep(delay)
+        delay = min(delay * 2, 0.02)
+
+_DNS_CACHE_MAX = 1024
 
 _MILESTONES = {
     "tcp": "TCP transports arrive with the IOCP backend in milestone M1",
@@ -113,6 +142,21 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
             raise TypeError(f"resolver_threads must be an int, got {resolver_threads!r}")
         if resolver_threads < 0:
             raise ValueError("resolver_threads must be >= 0")
+        # What Config checks for serve(), checked for a loop built directly
+        # as well. Inverted watermarks were accepted and reported back as
+        # such, and resume_writing() then came while the buffer was still
+        # above the high mark. A NaN TTL made a cache that never hits, an
+        # infinite one a cache that never forgets.
+        if (
+            isinstance(low_water, int)
+            and isinstance(high_water, int)
+            and low_water > high_water
+        ):
+            raise ValueError("low_water must be <= high_water")
+        if isinstance(dns_cache_ttl, bool) or not isinstance(dns_cache_ttl, numbers.Real):
+            raise TypeError(f"dns_cache_ttl must be a number, got {type(dns_cache_ttl).__name__}")
+        if not math.isfinite(dns_cache_ttl) or dns_cache_ttl < 0:
+            raise ValueError(f"dns_cache_ttl must be a finite number >= 0, got {dns_cache_ttl!r}")
         # Backend resolution: explicit arg > CADELOOP_BACKEND env (lets the
         # whole test/bench suite run against a chosen backend, e.g. "rio"
         # on Windows) > "auto".
@@ -151,11 +195,11 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
         self._core = core
         # R-059: TLS for create_connection/create_server/start_tls driven
         # by the Rust port of asyncio.sslproto (cadeloop._core.SSLProtocol)
-        # instead of the standard library's. Explicit argument, else the
-        # CADELOOP_NATIVE_TLS environment variable, else off.
+        # rather than the standard library's (ADR-38): the explicit
+        # argument, else the CADELOOP_NATIVE_TLS environment variable, else
+        # on. `native_tls=False` or CADELOOP_NATIVE_TLS=0 selects sslproto.
         if native_tls is None:
-            asked = os.environ.get("CADELOOP_NATIVE_TLS", "")
-            native_tls = asked.strip().lower() in ("1", "true", "yes", "on")
+            native_tls = _native_tls_from_env()
         self._native_tls = bool(native_tls)
         self._accept_pool = accept_pool  # R-032
         self._signal_handlers = {}
@@ -212,7 +256,7 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
         self._exception_handler = None
         self._default_executor = None
         self._executor_shutdown_called = False
-        self._dns_cache: dict = {}
+        self._dns_cache: OrderedDict = OrderedDict()
         # R-055: off by default (matches the AbstractEventLoop contract —
         # real asyncio.getaddrinfo never caches). cadeloop.Config/serve()
         # default this on (documented: RFC TTLs ignored) since a short
@@ -260,15 +304,20 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
     def run_forever(self):
         self._check_closed()
         self._check_running()
-        self._set_coroutine_origin_tracking(self.get_debug())
         old_agen_hooks = sys.get_asyncgen_hooks()
-        sys.set_asyncgen_hooks(
-            firstiter=self._asyncgen_firstiter_hook,
-            finalizer=self._asyncgen_finalizer_hook,
-        )
-        events._set_running_loop(self)
-        wakeup = self._install_signal_wakeup()
+        # Everything installed below is undone by the `finally`, including
+        # when installing a later piece fails: a signal wakeup that could
+        # not be set up left this loop as the thread's running loop, and
+        # every loop run on the thread after it refused to start.
+        wakeup = None
         try:
+            self._set_coroutine_origin_tracking(self.get_debug())
+            sys.set_asyncgen_hooks(
+                firstiter=self._asyncgen_firstiter_hook,
+                finalizer=self._asyncgen_finalizer_hook,
+            )
+            events._set_running_loop(self)
+            wakeup = self._install_signal_wakeup()
             self._core.run_forever()
         finally:
             self._remove_signal_wakeup(wakeup)
@@ -426,6 +475,7 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
             self._resolver.shutdown(wait=False, cancel_futures=True)
             self._resolver = None
         self._dns_inflight.clear()
+        self._dns_cache.clear()
         self._core.close()
 
     def _check_closed(self):
@@ -607,12 +657,18 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
     # numeric hosts (TcpSurface._ensure_resolved).
 
     async def getaddrinfo(self, host, port, *, family=0, type=0, proto=0, flags=0):
+        self._check_closed()
         key = (host, port, family, type, proto, flags)
         if self._dns_cache_enabled:
             hit = self._dns_cache.get(key)
-            if hit is not None and hit[0] > self.time():
-                self._dns_cache_hits += 1
-                return hit[1]
+            if hit is not None:
+                if hit[0] > self.time():
+                    self._dns_cache_hits += 1
+                    self._dns_cache.move_to_end(key)
+                    # socket.getaddrinfo returns a mutable list of immutable
+                    # address tuples. Never expose the cache's own list.
+                    return list(hit[1]) if isinstance(hit[1], list) else hit[1]
+                del self._dns_cache[key]
         if self._resolver_threads:
             shared = self._dns_inflight.get(key)
             if shared is None:
@@ -646,10 +702,15 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
         return result
 
     def _remember_lookup(self, key, result):
-        if self._dns_cache_enabled:
-            if len(self._dns_cache) > 1024:
-                self._dns_cache.clear()
-            self._dns_cache[key] = (self.time() + self._dns_cache_ttl, result)
+        if self._dns_cache_enabled and self._dns_cache_ttl > 0:
+            # The non-coalesced caller also receives the original result.
+            # Keep a private copy on insertion, and evict one LRU entry
+            # rather than invalidating every hot name at the capacity cliff.
+            stored = list(result) if isinstance(result, list) else result
+            self._dns_cache[key] = (self.time() + self._dns_cache_ttl, stored)
+            self._dns_cache.move_to_end(key)
+            if len(self._dns_cache) > _DNS_CACHE_MAX:
+                self._dns_cache.popitem(last=False)
 
     def _resolver_pool(self):
         self._check_closed()
@@ -1168,8 +1229,7 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
         # claim must not release the running transfer's.
         transport._set_sendfile_active(True)
         try:
-            while transport.get_write_buffer_size() > 0:
-                await tasks.sleep(0.001)
+            await _write_buffer_at_most(transport, 0)
             return await self._sendfile_native_fd(transport, file, offset, count)
         finally:
             transport._set_sendfile_active(False)
@@ -1301,10 +1361,7 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
                     raise ConnectionResetError("transport closed while sending file")
                 transport.write(data)
                 total += len(data)
-                while transport.get_write_buffer_size() > 64 * 1024:
-                    if transport.is_closing():
-                        raise ConnectionResetError("transport closed while sending file")
-                    await tasks.sleep(0.001)
+                await _write_buffer_at_most(transport, 64 * 1024)
             return total
         finally:
             # Synchronous, unlike the reads above: awaiting here would
@@ -1514,7 +1571,7 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
         if sys.platform == "win32":
             from . import _winpipes
 
-            transport = _winpipes.ReadPipeTransport(self, pipe, protocol, waiter)
+            transport = _winpipes.read_pipe_transport(self, pipe, protocol, waiter)
         else:
             from asyncio import unix_events
 
@@ -1532,7 +1589,7 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
         if sys.platform == "win32":
             from . import _winpipes
 
-            transport = _winpipes.WritePipeTransport(self, pipe, protocol, waiter)
+            transport = _winpipes.write_pipe_transport(self, pipe, protocol, waiter)
         else:
             from asyncio import unix_events
 

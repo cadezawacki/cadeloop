@@ -1341,7 +1341,26 @@ def test_native_access_log_writes_one_line_per_request(loop, tmp_path):
         assert m, line
         assert (m.group(1), m.group(2), m.group(3)) == ("GET", target.decode(), "200")
     assert stats["access_log_records"] == 3 and stats["access_log_dropped"] == 0
+    assert stats["access_log_reopen_failures"] == 0
     assert "access_log_records" not in loop.stats()  # closed: no log, no counters
+    loop._core.listener_close(lid)
+
+
+def test_closing_the_native_access_log_reports_its_totals(loop, tmp_path):
+    """A39: close took the log's counters out of stats() and threw away
+    whether its writer had finished: whatever it lost at the end, or a
+    writer stuck past its budget, was reported nowhere."""
+    lid, port = listen(loop, echo_scope_app)
+    loop._core.open_access_log(str(tmp_path / "access.log"), "json")
+    loop.run_until_complete(_keepalive_requests(port, [b"/a", b"/b"]))
+    assert loop._core.close_access_log() == {
+        "finished": True,
+        "records": 2,
+        "dropped": 0,
+        "write_failed_records": 0,
+        "reopen_failures": 0,
+    }
+    assert loop._core.close_access_log() is None  # nothing open
     loop._core.listener_close(lid)
 
 

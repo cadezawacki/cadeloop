@@ -21,6 +21,8 @@ libc = "0.2"
 rustc-hash = "2"
 windows-sys = { version = "0.59", features = [
     "Wdk_System_IO", # NtDeviceIoControlFile: IOCTL_AFD_POLL readiness (R-057)
+    "Wdk_Storage_FileSystem", # NtQueryInformationFile: is a watched pipe overlapped (ADR-52)
+    "Win32_System_Pipes",
     "Win32_Foundation",
     "Win32_System_IO",
     "Win32_System_Threading",

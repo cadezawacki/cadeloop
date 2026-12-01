@@ -174,6 +174,102 @@ pub fn afd_outcome(status: i32, events: u32, read: bool, write: bool) -> PollOut
     }
 }
 
+// ---- pipe readiness (R-057 for pipes, ADR-52) --------------------------- //
+
+pub const STATUS_END_OF_FILE: i32 = 0xC000_0011_u32 as i32;
+/// A PIPE_NOWAIT read found nothing (Win32: ERROR_NO_DATA).
+pub const STATUS_PIPE_EMPTY: i32 = 0xC000_00D9_u32 as i32;
+/// A server end no client has connected to yet (Win32: ERROR_PIPE_LISTENING).
+pub const STATUS_PIPE_LISTENING: i32 = 0xC000_00B3_u32 as i32;
+/// A server end whose client has gone (Win32: ERROR_PIPE_NOT_CONNECTED).
+pub const STATUS_PIPE_DISCONNECTED: i32 = 0xC000_00B0_u32 as i32;
+
+pub const ERROR_HANDLE_EOF: u32 = 38;
+pub const ERROR_BROKEN_PIPE: u32 = 109;
+pub const ERROR_NO_DATA: u32 = 232;
+pub const ERROR_PIPE_NOT_CONNECTED: u32 = 233;
+pub const ERROR_MORE_DATA: u32 = 234;
+pub const ERROR_PIPE_LISTENING: u32 = 536;
+pub const ERROR_OPERATION_ABORTED: u32 = 995;
+
+/// What one zero-byte read of a watched pipe says. Windows has no
+/// readiness API for pipes; a read of zero bytes waits until the pipe has
+/// data or its writer is gone, consumes nothing, and is the signal (libuv
+/// reads pipes the same way).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipeProbe {
+    /// Readable: data waiting, end of file, or an error the reader's own
+    /// call will report -- exactly what `select()` calls readable.
+    Ready,
+    /// Nothing yet, and the read could not wait for it: a PIPE_NOWAIT pipe
+    /// (`os.set_blocking(fd, False)`), or a server end with no client yet.
+    /// Only polling finds out when that changes.
+    Empty,
+    /// The read was cancelled: by us when the watch goes, or by someone
+    /// else's CancelIo on the handle, after which it is simply reissued.
+    Cancelled,
+    /// The read itself is refused (no read access -- a pipe's write end --
+    /// or a handle that cannot be read at all). Reported readable once, so
+    /// the callback's own read surfaces the error, and never waited on
+    /// again: re-reading would only fail again, every iteration.
+    Failed,
+}
+
+/// A zero-byte `ReadFile` that returned at once: 0 for success, else its
+/// `GetLastError`.
+pub fn pipe_probe_from_win32(err: u32) -> PipeProbe {
+    match err {
+        // Data, a waiting message, or the other end gone: the callback's
+        // read gets the data or the end of file, every time it is asked
+        // (an end of file stays readable, as on any platform).
+        0 | ERROR_MORE_DATA | ERROR_BROKEN_PIPE | ERROR_HANDLE_EOF | ERROR_PIPE_NOT_CONNECTED => {
+            PipeProbe::Ready
+        }
+        ERROR_NO_DATA | ERROR_PIPE_LISTENING => PipeProbe::Empty,
+        ERROR_OPERATION_ABORTED => PipeProbe::Cancelled,
+        _ => PipeProbe::Failed,
+    }
+}
+
+/// A zero-byte overlapped read that completed later, from its NTSTATUS.
+pub fn pipe_probe_from_status(status: i32) -> PipeProbe {
+    match status {
+        STATUS_PIPE_EMPTY | STATUS_PIPE_LISTENING => PipeProbe::Empty,
+        STATUS_CANCELLED => PipeProbe::Cancelled,
+        STATUS_BUFFER_OVERFLOW | STATUS_PIPE_BROKEN | STATUS_END_OF_FILE | STATUS_PIPE_DISCONNECTED => {
+            PipeProbe::Ready
+        }
+        s if nt_success(s) => PipeProbe::Ready,
+        _ => PipeProbe::Failed,
+    }
+}
+
+/// The longest a PIPE_NOWAIT pipe goes unpolled, in milliseconds. Such a
+/// pipe cannot wait for data, so a watch on it polls: 1 ms after it was
+/// last found empty, doubling to this while it stays empty.
+pub const PIPE_POLL_MAX_MS: u32 = 16;
+
+/// The wait before the next poll of an empty PIPE_NOWAIT pipe, given the
+/// previous one (0: the first).
+pub fn next_pipe_poll_ms(previous: u32) -> u32 {
+    if previous == 0 {
+        1
+    } else {
+        previous.saturating_mul(2).min(PIPE_POLL_MAX_MS)
+    }
+}
+
+/// `FILE_MODE_INFORMATION.Mode`: a handle opened without
+/// FILE_FLAG_OVERLAPPED has one of these set. Its reads block the calling
+/// thread whatever OVERLAPPED they are given, so such a pipe is waited on
+/// from a thread of its own.
+pub const FILE_SYNCHRONOUS_IO_ALERT: u32 = 0x10;
+pub const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
+
+pub fn is_synchronous_mode(mode: u32) -> bool {
+    mode & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT) != 0
+}
+
 // ---- slot quarantine (W1 defense) --------------------------------------- //
 
 /// Slots retired WITHOUT a port completion -- inline successes under
@@ -564,5 +660,57 @@ mod tests {
         assert_eq!(*get_or_try_init(&cell, || Ok(7)).unwrap(), 7);
         // Once set, the initializer never runs again.
         assert_eq!(*get_or_try_init(&cell, || panic!("re-ran")).unwrap(), 7);
+    }
+
+    #[test]
+    fn zero_byte_pipe_reads() {
+        // Readable: data, a waiting message, end of file, or an error the
+        // callback's own read reports.
+        for err in [0, ERROR_MORE_DATA, ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_PIPE_NOT_CONNECTED] {
+            assert_eq!(pipe_probe_from_win32(err), PipeProbe::Ready, "{err}");
+        }
+        // A read that can never succeed (the write end; no read access):
+        // reported once, never re-armed, rather than readable forever.
+        for err in [1 /* INVALID_FUNCTION */, 5 /* ACCESS_DENIED */, 6 /* INVALID_HANDLE */] {
+            assert_eq!(pipe_probe_from_win32(err), PipeProbe::Failed, "{err}");
+        }
+        // Could not wait: PIPE_NOWAIT, or a server end with no client yet.
+        assert_eq!(pipe_probe_from_win32(ERROR_NO_DATA), PipeProbe::Empty);
+        assert_eq!(pipe_probe_from_win32(ERROR_PIPE_LISTENING), PipeProbe::Empty);
+        assert_eq!(pipe_probe_from_win32(ERROR_OPERATION_ABORTED), PipeProbe::Cancelled);
+
+        for st in [
+            STATUS_SUCCESS,
+            STATUS_BUFFER_OVERFLOW,
+            STATUS_PIPE_BROKEN,
+            STATUS_END_OF_FILE,
+            STATUS_PIPE_DISCONNECTED,
+        ] {
+            assert_eq!(pipe_probe_from_status(st), PipeProbe::Ready, "{st:#x}");
+        }
+        assert_eq!(pipe_probe_from_status(0xC000_0022_u32 as i32 /* ACCESS_DENIED */), PipeProbe::Failed);
+        assert_eq!(pipe_probe_from_status(STATUS_PIPE_EMPTY), PipeProbe::Empty);
+        assert_eq!(pipe_probe_from_status(STATUS_PIPE_LISTENING), PipeProbe::Empty);
+        assert_eq!(pipe_probe_from_status(STATUS_CANCELLED), PipeProbe::Cancelled);
+    }
+
+    #[test]
+    fn nowait_pipes_poll_with_a_bounded_backoff() {
+        let mut ms = 0;
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            ms = next_pipe_poll_ms(ms);
+            seen.push(ms);
+        }
+        assert_eq!(seen, [1, 2, 4, 8, 16, 16, 16, 16]);
+        assert_eq!(next_pipe_poll_ms(u32::MAX), PIPE_POLL_MAX_MS);
+    }
+
+    #[test]
+    fn synchronous_handles_are_told_apart() {
+        assert!(!is_synchronous_mode(0));
+        assert!(is_synchronous_mode(FILE_SYNCHRONOUS_IO_NONALERT));
+        assert!(is_synchronous_mode(FILE_SYNCHRONOUS_IO_ALERT | 0x2));
+        assert!(!is_synchronous_mode(0x2 /* FILE_WRITE_THROUGH */));
     }
 }

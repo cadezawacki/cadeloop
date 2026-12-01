@@ -322,9 +322,14 @@ impl FastQueue {
     }
 
     fn __clear__(&self) {
-        self.items.borrow_mut().clear();
-        self.getters.borrow_mut().clear();
-        self.putters.borrow_mut().clear();
-        self.join_waiters.borrow_mut().clear();
+        // DECREF can run a finalizer which calls back into this queue.
+        // Empty the containers before dropping anything, with no RefCell
+        // borrow live during the drops.
+        let items = std::mem::take(&mut *self.items.borrow_mut());
+        let getters = std::mem::take(&mut *self.getters.borrow_mut());
+        let putters = std::mem::take(&mut *self.putters.borrow_mut());
+        let join_waiters = std::mem::take(&mut *self.join_waiters.borrow_mut());
+        self.unfinished.set(0);
+        drop((items, getters, putters, join_waiters));
     }
 }

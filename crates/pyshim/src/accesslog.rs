@@ -60,7 +60,15 @@ impl AccessLog {
     /// Records lost in all: by a writer that fell behind, or a tap that
     /// could not be called.
     pub(crate) fn total_dropped(&self) -> u64 {
-        self.lines.total_dropped + self.tap_dropped
+        self.lines.total_dropped + self.lines.write_failed_records() + self.tap_dropped
+    }
+
+    pub(crate) fn write_failed_records(&self) -> u64 {
+        self.lines.write_failed_records()
+    }
+
+    pub(crate) fn reopen_failures(&self) -> u64 {
+        self.lines.reopen_failures()
     }
 
     /// Record one finished request. Runs in the state cell: no Python
@@ -98,6 +106,12 @@ impl AccessLog {
         }
         self.tap_scheduled = true;
         Some(flush.clone_ref(py))
+    }
+
+    /// The flush `record` asked for could not be scheduled: let the next
+    /// record ask again.
+    pub(crate) fn unschedule_tap(&mut self) {
+        self.tap_scheduled = false;
     }
 
     /// For the loop's `__traverse__`: the tap is paired with the loop's own

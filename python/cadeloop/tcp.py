@@ -118,6 +118,34 @@ def _fileno(fd):
     return fileno
 
 
+def _pipe_handle(fd, fileno):
+    """Windows: the HANDLE a watch on ``fileno`` reads through if it is not
+    a socket (ADR-52). Passing it is what lets the core watch a pipe at all;
+    the loop's own socket paths pass none.
+
+    A number alone is ambiguous there: C runtime descriptors (``os.pipe()``,
+    ``sys.stdin.fileno()``, any file object) and raw HANDLEs are both small
+    integers. Descriptors are what ``fileno()`` means to Python, so they win,
+    except for the objects whose ``fileno()`` is documented to be the HANDLE
+    itself; a number no descriptor has is taken as a HANDLE. The core tries
+    sockets before any of this.
+    """
+    if not isinstance(fd, int):
+        from asyncio.windows_utils import PipeHandle
+        from multiprocessing.connection import PipeConnection
+
+        if isinstance(fd, (PipeHandle, PipeConnection)):
+            return fileno
+    import msvcrt
+
+    try:
+        handle = msvcrt.get_osfhandle(fileno)
+    except (OSError, OverflowError, ValueError):
+        return fileno
+    # -2: a descriptor with no stream behind it (stdin in a GUI process).
+    return handle if handle >= 0 else fileno
+
+
 def _seekable(file):
     """Whether the sendfile paths may set `file`'s position. They restore
     it (and the fallbacks start from `offset` even when it is 0), but a
@@ -364,7 +392,13 @@ class Server(asyncio.AbstractServer):
             return
         waiter = self._loop.create_future()
         self._waiters.append(waiter)
-        await waiter
+        try:
+            await waiter
+        finally:
+            # _wakeup takes the whole list once the server closes. Until
+            # then, cancelled waits must not accumulate for its lifetime.
+            if self._waiters is not None:
+                self._waiters.remove(waiter)
 
     async def __aenter__(self):
         return self
@@ -597,7 +631,11 @@ class TcpSurface:
             my_exceptions = None
         try:
             return await fut
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, GeneratorExit):
+            # GeneratorExit too: a coroutine closed rather than cancelled
+            # (its task destroyed while pending) left `fut` uncancelled, and
+            # the connect's completion then handed it a connected descriptor
+            # nobody would ever close.
             if fut.done() and not fut.cancelled() and fut.exception() is None:
                 # Connected before the cancellation landed -- a timeout
                 # firing in the iteration the connect completed, or a
@@ -611,7 +649,9 @@ class TcpSurface:
                 # leaves N-1 sockets in a half-open connect until the OS
                 # times them out -- which can be minutes. The completion
                 # still arrives and closes the socket; this only brings
-                # that forward.
+                # that forward. Cancelled here as well (a no-op after a
+                # task's cancel()), so the completion closes its socket.
+                fut.cancel()
                 self._core.cancel_connect(op)
             raise
         except OSError as exc:
@@ -1082,10 +1122,10 @@ class TcpSurface:
             if sock is not None:
                 raise ValueError("path and sock can not be specified at the same time")
             path = os.fspath(path)
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             # Clear a stale socket file left by a crashed prior instance
             # (matches stdlib: abstract-namespace paths start with a NUL
-            # and have no filesystem entry to check).
+            # and have no filesystem entry to check). Before the socket is
+            # made: an empty path fails here, and left that socket open.
             if path[0] not in (0, "\x00"):
                 try:
                     if stat.S_ISSOCK(os.stat(path).st_mode):
@@ -1094,6 +1134,7 @@ class TcpSurface:
                     pass
                 except OSError as err:
                     logger.error("Unable to check or remove stale UNIX socket %r: %r", path, err)
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
                 sock.bind(path)
             except OSError as exc:
@@ -1110,39 +1151,67 @@ class TcpSurface:
             if sock.family != socket.AF_UNIX or sock.type != socket.SOCK_STREAM:
                 raise ValueError(f"A UNIX Domain Stream Socket was expected, got {sock!r}")
 
-        cleanup = None
-        if cleanup_socket:
-            bound = sock.getsockname()
-            # Not for the abstract namespace (no file); str and bytes paths.
-            if bound and bound[0] not in (0, "\x00"):
-                try:
-                    cleanup = (bound, os.stat(bound).st_ino)
-                except FileNotFoundError:
-                    pass
+        made = None  # (path, inode) of a socket file this call created
+        if path is not None and path[0] not in (0, "\x00"):
+            try:
+                made = (path, os.stat(path).st_ino)
+            except OSError:
+                pass
+        try:
+            cleanup = None
+            if cleanup_socket:
+                bound = sock.getsockname()
+                # Not for the abstract namespace (no file); str and bytes paths.
+                if bound and bound[0] not in (0, "\x00"):
+                    try:
+                        cleanup = (bound, os.stat(bound).st_ino)
+                    except FileNotFoundError:
+                        pass
 
-        sock.listen(backlog)  # create_server's sock= path expects this done already
-        sock.setblocking(False)
-        server = await self.create_server(
-            protocol_factory,
-            sock=sock,
-            ssl=ssl,
-            ssl_handshake_timeout=ssl_handshake_timeout,
-            ssl_shutdown_timeout=ssl_shutdown_timeout,
-            start_serving=start_serving,
-        )
+            sock.listen(backlog)  # create_server's sock= path expects this done already
+            sock.setblocking(False)
+            server = await self.create_server(
+                protocol_factory,
+                sock=sock,
+                ssl=ssl,
+                ssl_handshake_timeout=ssl_handshake_timeout,
+                ssl_shutdown_timeout=ssl_shutdown_timeout,
+                start_serving=start_serving,
+            )
+        except BaseException:
+            # Failed after this call made the socket and its file: neither
+            # is anyone else's to clean up. (A sock= the caller passed in
+            # is handed back untouched, as asyncio does.)
+            if path is not None:
+                sock.close()
+                if made is not None:
+                    try:
+                        if os.stat(made[0]).st_ino == made[1]:
+                            os.remove(made[0])
+                    except OSError:
+                        pass
+            raise
         server._unix_cleanup = cleanup
         return server
 
     # -- readiness callbacks (R-057) ---------------------------------------
 
     def add_reader(self, fd, callback, *args):
-        self._core.add_reader(self._ensure_fd_no_transport(fd), callback, *args)
+        fileno = self._ensure_fd_no_transport(fd)
+        if sys.platform == "win32":
+            self._core.add_reader(fileno, callback, *args, pipe_handle=_pipe_handle(fd, fileno))
+        else:
+            self._core.add_reader(fileno, callback, *args)
 
     def remove_reader(self, fd):
         return self._core.remove_reader(self._ensure_fd_no_transport(fd))
 
     def add_writer(self, fd, callback, *args):
-        self._core.add_writer(self._ensure_fd_no_transport(fd), callback, *args)
+        fileno = self._ensure_fd_no_transport(fd)
+        if sys.platform == "win32":
+            self._core.add_writer(fileno, callback, *args, pipe_handle=_pipe_handle(fd, fileno))
+        else:
+            self._core.add_writer(fileno, callback, *args)
 
     def remove_writer(self, fd):
         return self._core.remove_writer(self._ensure_fd_no_transport(fd))
@@ -1305,7 +1374,18 @@ class TcpSurface:
         def on_writable():
             if fut.done():
                 return
-            e = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+            try:
+                e = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+            except (SystemExit, KeyboardInterrupt):
+                raise
+            except BaseException as exc:
+                # The socket closed under the connect, say (EBADF), as
+                # asyncio's _sock_connect_cb settles it. Raised from here
+                # instead, it went to the exception handler and the
+                # level-triggered watch fired again at once: a spin, and
+                # a connect that never finished.
+                fut.set_exception(exc)
+                return
             if e == 0:
                 if sys.platform == "win32":
                     # IOCP writable watches are zero-byte-send probes, which
@@ -1745,16 +1825,19 @@ class _DatagramTransport(asyncio.DatagramTransport, asyncio.Transport):
         return self._protocol
 
     def set_protocol(self, protocol):
-        self._protocol = protocol
         # _open() cached BOUND methods of the previous protocol in the
         # native endpoint, so without this every datagram and send error
         # kept going to the old object while get_protocol() reported the
         # new one. connection_lost already routes through a transport
-        # method, which is why only these two need swapping.
+        # method, which is why only these two need swapping. Swapped
+        # first: a protocol whose methods cannot be bound, or a swap the
+        # core refuses, leaves the old protocol in place on both sides
+        # rather than reported by one and called by the other.
         if self._did is not None:
             self._loop._core.udp_set_callbacks(
                 self._did, protocol.datagram_received, protocol.error_received
             )
+        self._protocol = protocol
 
     def get_write_buffer_size(self):
         # Payloads are copied into the engine, but they still sit in its

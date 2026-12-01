@@ -24,6 +24,10 @@ use crate::opslab::OpId;
 pub mod epoll;
 #[cfg(windows)]
 pub mod iocp;
+#[cfg(windows)]
+mod iocp_pipes;
+#[cfg(windows)]
+pub use iocp_pipes::cancel_thread_io;
 pub mod iocp_util;
 #[cfg(not(any(windows, target_os = "linux")))]
 pub mod portable;
@@ -209,6 +213,16 @@ pub trait IoBackend {
     /// write. Idempotent; a no-op where nothing can safely go early.
     fn release_poller(&mut self) {}
 
+    /// Before the loop's own state is freed: cancel what the kernel may
+    /// still own and reap it, for up to `budget`. Returns how many
+    /// operations are still in flight -- the memory they point into, the
+    /// loop's receive buffers and write queues included, must then never
+    /// be freed. A backend whose operations end synchronously (epoll, the
+    /// portable one) has nothing to wait for.
+    fn quiesce(&mut self, _budget: Duration) -> usize {
+        0
+    }
+
     /// Request cancellation of an in-flight op. MUST tolerate the op having
     /// already completed (ERROR_NOT_FOUND) — the completion is still
     /// delivered via `poll` either way (R-037).
@@ -221,6 +235,29 @@ pub trait IoBackend {
     /// interest.
     fn set_watch(&mut self, _socket: RawSocket, _readable: bool, _writable: bool) -> io::Result<()> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "set_watch"))
+    }
+
+    /// Windows: watch `key`, which is not a socket, through the pipe
+    /// `handle` -- the HANDLE a C runtime descriptor maps to, which only
+    /// the caller's runtime can answer, or `key` itself when it is a raw
+    /// HANDLE. Readable only; `set_watch` on `key` then updates or ends the
+    /// watch like any other (ADR-52). Elsewhere every descriptor is a
+    /// socket to `set_watch` already.
+    fn set_pipe_watch(
+        &mut self,
+        _key: RawSocket,
+        _handle: RawSocket,
+        _readable: bool,
+        _writable: bool,
+    ) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "set_pipe_watch"))
+    }
+
+    /// Windows: was the pipe `handle` opened without FILE_FLAG_OVERLAPPED?
+    /// Answered from a watch already on that pipe when there is one, since
+    /// asking the handle itself would wait behind that watch's read.
+    fn pipe_is_synchronous(&mut self, _handle: RawSocket) -> io::Result<bool> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "Windows pipes only"))
     }
 
     /// Forget all backend state for a socket (pending-op bookkeeping,
@@ -350,7 +387,9 @@ pub trait Wakeup: Send + Sync {
     fn wake(&self);
 }
 
-/// Milliseconds to wait, rounding a nonzero duration UP.
+/// Milliseconds to wait: truncated, except that a nonzero duration under
+/// a millisecond is rounded UP to 1. (A truncated wait can end up to a
+/// millisecond early; the loop then re-parks for the rest, never late.)
 ///
 /// `as_millis()` truncates, so any deadline under a millisecond became a
 /// zero-timeout wait: the syscall returned at once, the tick ran again,

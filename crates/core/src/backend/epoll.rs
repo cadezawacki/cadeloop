@@ -29,7 +29,7 @@
 
 use std::io;
 use std::mem::zeroed;
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -190,7 +190,9 @@ impl FdEntry {
 }
 
 struct WakeShared {
-    eventfd: RawFd,
+    // A wake handle may outlive the backend. Keep ownership with the
+    // shared state so its syscall never addresses a closed descriptor.
+    eventfd: OwnedFd,
     armed: AtomicBool,
 }
 
@@ -204,7 +206,7 @@ impl Wakeup for EpollWakeup {
         if !self.shared.armed.swap(true, Ordering::AcqRel) {
             let one: u64 = 1;
             unsafe {
-                libc::write(self.shared.eventfd, (&one as *const u64).cast(), 8);
+                libc::write(self.shared.eventfd.as_raw_fd(), (&one as *const u64).cast(), 8);
             }
         }
     }
@@ -319,12 +321,14 @@ unsafe impl Send for EpollBackend {}
 
 impl EpollBackend {
     pub fn new() -> io::Result<Self> {
-        let epfd = cvt(unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) })?;
-        let eventfd = cvt(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) })?;
-        let mut ev = libc::epoll_event { events: libc::EPOLLIN as u32, u64: eventfd as u64 };
-        cvt(unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, eventfd, &mut ev) })?;
+        // Own each successful descriptor before the next fallible syscall.
+        let epfd = unsafe { OwnedFd::from_raw_fd(cvt(libc::epoll_create1(libc::EPOLL_CLOEXEC))?) };
+        let eventfd =
+            unsafe { OwnedFd::from_raw_fd(cvt(libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK))?) };
+        let mut ev = libc::epoll_event { events: libc::EPOLLIN as u32, u64: eventfd.as_raw_fd() as u64 };
+        cvt(unsafe { libc::epoll_ctl(epfd.as_raw_fd(), libc::EPOLL_CTL_ADD, eventfd.as_raw_fd(), &mut ev) })?;
         Ok(EpollBackend {
-            epfd,
+            epfd: epfd.into_raw_fd(),
             wake: Arc::new(WakeShared { eventfd, armed: AtomicBool::new(false) }),
             slab: OpSlab::new(empty_op),
             fds: FdTable::default(),
@@ -428,12 +432,38 @@ impl EpollBackend {
             // Release the slab entry we were about to strand, and report a
             // would-block so the caller stops rather than silently leaking.
             self.slab.complete(id);
-            self.slab.release(id);
+            self.release_with_payload(id);
             return Err(io::Error::from(io::ErrorKind::WouldBlock));
         }
         *slot = Some(id);
-        self.sync_interest(fd, false)?;
+        if let Err(err) = self.sync_interest(fd, false) {
+            // No operation was successfully posted. Undo the table slot
+            // and recycle the slab entry; its caller may release the buffer
+            // as soon as we return this error.
+            if let Some(entry) = self.fds.get_mut(fd) {
+                let slot = if write_side { &mut entry.write_op } else { &mut entry.read_op };
+                *slot = None;
+                if entry.interest() == 0 && !entry.registered {
+                    self.fds.remove(fd);
+                }
+            }
+            self.slab.complete(id);
+            self.release_with_payload(id);
+            return Err(err);
+        }
         Ok(id)
+    }
+
+    /// A completed or cancelled sendto owns a copied payload. Do not
+    /// leave it on a free slot until another operation reuses the slot.
+    /// Called on datagram completion and the cold cancellation paths.
+    fn release_with_payload(&mut self, id: OpId) {
+        if let Some(slot) = self.slab.get_mut(id) {
+            if matches!(&slot.data.pending, Pending::SendTo { .. }) {
+                slot.data.pending = Pending::Accept;
+            }
+        }
+        self.slab.release(id);
     }
 
     /// Attempt the syscall for a parked op. Returns Some(completion data)
@@ -629,6 +659,7 @@ impl EpollBackend {
             match kind {
                 // Slot lives until take_accept_socket / take_recv_from_addr.
                 Some(OpKind::Accept | OpKind::RecvFrom) if os_error == 0 => {}
+                Some(OpKind::SendTo) => self.release_with_payload(id),
                 _ => self.slab.release(id),
             }
             out.push(Completion::Io { op: id, bytes, os_error });
@@ -639,9 +670,6 @@ impl EpollBackend {
 
 impl Drop for EpollBackend {
     fn drop(&mut self) {
-        unsafe {
-            libc::close(self.wake.eventfd);
-        }
         self.release_poller();
     }
 }
@@ -852,7 +880,7 @@ impl IoBackend for EpollBackend {
         match self.attempt(id) {
             Some((bytes, err)) => {
                 self.slab.complete(id);
-                self.slab.release(id);
+                self.release_with_payload(id);
                 self.inline_completions.push(Completion::Io { op: id, bytes, os_error: err });
                 Ok(id)
             }
@@ -918,7 +946,7 @@ impl IoBackend for EpollBackend {
             unsafe { libc::close(accepted) };
         }
         self.slab.complete(op);
-        self.slab.release(op);
+        self.release_with_payload(op);
         self.inline_completions.push(Completion::Io { op, bytes: 0, os_error: libc::ECANCELED as u32 });
         Ok(())
     }
@@ -978,7 +1006,7 @@ impl IoBackend for EpollBackend {
             for id in [entry.read_op, entry.write_op].into_iter().flatten() {
                 self.slab.mark_cancelled(id);
                 self.slab.complete(id);
-                self.slab.release(id);
+                self.release_with_payload(id);
                 self.inline_completions.push(Completion::Io {
                     op: id,
                     bytes: 0,
@@ -1075,9 +1103,9 @@ impl IoBackend for EpollBackend {
         for i in 0..n {
             let ev = self.events[i];
             let fd = ev.u64 as RawFd;
-            if fd == self.wake.eventfd {
+            if fd == self.wake.eventfd.as_raw_fd() {
                 let mut buf: u64 = 0;
-                unsafe { libc::read(self.wake.eventfd, (&mut buf as *mut u64).cast(), 8) };
+                unsafe { libc::read(self.wake.eventfd.as_raw_fd(), (&mut buf as *mut u64).cast(), 8) };
                 self.wake.armed.store(false, Ordering::Release);
                 out.push(Completion::Wakeup);
                 continue;
@@ -1166,6 +1194,15 @@ mod tests {
         let out = drain(&mut b, Duration::from_secs(1));
         assert_eq!(out, vec![Completion::Wakeup]);
         assert!(drain(&mut b, Duration::ZERO).is_empty());
+    }
+
+    #[test]
+    fn wake_descriptor_lives_with_shared_waker() {
+        let b = EpollBackend::new().unwrap();
+        let wake = b.wake.clone();
+        drop(b);
+        // The last shared owner, not the backend, closes the descriptor.
+        assert!(unsafe { libc::fcntl(wake.eventfd.as_raw_fd(), libc::F_GETFD) } >= 0);
     }
 
     #[test]

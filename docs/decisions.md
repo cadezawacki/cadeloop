@@ -857,10 +857,13 @@ Result: 111k messages/s at 1 KiB (+47%, and 35% ahead of uvloop), 37k at
 16 KiB (+22%; uvloop is still ahead there, where what is left is the
 MemoryBIO's own copying and the allocator, see the profile in the commit).
 
-It ships off by default (`Loop(native_tls=True)`, `Config.native_tls`,
-`CADELOOP_NATIVE_TLS=1`). sslproto has years of production behind it and
-this has none; the tests say they agree, and a release as an option is how
-that gets confirmed before it becomes what everyone runs.
+It shipped off by default at first: sslproto has years of production
+behind it and this had none. **It is now the default**
+(`Loop(native_tls=False)`, `Config(native_tls=False)` or
+`CADELOOP_NATIVE_TLS=0` select sslproto). It passes everything sslproto
+passes here, on every supported interpreter, and the ways it differs are
+the fixes above. CI runs the whole suite and CPython's TLS suites on both
+paths, so the fallback is held to the same tests as the default.
 
 ## ADR-39: Request headers: fewer allocations in the parser, and no object cache
 A request with a browser's header set costs twice what a bare one does:
@@ -1481,3 +1484,145 @@ of an iteration. Run with every read re-posted at translation on Linux
 (a temporary switch, not in the tree), 60 of 60 streams arrived intact
 and the transport, TLS, parity, generated-scenario and stress suites
 passed.
+
+## ADR-51: rustls terminates HTTPS when cadeloop loads the certificate
+
+`serve()` accepted TLS only as an `ssl.SSLContext`, so HTTPS was always
+OpenSSL through Python's `ssl` module: an `SSLObject` over two
+`MemoryBIO`s, each record a round trip through the interpreter outside
+the state cell. Profiled on handshake-heavy load, two thirds of the
+server's CPU was inside OpenSSL; granian, on rustls, served 1.6× the
+requests.
+
+rustls cannot stand behind an `SSLContext`: a context's certificate and
+key cannot be read back out of it, and asyncio's `ssl=` contract hands
+applications OpenSSL objects and exceptions. So the split is by who loads
+the certificate:
+
+- `serve(ssl_certfile=..., ssl_keyfile=...)` (uvicorn's names, also
+  `ssl_ca_certs` and `ssl_cert_reqs` for client certificates): cadeloop
+  builds a rustls `ServerConfig` (ring provider, TLS 1.2/1.3, ALPN
+  `http/1.1` only, stateless TLS 1.3 tickets). Each connection is a
+  `rustls::ServerConnection` driven from Rust inside the state cell:
+  ciphertext in, plaintext out, responses encrypted where they are
+  queued. No Python call per record.
+- `tls_backend="openssl"` builds an `SSLContext` from the same files
+  instead (needed for an encrypted key: rustls does not decrypt keys).
+- `serve(ssl=SSLContext)`, and every TLS connection the loop makes or
+  accepts for application code, stay OpenSSL's.
+
+Cert files also cross a spawn boundary where a context cannot, so HTTPS
+now works with `workers > 1` on Windows: each worker loads the files.
+
+A client's `close_notify` is handled as a plaintext EOF is, by both TLS
+paths: after the plaintext that preceded it is delivered, an idle
+connection closes (answering with our own alert), and one with a request
+in flight writes its response first. Both used to close at once, so a
+client that half-closed its session after a request got only the alert.
+
+rustls is a default cargo feature of the extension. `--no-default-features`
+drops it (ring compiles C, which a cross-check host may lack), and
+`_core.HAS_RUSTLS` tells the server to fall back to OpenSSL.
+
+Measured on the Linux VM, one server process, a 13-byte response, the Go
+load generator over TLS 1.3:
+
+| | OpenSSL | rustls |
+|---|---:|---:|
+| ECDSA P-256, 64 keep-alive connections | 76.3 K req/s | 116.5 K req/s |
+| ECDSA P-256, new connection per request | 2.83 K req/s | 4.28 K req/s |
+| RSA 2048, 64 keep-alive connections | 83.3 K req/s | 109.0 K req/s |
+| RSA 2048, new connection per request | 1.37 K req/s | 1.30 K req/s |
+
+With RSA the handshake is the private-key operation, about equal in both
+libraries; everywhere else the gain is what used to be spent in the
+interpreter around each record.
+
+## ADR-52: Pipes on Windows are waited on with zero-byte reads
+
+`add_reader()` on Windows took sockets only: the watches are
+`IOCTL_AFD_POLL` requests (ADR-30), and AFD is the Winsock driver. That
+was never IOCP's limit; Windows has no readiness API for pipes at all
+(`select`, `WSAPoll` and AFD all stop at sockets), which is why asyncio's
+Proactor loop has no `add_reader` and its Selector loop, like libuv's
+`uv_poll`, takes sockets only. `connect_read_pipe()` and
+`connect_write_pipe()` worked only for overlapped pipes: a handle opened
+without FILE_FLAG_OVERLAPPED (`os.pipe()`, `subprocess` pipes, a
+redirected stdin) cannot be bound to a completion port, and the call
+failed with ERROR_INVALID_PARAMETER. A file object's `fileno()`, a C
+runtime descriptor, was also taken for a HANDLE.
+
+What a pipe offers is the zero-byte read: it waits until the pipe has data
+or its writer is gone, and consumes nothing (libuv reads pipes this way).
+A pipe watch keeps one outstanding:
+
+- An overlapped handle: an overlapped zero-byte `ReadFile` whose event a
+  wait completion packet ties to the loop's port (the mechanism the
+  high-resolution park timer uses). Its completion is an ordinary
+  dequeue; no thread.
+- A synchronous handle: the read blocks whatever it is given, so a worker
+  thread per watch makes it and posts a packet when it returns. Removing
+  the watch interrupts it with `CancelSynchronousIo`.
+- A PIPE_NOWAIT pipe (`os.set_blocking(fd, False)`) cannot wait at all:
+  its worker polls, 1 ms after an empty poll, doubling to 16 ms.
+
+The watched handle is never bound to the port, for ADR-30's reason, and
+every read carries an event with its low bit set, which keeps it off any
+port the handle already belongs to. Each watch reads through a duplicate
+of the handle: closing the last handle to a synchronous file object waits
+for any read in progress on it, and the worker's read lasts until data
+arrives, so without the duplicate `os.close()` on a watched pipe hung.
+
+Watches are level-triggered like the socket ones: re-armed after the
+iteration that reported them. `add_writer()` on a pipe raises
+NotImplementedError: Windows has no signal for a pipe with room to write
+(the quota `NtQueryInformationFile` reports is known to miscount, which
+is what made Cygwin's `select()` on pipes unreliable), and polling it
+would be a guess.
+
+A number is resolved socket first (`SIO_BASE_HANDLE`), then as a C
+runtime descriptor (`msvcrt.get_osfhandle`), then as a raw HANDLE;
+`multiprocessing` and `asyncio.windows_utils` pipe objects, whose
+`fileno()` is the HANDLE, skip the descriptor step. `GetFileType` calls
+sockets pipes, so the pipe path checks for a socket itself: a zero-byte
+read of a datagram socket would consume a datagram.
+
+`connect_read_pipe()` on a synchronous pipe is driven by a pipe watch:
+when it fires, `PeekNamedPipe` says how much is there and the read asks
+for no more, so it returns at once. `connect_write_pipe()` on one hands
+its buffer to a writer thread, since a write blocks until the reader has
+made room; `abort()` cancels a write nobody is reading. Overlapped pipes
+keep the completion-port transports.
+
+Where a watch meets a closed or unreadable pipe it behaves as epoll would:
+
+- The caller closing what it watches ends the watch, unreported. The
+  duplicate would otherwise keep the pipe open (its writer never seeing a
+  broken pipe) and an end of file readable for ever. Checked before each
+  report and re-arm with `CompareObjectHandles`, which reads the handle
+  table only (Windows 10 1607+; resolved at run time).
+- A read that can never succeed -- a pipe's write end -- is reported once,
+  so the callback's own read raises, and never waited on again. A worker
+  that stops for any reason but removal says so the same way.
+
+A synchronous pipe's file object serializes every call on it, so while a
+watch's read is pending, a query of the handle -- `GetFileType`, the mode
+check, a second watch's probes, `os.fstat()` -- waits for data. A second
+watch on a synchronous pipe already watched (`connect_read_pipe(stdin)`,
+then `add_reader(0)`) is refused with RuntimeError, found through
+`CompareObjectHandles` before anything asks the handle; `connect_*_pipe`
+takes such a pipe's mode from its watch. What cannot be helped: adding a
+watch on a pipe another thread is blocked reading waits for that read,
+and so does `os.fstat()` of a watched synchronous pipe.
+
+The fallback to pipes is opt-in: `add_reader`/`add_writer` and the pipe
+transports pass a handle; `sock_*` and the private watch methods pass
+none, so a closed socket's number reissued to a pipe still fails as a
+socket. Transport watches are keyed with a bit no descriptor or HANDLE
+has. The synchronous write transport's thread holds only a weak reference
+to it, so one dropped unclosed is collected and its pipe closed.
+
+Tested on Windows CPython 3.12 under Wine 10, which has no wait completion
+packets: there the overlapped path falls back to the worker thread, as it
+would on any system without them. `CADELOOP_PIPE_WATCH_THREADS=1` forces
+that fallback, so the tests run both paths where packets exist.

@@ -27,22 +27,74 @@ path already gets from ``asyncio.unix_events``).
 
 from __future__ import annotations
 
+import queue
 import threading
+import time
 import warnings
+import weakref
 from asyncio import base_subprocess, futures, protocols, transports
 from asyncio.log import logger
 
-__all__ = ["ReadPipeTransport", "WritePipeTransport", "SubprocessTransport"]
+__all__ = [
+    "ReadPipeTransport",
+    "SyncReadPipeTransport",
+    "SyncWritePipeTransport",
+    "WritePipeTransport",
+    "SubprocessTransport",
+    "read_pipe_transport",
+    "write_pipe_transport",
+]
+
+
+def _resolve(loop, pipe):
+    """The HANDLE behind a pipe object given to connect_*_pipe, and whether
+    it was opened without FILE_FLAG_OVERLAPPED.
+
+    ``fileno()`` is a C runtime descriptor for most objects (``open()``,
+    ``os.fdopen()``, ``sys.stdin``, ``subprocess.Popen.stdout``) and the
+    HANDLE itself only for the pipe types made for asyncio and
+    multiprocessing; it used to be taken as a HANDLE regardless.
+    """
+    from .tcp import _fileno, _pipe_handle
+
+    handle = _pipe_handle(pipe, _fileno(pipe))
+    try:
+        synchronous = loop._core.pipe_is_synchronous(handle)
+    except (OSError, NotImplementedError):
+        synchronous = False  # not something to classify: the overlapped path, as before
+    return handle, synchronous
+
+
+def read_pipe_transport(loop, pipe, protocol, waiter):
+    """connect_read_pipe's transport. An overlapped pipe is read through the
+    completion port; a synchronous one, which no completion port accepts and
+    whose reads block, by readiness (ADR-52)."""
+    handle, synchronous = _resolve(loop, pipe)
+    cls = SyncReadPipeTransport if synchronous else ReadPipeTransport
+    return cls(loop, pipe, protocol, waiter, fileno=handle)
+
+
+def write_pipe_transport(loop, pipe, protocol, waiter):
+    """connect_write_pipe's transport: the completion port for an overlapped
+    pipe, a writer thread for a synchronous one (which no completion port
+    accepts)."""
+    handle, synchronous = _resolve(loop, pipe)
+    cls = SyncWritePipeTransport if synchronous else WritePipeTransport
+    return cls(loop, pipe, protocol, waiter, fileno=handle)
 
 
 class _PipeTransportBase(transports._FlowControlMixin, transports.BaseTransport):
     """Shared state/close machinery for both pipe directions."""
 
-    def __init__(self, loop, handle, protocol, waiter=None, extra=None):
+    # Bind the handle to the loop's completion port (the overlapped paths).
+    _register = True
+
+    def __init__(self, loop, handle, protocol, waiter=None, extra=None, fileno=None):
         super().__init__(extra, loop)
         self._extra["pipe"] = handle
         self._handle = handle
-        self._fileno = handle.fileno()
+        # The HANDLE to drive, when the object's own fileno() is not it.
+        self._fileno = handle.fileno() if fileno is None else fileno
         self.set_protocol(protocol)
         self._buffer = None
         self._read_fut = None
@@ -55,7 +107,8 @@ class _PipeTransportBase(transports._FlowControlMixin, transports.BaseTransport)
         self._eof_written = False
         self._empty_waiter = None
         self._core = loop._core
-        self._core.pipe_register(self._fileno)
+        if self._register:
+            self._core.pipe_register(self._fileno)
         self._loop.call_soon(self._protocol.connection_made, self)
         if waiter is not None:
             self._loop.call_soon(futures._set_result_unless_cancelled, waiter, None)
@@ -145,12 +198,12 @@ class _PipeTransportBase(transports._FlowControlMixin, transports.BaseTransport)
 class ReadPipeTransport(_PipeTransportBase, transports.ReadTransport):
     """Overlapped ReadFile, re-posted after each completion (R-051)."""
 
-    def __init__(self, loop, handle, protocol, waiter=None, extra=None, buffer_size=65536):
+    def __init__(self, loop, handle, protocol, waiter=None, extra=None, buffer_size=65536, fileno=None):
         self._paused = True
         self._pending_data_length = -1
         self._pending_data = b""
         self._buffer_size = buffer_size
-        super().__init__(loop, handle, protocol, waiter, extra)
+        super().__init__(loop, handle, protocol, waiter, extra, fileno=fileno)
         self._loop.call_soon(self._loop_reading)
         self._paused = False
 
@@ -249,6 +302,110 @@ class ReadPipeTransport(_PipeTransportBase, transports.ReadTransport):
         finally:
             if length > -1:
                 self._data_received(data, length)
+
+
+# Readiness watches a transport keeps for itself are keyed apart from any
+# number an application watches: a HANDLE and a C runtime descriptor are
+# both small integers, and sharing a key would let one replace the other's
+# callback. No descriptor, socket or HANDLE has this bit set.
+_TRANSPORT_WATCH = 1 << 62
+
+
+class SyncReadPipeTransport(_PipeTransportBase, transports.ReadTransport):
+    """A pipe opened without FILE_FLAG_OVERLAPPED -- ``os.pipe()``,
+    ``subprocess`` pipes, a redirected stdin -- read by readiness (ADR-52).
+
+    Its ReadFile blocks the calling thread whatever OVERLAPPED it is given,
+    so it is never posted from the loop. A pipe watch says when the pipe has
+    data or its writer is gone; PeekNamedPipe then says how much is there,
+    and the read asks for no more, so it returns at once. Pausing removes
+    the watch (its worker's read is cancelled); nothing else touches the
+    handle between reads.
+    """
+
+    _register = False
+
+    def __init__(self, loop, handle, protocol, waiter=None, extra=None, buffer_size=65536, fileno=None):
+        self._paused = False
+        self._watched = False
+        self._buffer_size = buffer_size
+        super().__init__(loop, handle, protocol, waiter, extra, fileno=fileno)
+        # After connection_made, which the base scheduled first.
+        self._loop.call_soon(self._watch)
+
+    def is_reading(self):
+        return not self._paused and not self._closing
+
+    def pause_reading(self):
+        if self._closing or self._paused:
+            return
+        self._paused = True
+        self._unwatch()
+
+    def resume_reading(self):
+        if self._closing or not self._paused:
+            return
+        self._paused = False
+        self._watch()
+
+    def _watch(self):
+        if self._watched or self._paused or self._closing:
+            return
+        self._core.add_reader(_TRANSPORT_WATCH | self._fileno, self._read_ready, pipe_handle=self._fileno)
+        self._watched = True
+
+    def _unwatch(self):
+        if not self._watched:
+            return
+        self._watched = False
+        try:
+            self._core.remove_reader(_TRANSPORT_WATCH | self._fileno)
+        except (OSError, RuntimeError):
+            pass
+
+    def close(self):
+        self._unwatch()
+        super().close()
+
+    def _force_close(self, exc):
+        self._unwatch()
+        super()._force_close(exc)
+
+    def _read_ready(self):
+        import _winapi
+
+        try:
+            available = _winapi.PeekNamedPipe(self._fileno)[0]
+            if not available:
+                # A zero-length message, consumed by the watch's own read:
+                # nothing to deliver, and the watch waits again.
+                return
+            data, _err = _winapi.ReadFile(self._fileno, min(available, self._buffer_size))
+        except BrokenPipeError:
+            data = b""  # the writer is gone and the pipe is drained: EOF
+        except OSError as exc:
+            self._fatal_error(exc, "Fatal read error on pipe transport")
+            return
+        if data:
+            self._deliver(data)
+            return
+        # As _UnixReadPipeTransport: EOF ends the transport whatever
+        # eof_received() answers.
+        self._closing = True
+        self._unwatch()
+        self._loop.call_soon(self._protocol.eof_received)
+        self._loop.call_soon(self._call_connection_lost, None)
+
+    def _deliver(self, data):
+        try:
+            if isinstance(self._protocol, protocols.BufferedProtocol):
+                protocols._feed_data_to_buffered_proto(self._protocol, data)
+            else:
+                self._protocol.data_received(data)
+        except (SystemExit, KeyboardInterrupt):
+            raise
+        except BaseException as exc:
+            self._fatal_error(exc, "Fatal error: protocol.data_received() call failed.")
 
 
 class _BaseWritePipeTransport(_PipeTransportBase, transports.WriteTransport):
@@ -364,6 +521,210 @@ class WritePipeTransport(_BaseWritePipeTransport):
             self._force_close(exc or BrokenPipeError())
         else:
             self.close()
+
+
+class _PipeWriter:
+    """What a SyncWritePipeTransport shares with its writer thread -- never
+    the transport itself. A thread holding the transport kept an abandoned
+    one alive for good, and with it the pipe: a child reading the other end
+    never saw EOF, and a ``proc.wait()`` behind it never returned."""
+
+    # WriteFile takes a DWORD count.
+    CHUNK = 1 << 30
+
+    def __init__(self, handle, core):
+        self.handle = handle
+        self.core = core
+        self.jobs = queue.SimpleQueue()
+        self.lock = threading.Lock()
+        self.in_write = False
+        self.abandoned = False
+        self.thread_id = None
+        self.alive = True
+        self.orphan = None  # a pipe the thread closes when it ends
+
+    def stop(self):
+        """Stop the thread, cancelling a write in progress (a reader that is
+        not draining it would otherwise hold it for good). True once the
+        thread is out of WriteFile; a second call does not wait again."""
+        if self.abandoned:
+            return not self.in_write
+        self.abandoned = True
+        self.jobs.put(None)
+        deadline = time.monotonic() + 1.0
+        while self.in_write and time.monotonic() < deadline:
+            if self.thread_id is not None:
+                try:
+                    self.core.cancel_thread_io(self.thread_id)
+                except (OSError, RuntimeError):
+                    break
+            # Lets the writer reach (or leave) its WriteFile.
+            time.sleep(0.001)
+        return not self.in_write
+
+    def release(self, pipe):
+        """Close ``pipe`` -- now, or when the thread ends if a write that
+        would not cancel is still in WriteFile: closing a synchronous
+        handle waits for the I/O in progress on it."""
+        if pipe is None:
+            return
+        with self.lock:
+            if self.alive and self.in_write:
+                self.orphan = pipe
+                return
+        pipe.close()
+
+    def run(self, transport_ref):
+        import _winapi
+
+        self.thread_id = threading.get_native_id()
+        try:
+            while (job := self.jobs.get()) is not None:
+                view = memoryview(job)
+                exc = None
+                try:
+                    while view and not self.abandoned:
+                        self.in_write = True
+                        try:
+                            if self.abandoned:
+                                break
+                            n, _err = _winapi.WriteFile(self.handle, view[: self.CHUNK])
+                        finally:
+                            self.in_write = False
+                        if not n:
+                            time.sleep(0.001)  # a PIPE_NOWAIT pipe with no room yet
+                        view = view[n:]
+                except OSError as e:
+                    exc = e
+                if self.abandoned:
+                    continue
+                transport = transport_ref()
+                if transport is None:
+                    break  # collected: its __del__ released the pipe
+                try:
+                    transport._loop.call_soon_threadsafe(transport._written, exc)
+                except RuntimeError:
+                    break  # the loop is closed
+                finally:
+                    transport = None
+        finally:
+            with self.lock:
+                self.alive = False
+                orphan, self.orphan = self.orphan, None
+            if orphan is not None:
+                orphan.close()
+
+
+class SyncWritePipeTransport(_PipeTransportBase, transports.WriteTransport):
+    """A pipe opened without FILE_FLAG_OVERLAPPED, written from a thread of
+    its own (ADR-52).
+
+    Its WriteFile blocks the calling thread until the reader has made room
+    for all of it, and Windows has no signal for that room, so the loop never
+    issues one: a writer thread takes what the loop has buffered, writes it,
+    and reports back. Flow control counts what is buffered plus what is being
+    written. ``abort()`` cancels a write the reader is not draining
+    (CancelSynchronousIo) rather than wait on it. The reader going away shows
+    at the next write, as BrokenPipeError: Windows cannot say so sooner for
+    a write-only handle. The thread holds no reference to the transport, so
+    one dropped unclosed is still collected, and its pipe closed.
+    """
+
+    _register = False
+
+    def __init__(self, loop, handle, protocol, waiter=None, extra=None, fileno=None):
+        super().__init__(loop, handle, protocol, waiter, extra, fileno=fileno)
+        self._pending = bytearray()  # buffered here, not yet handed over
+        self._in_flight = 0  # bytes the writer thread is writing
+        self._writer = _PipeWriter(self._fileno, self._core)
+        threading.Thread(
+            target=self._writer.run, args=(weakref.ref(self),), name="cadeloop-pipe-writer", daemon=True
+        ).start()
+
+    def __del__(self, _warn=warnings.warn):
+        if getattr(self, "_handle", None) is None:
+            return
+        _warn(f"unclosed transport {self!r}", ResourceWarning, source=self)
+        writer = getattr(self, "_writer", None)
+        pipe, self._handle = self._handle, None
+        if writer is None:
+            pipe.close()
+            return
+        writer.stop()
+        writer.release(pipe)
+
+    def get_write_buffer_size(self):
+        return len(self._pending) + self._in_flight
+
+    def write(self, data):
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise TypeError(f"data argument must be a bytes-like object, not {type(data).__name__}")
+        if self._eof_written:
+            raise RuntimeError("write_eof() already called")
+        if not data:
+            return
+        if self._conn_lost or self._closing:
+            self._conn_lost += 1
+            return
+        self._pending += data
+        self._hand_over()
+        self._maybe_pause_protocol()
+
+    def _hand_over(self):
+        if self._in_flight or not self._pending:
+            return
+        job = bytes(self._pending)
+        self._pending.clear()
+        self._in_flight = len(job)
+        self._writer.jobs.put(job)
+
+    def _written(self, exc):
+        self._in_flight = 0
+        if self._writer.abandoned:
+            return
+        if exc is not None:
+            self._fatal_error(exc, "Fatal write error on pipe transport")
+            return
+        self._hand_over()
+        self._maybe_resume_protocol()
+        if self._closing and not self._in_flight:
+            self._loop.call_soon(self._call_connection_lost, None)
+
+    def can_write_eof(self):
+        return True
+
+    def write_eof(self):
+        self.close()
+
+    def close(self):
+        if self._closing:
+            return
+        self._closing = True
+        if not self._in_flight and not self._pending:
+            self._loop.call_soon(self._call_connection_lost, None)
+
+    def abort(self):
+        self._force_close(None)
+
+    def _force_close(self, exc):
+        if self._closing and self._called_connection_lost:
+            return
+        self._closing = True
+        self._conn_lost += 1
+        self._pending.clear()
+        self._writer.stop()
+        self._loop.call_soon(self._call_connection_lost, exc)
+
+    def _call_connection_lost(self, exc):
+        if self._called_connection_lost:
+            return
+        self._writer.stop()
+        # The base closes the handle it still holds; the writer decides when.
+        pipe, self._handle = self._handle, None
+        try:
+            super()._call_connection_lost(exc)
+        finally:
+            self._writer.release(pipe)
 
 
 def _deliver_exit(loop, pid, callback, returncode):

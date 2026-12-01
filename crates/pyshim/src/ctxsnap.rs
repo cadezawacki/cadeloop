@@ -419,6 +419,33 @@ impl Scratch {
         }
     }
 
+    /// Once a tick: let go of a kept context that holds variables. Kept,
+    /// it held their values -- whatever a request or task had set -- for
+    /// as long as the loop ran only callbacks with contexts of their own,
+    /// which can be indefinitely, where asyncio frees them as soon as the
+    /// callback that ran in them returns. An empty one holds nothing and
+    /// stays. Costs at most one `PyContext_Copy` (O(1)) in the next tick
+    /// that wants one.
+    ///
+    /// Called outside the state cell: freeing the values may run code,
+    /// and the slot is already empty while it does.
+    pub(crate) fn trim(&mut self) {
+        // Without the layout, only an empty context is ever kept (give_back).
+        if !layout_ok() {
+            return;
+        }
+        let Some(ctx) = &self.ctx else { return };
+        // SAFETY: a live context this scratch owns.
+        if unsafe { is_empty(ctx.as_ptr()) } {
+            return;
+        }
+        if let Some(ctx) = self.ctx.take() {
+            self.vars = std::ptr::null_mut();
+            // A plain decref, as dispatch drops everything it holds.
+            unsafe { ffi::Py_DECREF(ctx.into_ptr()) };
+        }
+    }
+
     /// Take back what `acquire` handed out, after the callback ran in it:
     /// kept for the next callback when that is unobservable, else released
     /// (with a plain decref, as dispatch releases everything it holds).

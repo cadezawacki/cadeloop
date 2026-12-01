@@ -33,6 +33,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"runtime"
@@ -924,10 +925,55 @@ func parsePhases(s string) ([]phase, time.Duration, error) {
 		if err != nil {
 			return nil, 0, err
 		}
+		if math.IsNaN(r) || math.IsInf(r, 0) || r < 0 {
+			return nil, 0, fmt.Errorf("phase %q: the rate must be a finite number >= 0", part)
+		}
+		if d <= 0 {
+			return nil, 0, fmt.Errorf("phase %q: the duration must be positive", part)
+		}
 		total += d
 		out = append(out, phase{rate: r, until: total})
 	}
 	return out, total, nil
+}
+
+// validate refuses settings that cannot describe a measurement. `-d 0`
+// made the rate +Inf, json.Marshal then failed, and an empty "RESULT "
+// line went out with exit status 0; the suite runner's parse of it
+// aborted the rest of that server's workloads. `-c 0` reported a valid-
+// looking rate of 0, and a negative count panicked in hold mode.
+func validate(c *Config) error {
+	finite := func(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
+	switch c.Mode {
+	case "http", "echo", "ws", "hold":
+	default:
+		return fmt.Errorf("-mode %q: want http, echo, ws or hold", c.Mode)
+	}
+	switch {
+	case c.Port < 1 || c.Port > 65535:
+		return fmt.Errorf("-port %d: want 1..65535", c.Port)
+	case c.Conns < 1:
+		return fmt.Errorf("-c %d: want at least one connection", c.Conns)
+	case c.Phases == "" && (!finite(c.DurationS) || c.DurationS <= 0):
+		return fmt.Errorf("-d %v: want a positive number of seconds", c.DurationS)
+	case !finite(c.WarmupS) || c.WarmupS < 0:
+		return fmt.Errorf("-warmup %v: want a number of seconds >= 0", c.WarmupS)
+	case !finite(c.TimeoutS) || c.TimeoutS <= 0:
+		return fmt.Errorf("-timeout %v: want a positive number of seconds", c.TimeoutS)
+	case !finite(c.Rate) || c.Rate < 0:
+		return fmt.Errorf("-rate %v: want a number >= 0", c.Rate)
+	case c.Pipeline < 1:
+		return fmt.Errorf("-pipeline %d: want at least 1", c.Pipeline)
+	case c.Window < 1:
+		return fmt.Errorf("-window %d: want at least 1", c.Window)
+	case c.Size < 1:
+		return fmt.Errorf("-size %d: want at least 1 byte", c.Size)
+	case c.Body < 0:
+		return fmt.Errorf("-body %d: want a number of bytes >= 0", c.Body)
+	case c.Procs < 0:
+		return fmt.Errorf("-procs %d: want 0 (default) or more", c.Procs)
+	}
+	return nil
 }
 
 func main() {
@@ -957,6 +1003,10 @@ func main() {
 	flag.BoolVar(&cfg.HoldRequest, "hold-request", false, "hold: one request per connection first")
 	flag.BoolVar(&verbose, "v", false, "print the first errors")
 	flag.Parse()
+	if err := validate(&cfg); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
 	verboseLeft.Store(5)
 	if cfg.Procs > 0 {
 		runtime.GOMAXPROCS(cfg.Procs)
@@ -1099,6 +1149,11 @@ func main() {
 		}
 		res["series"] = ts
 	}
-	out, _ := json.Marshal(res)
+	out, err := json.Marshal(res)
+	if err != nil {
+		// Never an empty RESULT line with a success status.
+		fmt.Fprintln(os.Stderr, "cannot encode the result:", err)
+		os.Exit(1)
+	}
 	fmt.Printf("RESULT %s\n", out)
 }

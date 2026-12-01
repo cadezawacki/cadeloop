@@ -252,8 +252,14 @@ impl<T: TimerPayload> Reactor<T> {
     pub fn prepare_tick(&mut self) {
         self.stats.ticks += 1;
         self.clock.invalidate();
-        self.absorb_cancellations();
+        // Drained first: a timer scheduled from another thread and
+        // cancelled before this tick is counted as a cancelled heap entry
+        // by `absorb_cancellations`. Absorbed first, it was counted while
+        // still in the queue -- a count that a compaction could reset
+        // before the entry arrived, leaving a cancelled entry nothing
+        // counted, kept until its deadline.
         self.drain_xthread();
+        self.absorb_cancellations();
         self.fire_expired_timers();
         self.snapshot_batch();
     }
@@ -467,8 +473,8 @@ impl<T: TimerPayload> Reactor<T> {
             // reading (taken lazily), absorb, drain and fire so this tick
             // dispatches them.
             self.clock.invalidate();
+            self.drain_xthread(); // then absorb: see prepare_tick
             self.absorb_cancellations();
-            self.drain_xthread();
             self.fire_expired_timers();
             self.snapshot_batch();
         }
@@ -872,5 +878,32 @@ mod tests {
             r.finish_poll();
         }
         assert_eq!(r.stats.spins, 64);
+    }
+}
+
+#[cfg(test)]
+mod xthread_cancel_accounting {
+    use super::*;
+    use crate::timer::testing::Tok;
+
+    /// A timer another thread scheduled while the loop was parked, and then
+    /// cancelled, is a cancelled heap entry once the tick has drained it:
+    /// counted as one. Absorbing the cancellation before the drain counted
+    /// it while it was still queued, and a compaction could reset that
+    /// count before the entry arrived.
+    #[test]
+    fn a_cross_thread_timer_cancelled_before_the_drain_is_counted() {
+        let mut r: Reactor<Tok<u32>> =
+            Reactor::new(ReactorConfig { spin_us: 0, ..Default::default() }).unwrap();
+        let (queue, _waker) = r.cross_thread_handles();
+        let cancels = r.timer_cancel_counter();
+        let token = Tok::new(1);
+        let _ = queue.push_timer(3_600_000_000_000, token.clone());
+        if token.cancel() {
+            cancels.fetch_add(1, Ordering::Relaxed);
+        }
+        r.prepare_tick();
+        let in_heap = r.timers.iter().filter(|t| t.is_cancelled()).count();
+        assert_eq!(in_heap, r.timers.tombstones_for_test());
     }
 }

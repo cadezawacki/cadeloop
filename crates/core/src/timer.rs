@@ -259,6 +259,12 @@ impl<T: TimerPayload> TimerHeap<T> {
         }
     }
 
+    /// The cancelled entries the heap believes it holds.
+    #[cfg(test)]
+    pub(crate) fn tombstones_for_test(&self) -> usize {
+        self.tombstones
+    }
+
     #[cfg(test)]
     fn is_valid_heap(&self) -> bool {
         (1..self.entries.len()).all(|i| !self.less(i, (i - 1) / ARITY))

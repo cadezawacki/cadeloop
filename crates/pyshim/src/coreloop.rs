@@ -47,7 +47,14 @@ use crate::handles::{run_handle, CallArgs, DispatchOutcome, Handle, HandleRef, T
 use crate::net::{self, NetEvent, NetState, Transport};
 use crate::taskfast;
 
+/// How long a dropped loop waits for the kernel to give back what it was
+/// still doing (`LoopState::drop`).
+const DROP_QUIESCE_BUDGET: Duration = Duration::from_secs(1);
+
 pub(crate) struct LoopState {
+    // `reactor` (and with it the backend) is declared, so dropped, before
+    // `net`, whose buffers the backend's operations point into; `drop`
+    // below settles those operations before either goes.
     pub reactor: Reactor<HandleRef>,
     pub net: NetState,
     /// Scratch for per-tick completion copies (reused, no per-tick alloc).
@@ -61,6 +68,23 @@ impl Drop for LoopState {
     /// the cancel counter this drop frees -- and release their references,
     /// so none of them is left holding a cycle (handles.rs module docs).
     fn drop(&mut self) {
+        // A cancelled operation is the kernel's until its completion is
+        // reaped (R-073), and the memory it reads or writes is this state's:
+        // the receive pool, write queues, reap guards, pipe buffers. The
+        // backend reaps what it can as it drops, and on IOCP keeps its own
+        // op slab when the budget runs out -- but these were freed all the
+        // same, right after it. Settled here first; if anything is still in
+        // flight, its memory is kept for good as well, as the slab is.
+        // (Epoll's operations end synchronously: nothing to wait for.)
+        let left = self.reactor.backend_mut().quiesce(DROP_QUIESCE_BUDGET);
+        if left > 0 {
+            std::mem::forget(std::mem::take(&mut self.net.buffers));
+            std::mem::forget(std::mem::take(&mut self.net.reap_guards));
+            std::mem::forget(std::mem::take(&mut self.net.closed_pipe_ops));
+            std::mem::forget(std::mem::take(&mut self.net.ops));
+            std::mem::forget(std::mem::take(&mut self.net.transports));
+            std::mem::forget(std::mem::take(&mut self.net.datagrams));
+        }
         let mut pending: Vec<HandleRef> = self.reactor.clear_pending();
         pending.extend(std::mem::take(&mut self.net.ready_scratch).into_iter().map(HandleRef));
         pending.extend(self.net.readers.drain().map(|(_, h)| HandleRef(h)));
@@ -76,6 +100,27 @@ impl Drop for LoopState {
             }
             drop(pending);
         });
+    }
+}
+
+/// What a native access log did, reported when it is closed.
+struct AccessLogSummary {
+    finished: bool,
+    records: u64,
+    dropped: u64,
+    write_failed_records: u64,
+    reopen_failures: u64,
+}
+
+impl AccessLogSummary {
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("finished", self.finished)?;
+        d.set_item("records", self.records)?;
+        d.set_item("dropped", self.dropped)?;
+        d.set_item("write_failed_records", self.write_failed_records)?;
+        d.set_item("reopen_failures", self.reopen_failures)?;
+        Ok(d)
     }
 }
 
@@ -234,13 +279,26 @@ impl CoreLoop {
     /// gets a moment to write what it was handed (GIL released -- it may
     /// be waiting on a disk), and the log's Python references are dropped
     /// here, attached.
-    fn retire_access_log(&self, py: Python<'_>, old: Option<Box<crate::accesslog::AccessLog>>) {
-        if let Some(mut log) = old {
-            py.detach(|| {
-                log.finish();
-            });
-            drop(log);
-        }
+    /// Stop the writer (GIL released while it drains) and drop the log
+    /// outside the state cell. Returns what it did in all: the totals are
+    /// gone from `stats()` with it, and a writer that did not finish, or
+    /// records lost at the very end, would otherwise go unsaid.
+    fn retire_access_log(
+        &self,
+        py: Python<'_>,
+        old: Option<Box<crate::accesslog::AccessLog>>,
+    ) -> Option<AccessLogSummary> {
+        let mut log = old?;
+        let finished = py.detach(|| log.finish());
+        let summary = AccessLogSummary {
+            finished,
+            records: log.total_records,
+            dropped: log.total_dropped(),
+            write_failed_records: log.write_failed_records(),
+            reopen_failures: log.reopen_failures(),
+        };
+        drop(log);
+        Some(summary)
     }
 
     /// `listener_close`, carried out on this thread.
@@ -604,8 +662,10 @@ impl CoreLoop {
         if timers > 0 {
             self.run_timers(py, batch, timers, scratch)?;
         }
-        // Let the shared context snapshot go once nothing pending uses it.
+        // Let the shared context snapshot go once nothing pending uses it,
+        // and the scratch context the snapshot's callbacks ran in with it.
         self.snaps.trim(py);
+        scratch.trim();
         if had_events {
             self.flush_corked(py, events)?;
             self.drain_graveyards(py)?;
@@ -739,6 +799,57 @@ impl CoreLoop {
 /// "am I attached?" probe (a `__tls_get_addr` call in a cdylib) buys
 /// nothing here.
 #[inline]
+/// `set_watch`, and on Windows, for a number that is not a socket, a pipe
+/// watch through `pipe_handle` -- the HANDLE the caller resolved the number
+/// to (ADR-52). Without one, as on the loop's own socket paths (`sock_*`),
+/// only a socket will do: a closed socket's number, reissued to some pipe,
+/// must fail as it always has rather than start watching that pipe.
+fn start_watch(
+    backend: &mut (dyn cadeloop_core::backend::IoBackend + Send),
+    sock: RawSocket,
+    pipe_handle: Option<u64>,
+    readable: bool,
+    writable: bool,
+) -> std::io::Result<()> {
+    let res = backend.set_watch(sock, readable, writable);
+    #[cfg(windows)]
+    if let Err(e) = &res {
+        // What asking a non-socket for its base handle answers: WSAENOTSOCK,
+        // or WSAEOPNOTSUPP where the request reaches the handle's own driver
+        // (Wine; some layered providers). The pipe path checks for itself
+        // that it was given no socket.
+        const WSAENOTSOCK: i32 = 10038;
+        const WSAEOPNOTSUPP: i32 = 10045;
+        if let (Some(handle), Some(WSAENOTSOCK | WSAEOPNOTSUPP)) = (pipe_handle, e.raw_os_error()) {
+            return match backend.set_pipe_watch(sock, handle as RawSocket, readable, writable) {
+                // Not a pipe either: the socket path's own answer.
+                Err(pe) if pe.raw_os_error() == Some(WSAENOTSOCK) => res,
+                other => other,
+            };
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = pipe_handle;
+    res
+}
+
+/// A watch the backend refused: what it cannot do is NotImplementedError,
+/// as asyncio's loops raise for unsupported operations; a pipe already
+/// watched is RuntimeError, as asyncio's guard for a descriptor a
+/// transport drives is; the rest as `net::io_error`.
+fn watch_error(e: std::io::Error) -> PyErr {
+    if e.raw_os_error().is_none() {
+        match e.kind() {
+            std::io::ErrorKind::Unsupported => {
+                return pyo3::exceptions::PyNotImplementedError::new_err(e.to_string())
+            }
+            std::io::ErrorKind::AlreadyExists => return PyRuntimeError::new_err(e.to_string()),
+            _ => {}
+        }
+    }
+    net::io_error(e)
+}
+
 fn release_batch(py: Python<'_>, batch: &mut VecDeque<HandleRef>) {
     for token in batch.drain(..) {
         release_token(py, token);
@@ -847,6 +958,11 @@ impl CoreLoop {
                 "invalid backend {backend:?}: expected 'auto', 'iocp', 'rio' or 'epoll'"
             ))
         })?;
+        // As set_write_buffer_limits() refuses for one transport: inverted
+        // marks make resume_writing() fire above the high mark.
+        if low_water > high_water {
+            return Err(PyValueError::new_err("low_water must be <= high_water"));
+        }
         // Align the loop clock with time.monotonic() where the raw platform
         // clock is not already the same one (core::time module docs).
         let clock_offset = if RAW_IS_PYTHON_MONOTONIC {
@@ -966,7 +1082,7 @@ impl CoreLoop {
         // R-122 "close with pending ops": tear down every live connection
         // and listener (cancels in-flight kernel ops), then drop all
         // pending work outside the cell.
-        let (handles, py_refs, net_events) = self.state.with(|st| {
+        let (handles, py_refs, net_events, access, access_sink) = self.state.with(|st| {
             let tids: Vec<u64> = st.net.transports.keys().copied().collect();
             for tid in tids {
                 net::teardown(&mut st.net, st.reactor.backend_mut(), tid, None);
@@ -1039,7 +1155,13 @@ impl CoreLoop {
             // &mut, and a finalizer reached by one of those decrefs can
             // re-enter the loop and alias the state. Move them out and drop
             // after leaving the cell, exactly as the tick path does.
-            (dropped, dropped_py, std::mem::take(&mut st.net.events))
+            (
+                dropped,
+                dropped_py,
+                std::mem::take(&mut st.net.events),
+                st.net.access.take(),
+                st.net.access_sink.take(),
+            )
         })?;
         for h in &handles {
             h.get().release(py);
@@ -1047,6 +1169,11 @@ impl CoreLoop {
         drop(handles);
         drop(py_refs);
         drop(net_events);
+        drop(access_sink);
+        // close() discards queued Python callbacks, including a tap; the
+        // native writer still owns a real resource and must be retired.
+        // serve() explicitly closes the access log first to flush the tap.
+        self.retire_access_log(py, access);
         self.drain_graveyards(py)?;
         Ok(())
     }
@@ -1481,9 +1608,10 @@ impl CoreLoop {
     /// receiving (peername, method, target_bytes, status, duration_ms).
     #[pyo3(signature = (sink=None))]
     fn set_access_log(&self, sink: Option<Bound<'_, PyAny>>) -> PyResult<()> {
-        self.with_net(|net, _| {
-            net.access_sink = sink.map(|s| s.unbind());
-        })
+        self.check_closed()?;
+        let old = self.with_net(|net, _| std::mem::replace(&mut net.access_sink, sink.map(Bound::unbind)))?;
+        drop(old);
+        Ok(())
     }
 
     /// R-140: start the native access log (`accesslog`). `path` is a file
@@ -1498,6 +1626,7 @@ impl CoreLoop {
         format: &str,
         tap: Option<Bound<'_, PyAny>>,
     ) -> PyResult<()> {
+        slf.get().check_closed()?;
         let format = crate::accesslog::Format::parse(format).ok_or_else(|| {
             PyValueError::new_err(format!("access log format must be 'text' or 'json', got {format:?}"))
         })?;
@@ -1522,11 +1651,12 @@ impl CoreLoop {
 
     /// Stop the native access log: deliver the tap's last batch, hand the
     /// writer what is left and wait (briefly) for it to be written.
-    fn close_access_log(&self, py: Python<'_>) -> PyResult<()> {
+    fn close_access_log<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
         let flushed = self._flush_access_tap(py);
         let old = self.with_net(|net, _| net.access.take())?;
-        self.retire_access_log(py, old);
-        flushed
+        let summary = self.retire_access_log(py, old);
+        flushed?;
+        summary.map(|s| s.to_dict(py)).transpose()
     }
 
     /// Deliver the tap's batch. Scheduled by the first finished request of
@@ -1768,7 +1898,16 @@ impl CoreLoop {
                     Err(e)
                 }
             }
-        })?;
+        });
+        // Refused (another thread, while the loop runs): the closure did
+        // not run, so the socket is neither registered nor anyone's.
+        let res = match res {
+            Ok(res) => res,
+            Err(e) => {
+                netsys::close(sock);
+                return Err(e);
+            }
+        };
         match res {
             Err(e) => {
                 netsys::close(sock);
@@ -1841,6 +1980,33 @@ impl CoreLoop {
     // transports (python/cadeloop/_winpipes.py) — pipes are not the hot
     // path, so there is no native-transport machinery here.
 
+    /// Is the pipe HANDLE synchronous (opened without FILE_FLAG_OVERLAPPED)?
+    /// No completion port takes such a pipe; `connect_read_pipe` and
+    /// `connect_write_pipe` drive it by readiness and a writer thread
+    /// instead (ADR-52). A pipe this loop already watches is answered from
+    /// the watch, without asking the handle.
+    fn pipe_is_synchronous(&self, handle: u64) -> PyResult<bool> {
+        self.check_closed()?;
+        self.with_net(|_, reactor| reactor.backend_mut().pipe_is_synchronous(handle as RawSocket))?
+            .map_err(watch_error)
+    }
+
+    /// Cancel the synchronous I/O the thread `thread_id` (a native id, as
+    /// `threading.get_native_id()` gives) is blocked in. True if there was
+    /// some. How a synchronous pipe's writer thread is stopped mid-write.
+    #[staticmethod]
+    fn cancel_thread_io(thread_id: u32) -> PyResult<bool> {
+        #[cfg(windows)]
+        {
+            cadeloop_core::backend::cancel_thread_io(thread_id).map_err(net::io_error)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = thread_id;
+            Err(pyo3::exceptions::PyNotImplementedError::new_err("Windows only"))
+        }
+    }
+
     /// Associate a pipe HANDLE with the backend's completion port.
     fn pipe_register(&self, handle: u64) -> PyResult<()> {
         self.check_closed()?;
@@ -1902,13 +2068,17 @@ impl CoreLoop {
 
     // ---- readiness watches (R-057) ---------------------------------------
 
-    #[pyo3(signature = (fd, callback, *args))]
+    /// `pipe_handle` (Windows): the HANDLE `fd` names as a C runtime
+    /// descriptor (`msvcrt.get_osfhandle`), for when `fd` turns out not to
+    /// be a socket; without it `fd` is tried as a raw HANDLE (ADR-52).
+    #[pyo3(signature = (fd, callback, *args, pipe_handle=None))]
     fn add_reader(
         &self,
         py: Python<'_>,
         fd: u64,
         callback: Bound<'_, PyAny>,
         args: Bound<'_, PyTuple>,
+        pipe_handle: Option<u64>,
     ) -> PyResult<Py<Handle>> {
         self.check_closed()?;
         let handle = self
@@ -1920,7 +2090,7 @@ impl CoreLoop {
         self.with_net(|net, reactor| -> std::io::Result<()> {
             let displaced = net.readers.insert(sock, token);
             let w = net.writers.contains_key(&sock);
-            if let Err(e) = reactor.backend_mut().set_watch(sock, true, w) {
+            if let Err(e) = start_watch(reactor.backend_mut(), sock, pipe_handle, true, w) {
                 // Undo the map change. Leaving it makes the loop claim a
                 // watcher the backend refused to register -- `remove_reader`
                 // returns True for an fd nothing is watching -- and silently
@@ -1940,7 +2110,7 @@ impl CoreLoop {
             }
             Ok(())
         })?
-        .map_err(net::io_error)?;
+        .map_err(watch_error)?;
         self.drain_graveyards(py)?;
         Ok(handle)
     }
@@ -1975,13 +2145,16 @@ impl CoreLoop {
         Ok(removed)
     }
 
-    #[pyo3(signature = (fd, callback, *args))]
+    /// `pipe_handle`: as for `add_reader`, so that a pipe is refused with a
+    /// reason rather than as a non-socket.
+    #[pyo3(signature = (fd, callback, *args, pipe_handle=None))]
     fn add_writer(
         &self,
         py: Python<'_>,
         fd: u64,
         callback: Bound<'_, PyAny>,
         args: Bound<'_, PyTuple>,
+        pipe_handle: Option<u64>,
     ) -> PyResult<Py<Handle>> {
         self.check_closed()?;
         let handle = self
@@ -1993,7 +2166,7 @@ impl CoreLoop {
         self.with_net(|net, reactor| -> std::io::Result<()> {
             let displaced = net.writers.insert(sock, token);
             let r = net.readers.contains_key(&sock);
-            if let Err(e) = reactor.backend_mut().set_watch(sock, r, true) {
+            if let Err(e) = start_watch(reactor.backend_mut(), sock, pipe_handle, r, true) {
                 // Same rollback as add_reader: see the note there.
                 let ours = match displaced {
                     Some(prev) => net.writers.insert(sock, prev),
@@ -2009,7 +2182,7 @@ impl CoreLoop {
             }
             Ok(())
         })?
-        .map_err(net::io_error)?;
+        .map_err(watch_error)?;
         self.drain_graveyards(py)?;
         Ok(handle)
     }
@@ -2115,6 +2288,13 @@ impl CoreLoop {
     /// loop -- `self.loop = loop; self.h = loop.call_later(...)` -- forms a
     /// cycle the collector could otherwise never see. Only while the state
     /// is quiescent (`peek_for_gc`); `__clear__` then breaks the cycle.
+    ///
+    /// That is over-reporting, and it has a price the paragraph above does
+    /// not cover: with the loop garbage, a callback that only a handle holds
+    /// counts as garbage too, even while user code still holds that handle
+    /// (a TimerHandle kept past the loop), and the collector may clear it.
+    /// Such a handle can never run -- its loop is gone -- so this is accepted
+    /// rather than tracking every handle, which `call_soon` would pay for.
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         for slot in [&self.owner, &self.error_hook, &self.net_error_hook, &self.slow_callback_hook] {
             if let Some(obj) = slot.get() {
@@ -2131,12 +2311,16 @@ impl CoreLoop {
             if let Some(access) = st.net.access.as_ref() {
                 access.visit_refs(&visit)?;
             }
+            if let Some(sink) = st.net.access_sink.as_ref() {
+                visit.call(sink)?;
+            }
             for h in st.reactor.pending_iter() {
                 h.get().visit_refs(&visit)?;
             }
             for h in st.net.readers.values().chain(st.net.writers.values()) {
                 h.get().visit_refs(&visit)?;
             }
+            net::visit_owned_refs(&st.net, &visit)?;
         }
         Ok(())
     }
@@ -2149,7 +2333,8 @@ impl CoreLoop {
             return;
         }
         self.snaps.clear(py);
-        if let Ok(access) = self.state.with(|st| st.net.access.take()) {
+        if let Ok((access, sink)) = self.state.with(|st| (st.net.access.take(), st.net.access_sink.take())) {
+            drop(sink);
             self.retire_access_log(py, access);
         }
         let Ok(handles) = self.state.with(|st| {
@@ -2245,11 +2430,15 @@ impl CoreLoop {
         d.set_item("timers_len", timers)?;
         // The native access log: requests recorded, and records lost to a
         // writer that fell behind or a tap that could not be called.
-        if let Some((records, dropped)) =
-            self.with_net(|net, _| net.access.as_ref().map(|a| (a.total_records, a.total_dropped())))?
-        {
+        if let Some((records, dropped, write_failed, reopen)) = self.with_net(|net, _| {
+            net.access
+                .as_ref()
+                .map(|a| (a.total_records, a.total_dropped(), a.write_failed_records(), a.reopen_failures()))
+        })? {
             d.set_item("access_log_records", records)?;
             d.set_item("access_log_dropped", dropped)?;
+            d.set_item("access_log_write_failed_records", write_failed)?;
+            d.set_item("access_log_reopen_failures", reopen)?;
         }
         d.set_item("connections", netstats.0)?;
         d.set_item("listeners", netstats.1)?;
@@ -2420,7 +2609,18 @@ impl CoreLoop {
                 }
             }
             Ok(lid)
-        })?;
+        });
+        let created = match created {
+            Ok(created) => created,
+            Err(e) => {
+                // Refused before the closure ran: a socket the caller does
+                // not own is still ours to close.
+                if owned {
+                    netsys::close(sock);
+                }
+                return Err(e);
+            }
+        };
         self.drain_graveyards(py)?;
         let lid = created.map_err(net::io_error)?;
         // Converted only now: an error above leaves the descriptor closed

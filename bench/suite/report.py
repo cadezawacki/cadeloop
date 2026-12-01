@@ -163,11 +163,30 @@ def aggregate(runs):
         r["config_pipeline_gt1"] = cfg.get("pipeline", 1) > 1
     groups = defaultdict(list)
     idle = defaultdict(list)
+    # Runs that produced nothing: a load generator that failed, a server
+    # that died before a workload, or one that never started. Grouping
+    # only the runs with a result made the survivors look like the whole
+    # cell -- two good reps of five were reported as "2 runs", and ranked.
+    failed = defaultdict(int)
+    attempted = set()
     for r in runs:
         if r.get("suite") == "idle":
             idle[(r["workload"], r["server"])].append(r)
         elif r.get("result"):
             groups[(r["suite"], r["workload"], r["server"])].append(r)
+            attempted.add((r["suite"], r["workload"], r["server"], r.get("rep")))
+        elif r.get("suite") and r.get("workload") and r.get("server"):
+            failed[(r["suite"], r["workload"], r["server"])] += 1
+            attempted.add((r["suite"], r["workload"], r["server"], r.get("rep")))
+    for r in runs:
+        # A server that never got as far as a workload: its error row
+        # names the workloads it was to run.
+        if r.get("error") and r.get("suite") and r.get("workloads") and not r.get("workload"):
+            for wl in r["workloads"]:
+                if (r["suite"], wl, r["server"], r.get("rep")) not in attempted:
+                    failed[(r["suite"], wl, r["server"])] += 1
+    for key in sorted(set(failed) - set(groups)):
+        print(f"WARNING: {'/'.join(key)}: every run failed ({failed[key]})", file=sys.stderr)
     out = []
     for (suite, wl, server), rs in groups.items():
         rates = [r["result"]["rate"] for r in rs]
@@ -203,9 +222,11 @@ def aggregate(runs):
         peaks = [r["server_mem_peak"]["private"] / 2**20 for r in rs if r.get("server_mem_peak")]
         out.append({
             "suite": suite, "workload": wl, "server": server, "reps": len(rs),
+            "failed_runs": failed.get((suite, wl, server), 0),
             "rate_median": statistics.median(rates), "rate_min": min(rates), "rate_max": max(rates),
             "rates": sorted(rates), "rate_ci_lo": lo, "rate_ci_hi": hi, "rate_ci_level": cover,
-            "rate_cv_pct": statistics.stdev(rates) / statistics.mean(rates) * 100 if len(rates) > 1 else None,
+            "rate_cv_pct": statistics.stdev(rates) / statistics.mean(rates) * 100
+            if len(rates) > 1 and statistics.mean(rates) > 0 else None,
             "p50_ci_us": _ci([r["result"]["latency_us"]["p50"] for r in rs]),
             "p99_ci_us": _ci([r["result"]["latency_us"]["p99"] for r in rs]),
             "p999_ci_us": _ci([r["result"]["latency_us"]["p999"] for r in rs]),
@@ -302,6 +323,8 @@ def table(rows, suite, workloads, servers):
                 notes.append(f"load generator at {r['client_util'] * 100:.0f}% of its CPU: a lower bound")
             if r.get("server_died"):
                 notes.append("server died")
+            if r.get("failed_runs"):
+                notes.append(f"{r['failed_runs']} more run(s) failed: not ranked")
             lines.append(
                 f"| {disp(r['server'])} | {k(r['rate_median'])} | {k(r['rate_ci_lo'])}–{k(r['rate_ci_hi'])} "
                 f"| {r['reps']} | {us(r['p50_us'])} | {us(r['p99_us'])} | {us(r['p999_us'])} "
@@ -629,7 +652,9 @@ def readme_specs(rows, idle, timers, sched, P):
     specs = {}
 
     def ok(r):
-        return r is not None and not r["error_total"] and not r["server_died"]
+        # A cell some of whose runs failed is ranked on its survivors only:
+        # not at all, then.
+        return r is not None and not r["error_total"] and not r["server_died"] and not r.get("failed_runs")
 
     def interval(r, key="rate"):
         """A cell's confidence interval, or None when one run made it."""

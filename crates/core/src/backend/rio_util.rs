@@ -144,6 +144,16 @@ impl StagingLedger {
     }
 }
 
+/// The completion-queue slots one socket's request queue reserves:
+/// `rq_recv + rq_send` (each at least 1), or None when that does not fit
+/// in a CQ of at most `cq_max`. Summed unchecked, two large settings
+/// wrapped in a release build -- 2^31 + 2^31 reserved nothing -- and a
+/// sum above the cap made every registration fail, so the server
+/// accepted nothing; both were accepted at construction.
+pub fn rq_reservation(rq_recv: u32, rq_send: u32, cq_max: u32) -> Option<u32> {
+    rq_recv.max(1).checked_add(rq_send.max(1)).filter(|&n| n <= cq_max)
+}
+
 /// CQ capacity accounting (R-041): RIO reserves completion-queue slots
 /// per request queue AT RQ CREATION, so overflow is a creation-time
 /// failure, not a runtime data-loss event. This tracks reservations and
@@ -176,6 +186,15 @@ impl CqLedger {
             }
         }
         Ok(Some(new_size))
+    }
+
+    /// The CQ was resized to `size`: recorded at once, whether or not the
+    /// request queue that needed it is then created. Recorded only on
+    /// `commit`, a resize followed by a refused RQ (every outbound socket,
+    /// which falls back to IOCP) left the ledger short of the real size,
+    /// and later reservations resized a queue already big enough.
+    pub fn grown(&mut self, size: u32) {
+        self.size = self.size.max(size);
     }
 
     pub fn commit(&mut self, n: u32, grown_to: Option<u32>) {
@@ -280,5 +299,23 @@ mod tests {
         assert_eq!(c.plan_reserve(1), Err(()));
         c.release(128);
         assert_eq!(c.plan_reserve(64), Ok(None));
+    }
+
+    #[test]
+    fn a_resize_is_recorded_without_a_reservation() {
+        let mut c = CqLedger::new(256, 1024);
+        c.commit(256, None);
+        assert_eq!(c.plan_reserve(64), Ok(Some(512)));
+        c.grown(512); // the RQ that needed it was then refused
+        assert_eq!(c.size, 512);
+        assert_eq!(c.plan_reserve(64), Ok(None), "no second resize for room it already has");
+    }
+
+    #[test]
+    fn a_request_queue_reservation_is_checked() {
+        assert_eq!(rq_reservation(32, 32, 1 << 23), Some(64));
+        assert_eq!(rq_reservation(0, 0, 1 << 23), Some(2));
+        assert_eq!(rq_reservation(1 << 31, 1 << 31, u32::MAX), None, "wraps");
+        assert_eq!(rq_reservation(5_000_000, 5_000_000, 1 << 23), None, "over the cap");
     }
 }

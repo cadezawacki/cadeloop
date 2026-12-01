@@ -214,10 +214,21 @@ pub(crate) struct HttpConn {
 /// phase 2 — full SSLContext fidelity, zero new dependencies, and none
 /// of asyncio.sslproto's Python-side state machine. Outbound plaintext
 /// stages here; a TlsFlush event encrypts it at the wire boundary.
+/// One connection's TLS session: OpenSSL through Python's `ssl` module
+/// (an `SSLContext` was given), or rustls (cadeloop loaded the
+/// certificate itself; ADR-51).
+pub(crate) enum TlsSession {
+    OpenSsl {
+        sslobj: Py<PyAny>,
+        inbio: Py<PyAny>,
+        outbio: Py<PyAny>,
+    },
+    #[cfg(feature = "rustls")]
+    Rustls(Box<rustls::ServerConnection>),
+}
+
 pub(crate) struct TlsState {
-    pub(crate) sslobj: Py<PyAny>,
-    pub(crate) inbio: Py<PyAny>,
-    pub(crate) outbio: Py<PyAny>,
+    pub(crate) session: TlsSession,
     pub(crate) handshaking: bool,
     pub(crate) staged: Vec<u8>,
     pub(crate) close_after: bool,
@@ -261,7 +272,7 @@ pub(crate) struct WsConn {
     /// disconnect on the client.
     pub(crate) offered: Vec<String>,
     /// Close code the peer sent (or we failed with). Survives teardown in
-    /// `NetState.recent_ws_closes` so a receive() that arrives after the
+    /// `NetState.ws_orphans` so a receive() that arrives after the
     /// connection is gone still reports what actually happened.
     pub(crate) close_code: Option<u16>,
     /// The `Sec-WebSocket-Extensions` value to answer with, when the
@@ -710,9 +721,12 @@ fn method_obj<'py>(py: Python<'py>, m: &'static str) -> Bound<'py, PyString> {
     }
 }
 
-fn percent_decode(path: &[u8]) -> Vec<u8> {
+/// The path with its `%XX` escapes decoded; borrowed as it is when it has
+/// none, which is almost every request -- copying it anyway cost an
+/// allocation per request for nothing.
+fn percent_decode(path: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     if !path.contains(&b'%') {
-        return path.to_vec();
+        return std::borrow::Cow::Borrowed(path);
     }
     let mut out = Vec::with_capacity(path.len());
     let mut i = 0;
@@ -729,7 +743,7 @@ fn percent_decode(path: &[u8]) -> Vec<u8> {
         out.push(path[i]);
         i += 1;
     }
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 /// The ASGI two-item form of a transport address (see `build_scope`).
@@ -821,11 +835,13 @@ fn build_scope<'py>(
     // absolute-form with an empty path ("http://host?q") means "/".
     let raw_path = if raw_path.is_empty() { &b"/"[..] } else { raw_path };
     let decoded = percent_decode(raw_path);
-    let path_str = match String::from_utf8(decoded) {
-        Ok(s) => s,
-        Err(e) => e.into_bytes().iter().map(|&b| b as char).collect(),
-    };
-    scope.set_item(intern!(py, "path"), path_str)?;
+    // UTF-8 as it is; anything else read as Latin-1, byte for byte.
+    match std::str::from_utf8(&decoded) {
+        Ok(s) => scope.set_item(intern!(py, "path"), s)?,
+        Err(_) => {
+            scope.set_item(intern!(py, "path"), decoded.iter().map(|&b| b as char).collect::<String>())?
+        }
+    }
     scope.set_item(intern!(py, "raw_path"), PyBytes::new(py, raw_path))?;
     scope.set_item(intern!(py, "query_string"), PyBytes::new(py, query))?;
     scope.set_item(intern!(py, "root_path"), intern!(py, ""))?;
@@ -899,11 +915,10 @@ pub(crate) fn disconnect_message(py: Python<'_>) -> PyResult<Py<PyAny>> {
 /// the connection torn down while the app is busy elsewhere rather than
 /// parked in receive(). An app that validates the event type rejects it,
 /// and one that does not still loses the close code the peer sent.
-/// `recent_ws_closes` keeps just enough to answer correctly.
+/// `ws_orphans` keeps what it needs, for as long as its request runs.
 fn gone_message(py: Python<'_>, core: &CoreLoop, tid: u64) -> PyResult<Py<PyAny>> {
-    let ws_code = core.with_net(|net, _| net.recent_ws_close(tid))?;
-    match ws_code {
-        Some(code) => ws_message_dict(py, WsMsg::Disconnect(code)),
+    match core.with_net(|net, _| net.ws_orphan_message(tid))? {
+        Some(msg) => ws_message_dict(py, msg),
         None => disconnect_message(py),
     }
 }
@@ -913,8 +928,8 @@ fn gone_message(py: Python<'_>, core: &CoreLoop, tid: u64) -> PyResult<Py<PyAny>
 /// it closed with, when remembered) or past EOF (1006, as `HttpReceive`
 /// answers then).
 pub(crate) fn ws_gone_message(py: Python<'_>, core: &CoreLoop, tid: u64) -> PyResult<Py<PyAny>> {
-    let code = core.with_net(|net, _| net.recent_ws_close(tid))?.unwrap_or(1006);
-    ws_message_dict(py, WsMsg::Disconnect(code))
+    let msg = core.with_net(|net, _| net.ws_orphan_message(tid))?.unwrap_or(WsMsg::Disconnect(1006));
+    ws_message_dict(py, msg)
 }
 
 // --------------------------------------------------------------------- //
@@ -2396,7 +2411,7 @@ fn release_after_response(net: &mut NetState, tid: u64) {
         return;
     }
     for fut in conn.take_recv_waiters() {
-        net.events.push(net::NetEvent::HttpDisconnect { fut, ws: false });
+        net.events.push(net::NetEvent::HttpDisconnect { fut, ws: None });
     }
 }
 
@@ -2419,23 +2434,50 @@ fn ssl_exc<'py>(
     cell.get_or_try_init(py, || Ok(py.import("ssl")?.getattr(name)?.unbind()))
 }
 
-/// Build the per-connection SSLObject over a MemoryBIO pair (phase 2).
+impl TlsState {
+    fn new(session: TlsSession) -> Self {
+        TlsState { session, handshaking: true, staged: Vec::new(), close_after: false, shutdown_sent: false }
+    }
+
+    /// Encrypt `data` here, in the cell, if this is a rustls session that
+    /// can send now (handshake done, nothing staged ahead of it, no
+    /// `close_notify` sent): the ciphertext, and whether some of `data`
+    /// was left staged for a flush to settle. `None`: stage it all.
+    #[cfg(feature = "rustls")]
+    pub(crate) fn encrypt_now(&mut self, data: &[u8]) -> Option<(Vec<u8>, bool)> {
+        if self.handshaking || !self.staged.is_empty() || self.shutdown_sent {
+            return None;
+        }
+        let TlsSession::Rustls(sess) = &mut self.session else { return None };
+        let mut out = Vec::with_capacity(data.len() + data.len() / 256 + 64);
+        let taken = crate::rustls_tls::encrypt(sess, data, &mut out);
+        let rest = taken < data.len();
+        if rest {
+            self.staged.extend_from_slice(&data[taken..]);
+        }
+        Some((out, rest))
+    }
+}
+
+/// Build the per-connection TLS session (phase 2): a rustls session for a
+/// `RustlsConfig`, else an SSLObject over a MemoryBIO pair.
 pub(crate) fn tls_wrap(py: Python<'_>, ctx: &Py<PyAny>) -> PyResult<TlsState> {
+    #[cfg(feature = "rustls")]
+    if let Ok(config) = ctx.bind(py).cast::<crate::rustls_tls::RustlsConfig>() {
+        let sess = crate::rustls_tls::new_session(config.get())?;
+        return Ok(TlsState::new(TlsSession::Rustls(Box::new(sess))));
+    }
     let ssl_mod = py.import("ssl")?;
     let inbio = ssl_mod.call_method0(intern!(py, "MemoryBIO"))?;
     let outbio = ssl_mod.call_method0(intern!(py, "MemoryBIO"))?;
     let kwargs = PyDict::new(py);
     kwargs.set_item(intern!(py, "server_side"), true)?;
     let sslobj = ctx.bind(py).call_method(intern!(py, "wrap_bio"), (&inbio, &outbio), Some(&kwargs))?;
-    Ok(TlsState {
+    Ok(TlsState::new(TlsSession::OpenSsl {
         sslobj: sslobj.unbind(),
         inbio: inbio.unbind(),
         outbio: outbio.unbind(),
-        handshaking: true,
-        staged: Vec::new(),
-        close_after: false,
-        shutdown_sent: false,
-    })
+    }))
 }
 
 /// Drain the outgoing BIO onto the wire (ciphertext).
@@ -2477,13 +2519,23 @@ fn alpn_unsupported(py: Python<'_>, sslobj: &Py<PyAny>) -> PyResult<Option<Strin
 /// HTTP/WS engine exactly as the plain recv path would.
 pub(crate) fn tls_ingest(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64, data: &[u8]) -> PyResult<()> {
     let core = slf.get();
-    let Some((sslobj, inbio, outbio, mut handshaking)) = core.with_net(|net, _| {
-        net.http_conn_mut(tid)
-            .and_then(|c| c.tls.as_ref())
-            .map(|t| (t.sslobj.clone_ref(py), t.inbio.clone_ref(py), t.outbio.clone_ref(py), t.handshaking))
+    let Some(session) = core.with_net(|net, _| {
+        net.http_conn_mut(tid).and_then(|c| c.tls.as_ref()).map(|t| match &t.session {
+            TlsSession::OpenSsl { sslobj, inbio, outbio } => {
+                Some((sslobj.clone_ref(py), inbio.clone_ref(py), outbio.clone_ref(py), t.handshaking))
+            }
+            #[cfg(feature = "rustls")]
+            TlsSession::Rustls(_) => None,
+        })
     })?
     else {
         return Ok(());
+    };
+    let Some((sslobj, inbio, outbio, mut handshaking)) = session else {
+        #[cfg(feature = "rustls")]
+        return tls_ingest_rustls(py, slf, tid, data);
+        #[cfg(not(feature = "rustls"))]
+        unreachable!();
     };
     inbio.call_method1(py, intern!(py, "write"), (PyBytes::new(py, data),))?;
 
@@ -2552,18 +2604,21 @@ pub(crate) fn tls_ingest(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64, da
 
     // Decrypt everything available, then feed the engine.
     let mut plaintext: Vec<u8> = Vec::new();
+    let mut peer_closed = false;
     loop {
         match sslobj.call_method1(py, intern!(py, "read"), (65536,)) {
             Ok(obj) => {
-                let chunk: Vec<u8> = obj.extract(py)?;
+                // Read in place: extracting it as a Vec copied every
+                // decrypted chunk once more before this copy.
+                let obj = obj.into_bound(py);
+                let chunk = obj.cast::<PyBytes>()?.as_bytes();
                 if chunk.is_empty() {
-                    // close_notify: orderly TLS shutdown.
-                    core.with_net(|net, reactor| {
-                        net::http_close_after_write(py, net, reactor.backend_mut(), tid);
-                    })?;
+                    // close_notify: handled once what came before it is
+                    // delivered (http_peer_finished).
+                    peer_closed = true;
                     break;
                 }
-                plaintext.extend_from_slice(&chunk);
+                plaintext.extend_from_slice(chunk);
             }
             // WANT_WRITE is retryable here too, not just on the write
             // path: after the handshake, a TLS state transition (a
@@ -2598,6 +2653,23 @@ pub(crate) fn tls_ingest(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64, da
     if restaged {
         tls_flush_conn(py, slf, tid)?;
     }
+    tls_deliver(py, slf, tid, plaintext)?;
+    if peer_closed {
+        tls_peer_finished(py, core, tid)?;
+    }
+    Ok(())
+}
+
+/// The peer's `close_notify`, after the plaintext that preceded it.
+fn tls_peer_finished(py: Python<'_>, core: &CoreLoop, tid: u64) -> PyResult<()> {
+    core.with_net(|net, reactor| net::http_peer_finished(py, net, reactor.backend_mut(), tid))?;
+    core.drain_graveyards(py)
+}
+
+/// Decrypted bytes into the HTTP/WS engine, exactly as the plain receive
+/// path hands it what it read.
+fn tls_deliver(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64, plaintext: Vec<u8>) -> PyResult<()> {
+    let core = slf.get();
     if plaintext.is_empty() {
         return Ok(());
     }
@@ -2651,19 +2723,27 @@ pub(crate) fn tls_ingest(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64, da
 /// (phase 2, R-059). Consumes a deferred close once the stage is empty.
 pub(crate) fn tls_flush_conn(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64) -> PyResult<()> {
     let core = slf.get();
-    let Some((sslobj, outbio, staged, close_after, handshaking)) = core.with_net(|net, _| {
-        net.http_conn_mut(tid).and_then(|c| c.tls.as_mut()).map(|t| {
-            (
-                t.sslobj.clone_ref(py),
-                t.outbio.clone_ref(py),
+    let Some(session) = core.with_net(|net, _| {
+        net.http_conn_mut(tid).and_then(|c| c.tls.as_mut()).map(|t| match &t.session {
+            TlsSession::OpenSsl { sslobj, outbio, .. } => Some((
+                sslobj.clone_ref(py),
+                outbio.clone_ref(py),
                 std::mem::take(&mut t.staged),
                 t.close_after,
                 t.handshaking,
-            )
+            )),
+            #[cfg(feature = "rustls")]
+            TlsSession::Rustls(_) => None,
         })
     })?
     else {
         return Ok(());
+    };
+    let Some((sslobj, outbio, staged, close_after, handshaking)) = session else {
+        #[cfg(feature = "rustls")]
+        return tls_flush_rustls(py, slf, tid);
+        #[cfg(not(feature = "rustls"))]
+        unreachable!();
     };
     if handshaking {
         // Not ready: re-stage; the handshake completion re-flushes.
@@ -2682,13 +2762,21 @@ pub(crate) fn tls_flush_conn(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64
     // truncated on the wire with no error raised anywhere.
     let mut remaining: &[u8] = &staged;
     while !remaining.is_empty() {
-        match sslobj.call_method1(py, intern!(py, "write"), (PyBytes::new(py, remaining),)) {
+        // A chunk at a time, pumping the ciphertext out between them: the
+        // whole staged body in one write held it four or five times over
+        // (the staged bytes, their Python copy, the ciphertext in the BIO,
+        // its read and that read's copy). After a retryable failure the
+        // retry is never shorter than the write that failed -- the chunk
+        // size is fixed and what is re-staged only grows -- as OpenSSL
+        // requires of a retried SSL_write.
+        let chunk = &remaining[..remaining.len().min(TLS_WRITE_CHUNK)];
+        match sslobj.call_method1(py, intern!(py, "write"), (PyBytes::new(py, chunk),)) {
             Ok(n) => {
                 // SSLObject.write returns the plaintext bytes consumed.
                 // With an unbounded MemoryBIO that is normally all of them,
                 // but the contract permits fewer and dropping the tail
                 // would corrupt the body silently.
-                let written: usize = n.extract(py).unwrap_or(remaining.len()).min(remaining.len());
+                let written: usize = n.extract(py).unwrap_or(chunk.len()).min(chunk.len());
                 if written == 0 {
                     break; // no progress; wait for the peer
                 }
@@ -2742,6 +2830,101 @@ pub(crate) fn tls_flush_conn(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64
             }
             net::http_close_after_write(py, net, reactor.backend_mut(), tid);
         })?;
+    }
+    Ok(())
+}
+
+/// Inbound ciphertext on a rustls session (ADR-51): decrypted inside the
+/// state cell, with no Python call per record, and the plaintext handed
+/// to the engine as the OpenSSL path hands it. A handshake that finishes
+/// here releases whatever response bytes were staged behind it.
+#[cfg(feature = "rustls")]
+fn tls_ingest_rustls(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64, data: &[u8]) -> PyResult<()> {
+    use crate::rustls_tls::Ingested;
+    let core = slf.get();
+    let step = core.with_net(|net, reactor| {
+        let backend = reactor.backend_mut();
+        let mut plaintext = Vec::new();
+        let mut out = Vec::new();
+        let (result, flush) = {
+            let tls = net.http_conn_mut(tid).and_then(|c| c.tls.as_mut())?;
+            let TlsSession::Rustls(sess) = &mut tls.session else { return None };
+            let result = crate::rustls_tls::ingest(sess, data, &mut plaintext, &mut out);
+            let was = tls.handshaking;
+            tls.handshaking = sess.is_handshaking();
+            (result, was && !tls.handshaking && !tls.staged.is_empty())
+        };
+        net::http_enqueue_raw(py, net, backend, tid, out);
+        Some(match result {
+            Ingested::Failed => {
+                // A failed handshake (a bad ClientHello, an unacceptable
+                // client certificate, plain HTTP on the TLS port) or a
+                // corrupt record: dropped, as the OpenSSL path drops it.
+                net::teardown_with(py, net, backend, tid, None);
+                None
+            }
+            // A close_notify is handled once the plaintext before it is
+            // delivered (http_peer_finished).
+            Ingested::Ok { peer_closed } => Some((plaintext, flush, peer_closed)),
+        })
+    })?;
+    match step {
+        None => Ok(()),
+        Some(None) => core.drain_graveyards(py),
+        Some(Some((plaintext, flush, peer_closed))) => {
+            if flush {
+                tls_flush_conn(py, slf, tid)?;
+            }
+            tls_deliver(py, slf, tid, plaintext)?;
+            if peer_closed {
+                tls_peer_finished(py, core, tid)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Staged plaintext on a rustls session -- held back by its handshake --
+/// and the deferred close: encrypted in the cell, then the `close_notify`
+/// alert when a close is owed.
+#[cfg(feature = "rustls")]
+fn tls_flush_rustls(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64) -> PyResult<()> {
+    let core = slf.get();
+    let failed = core.with_net(|net, reactor| {
+        let backend = reactor.backend_mut();
+        let (out, close, failed) = {
+            let Some(tls) = net.http_conn_mut(tid).and_then(|c| c.tls.as_mut()) else { return false };
+            if tls.handshaking {
+                return false; // its completion flushes (tls_ingest_rustls)
+            }
+            let TlsSession::Rustls(sess) = &mut tls.session else { return false };
+            let staged = std::mem::take(&mut tls.staged);
+            let mut out = Vec::with_capacity(staged.len() + staged.len() / 256 + 64);
+            let taken =
+                if tls.shutdown_sent { 0 } else { crate::rustls_tls::encrypt(sess, &staged, &mut out) };
+            // A session that cannot take a response it owes cannot finish
+            // it either: dropped, not truncated on the wire.
+            let failed = taken < staged.len();
+            let close = tls.close_after && !failed;
+            if close {
+                tls.close_after = false;
+                if !tls.shutdown_sent {
+                    tls.shutdown_sent = true;
+                    crate::rustls_tls::close_notify(sess, &mut out);
+                }
+            }
+            (out, close, failed)
+        };
+        net::http_enqueue_raw(py, net, backend, tid, out);
+        if failed {
+            net::teardown_with(py, net, backend, tid, None);
+        } else if close {
+            net::http_close_after_write(py, net, backend, tid);
+        }
+        failed
+    })?;
+    if failed {
+        core.drain_graveyards(py)?;
     }
     Ok(())
 }
@@ -3504,7 +3687,18 @@ pub(crate) fn pump_requests(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64)
         if eager {
             // R-056: step inline; only a suspension allocates a driver.
             let task = AppTask::spawn(py, slf, tid, epoch, coro.unbind(), pyloop, ctx)?;
-            let initial = AppTask::step(task.bind(py), py, None)?;
+            // An error out of the step itself (not the coroutine's, which
+            // the step routes to app_failure) is this request's: answered
+            // as a failed one, not carried out of the tick, where it
+            // stopped the worker's loop. Process exits still go on out.
+            let initial = match AppTask::step(task.bind(py), py, None) {
+                Ok(initial) => initial,
+                Err(e) if is_process_exit(py, &e) => return Err(e),
+                Err(e) => {
+                    app_failure(py, core, tid, epoch, e)?;
+                    continue;
+                }
+            };
             match initial {
                 StepOutcome::Suspended => {
                     let parked = core.with_net(|net, _| park_driver(py, net, tid, epoch, &task))?;
@@ -3650,7 +3844,7 @@ pub(crate) fn release_request(
         }
         let task = c.task.take();
         if let Some(t) = task {
-            net.detach(net::Detached::task(t));
+            net.detach(net::Detached::task(t, 0)); // response complete: never reclaimed
         }
         true
     })?;
@@ -3718,6 +3912,18 @@ pub(crate) fn app_failure(py: Python<'_>, core: &CoreLoop, tid: u64, epoch: u64,
         core.report_net_error(py, "Exception in ASGI application", err.into_value(py).into_any())?;
     }
     fail_request(py, core, tid, epoch)
+}
+
+/// Plaintext handed to `SSLObject.write` at a time by `tls_flush_conn`.
+const TLS_WRITE_CHUNK: usize = 256 << 10;
+
+/// `repr(obj)`, or its type's name when its `__repr__` raises: for an
+/// error message, which must not fail in turn.
+fn repr_or_type(obj: &Bound<'_, PyAny>) -> String {
+    match obj.repr() {
+        Ok(r) => r.to_string(),
+        Err(_) => format!("<{} object>", obj.get_type().name().map(|n| n.to_string()).unwrap_or_default()),
+    }
 }
 
 fn is_process_exit(py: Python<'_>, err: &PyErr) -> bool {
@@ -3873,6 +4079,13 @@ fn emit_access_record(py: Python<'_>, core: &CoreLoop, logged: Option<Logged>) {
         // Runs at the next tick, after every request this one finishes:
         // the tap is called once for all of them.
         if let Err(e) = core.hand_over(py, flush.bind(py), crate::handles::CallArgs::Zero) {
+            // Not scheduled after all: left latched, no later record would
+            // schedule it again and the tap would never be called.
+            let _ = core.with_net(|net, _| {
+                if let Some(access) = net.access.as_mut() {
+                    access.unschedule_tap();
+                }
+            });
             e.write_unraisable(py, None);
         }
     }
@@ -3961,6 +4174,7 @@ pub(crate) fn finish_request(py: Python<'_>, core: &CoreLoop, tid: u64) -> PyRes
 /// did not run).
 fn drop_driver(py: Python<'_>, core: &CoreLoop, tid: u64, driver: *mut ffi::PyObject) -> PyResult<()> {
     let dropped = core.with_net(|net, _| {
+        net.forget_ws_orphan(tid);
         // On its connection, or detached: never another request's driver.
         let on_conn =
             net.http_conn_mut(tid).filter(|c| c.driver.as_ref().is_some_and(|d| d.as_ptr() == driver));
@@ -4052,6 +4266,7 @@ pub struct AppTask {
     coro: Py<PyAny>,
     pyloop: Py<PyAny>,
     finished: bool,
+    cancelled: bool,
     must_cancel: bool,
     /// The message of the cancel() that latched `must_cancel`
     /// (Task._cancel_message). anyio tells its own cancellations from
@@ -4147,16 +4362,35 @@ impl AppTask {
     }
 
     fn cancelled(&self) -> bool {
-        false
+        self.cancelled
     }
 
     fn cancelling(&self) -> u32 {
         self.cancels_requested
     }
 
-    fn uncancel(&mut self) -> u32 {
-        self.cancels_requested = self.cancels_requested.saturating_sub(1);
-        self.cancels_requested
+    fn uncancel(slf: &Bound<'_, Self>) -> u32 {
+        let mut this = slf.borrow_mut();
+        // Task.uncancel changes nothing when no cancellation is counted.
+        if this.cancels_requested == 0 {
+            return 0;
+        }
+        this.cancels_requested -= 1;
+        let remaining = this.cancels_requested;
+        // 3.13 Task.uncancel rescinds a not-yet-delivered cancellation
+        // when the count reaches zero; 3.11 and 3.12 leave it latched. The message is dropped after the borrow:
+        // a decref is never made while this object is mutably borrowed.
+        #[cfg(Py_3_13)]
+        let rescinded = if remaining == 0 {
+            this.must_cancel = false;
+            this.cancel_msg.take()
+        } else {
+            None
+        };
+        drop(this);
+        #[cfg(Py_3_13)]
+        drop(rescinded);
+        remaining
     }
 
     /// asyncio.Task private surface read directly (not called) by anyio's
@@ -4291,6 +4525,7 @@ impl AppTask {
                 coro,
                 pyloop,
                 finished: false,
+                cancelled: false,
                 must_cancel: false,
                 cancel_msg: None,
                 cancels_requested: 0,
@@ -4463,14 +4698,47 @@ impl AppTask {
                                 if !fut_loop.is(owner.bind(py)) {
                                     throw = Some(PyRuntimeError::new_err(format!(
                                         "Task got Future {} attached to a different loop",
-                                        y.repr()?
+                                        repr_or_type(y)
                                     )));
                                     continue;
                                 }
                             }
-                            y.setattr(intern!(py, "_asyncio_future_blocking"), false)?;
-                            let wake = slf.getattr(intern!(py, "_wake"))?;
-                            y.call_method1(intern!(py, "add_done_callback"), (wake,))?;
+                            // `yield fut` rather than `await fut` (the flag
+                            // is False): Task.__step throws this in.
+                            match flag.is_truthy() {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    throw = Some(PyRuntimeError::new_err(format!(
+                                        "yield was used instead of yield from in task with {}",
+                                        repr_or_type(y)
+                                    )));
+                                    continue;
+                                }
+                                Err(e) => {
+                                    throw = Some(e);
+                                    continue;
+                                }
+                            }
+                            // The application's object, which may only look
+                            // like a future: what it raises goes into the
+                            // coroutine that awaited it, and from there to
+                            // the request's failure path. Raised from here,
+                            // the first step's error went out through the
+                            // native tick and stopped the worker's loop --
+                            // every connection, for one request's mistake.
+                            let subscribed = (|| -> PyResult<()> {
+                                y.setattr(intern!(py, "_asyncio_future_blocking"), false)?;
+                                let wake = slf.getattr(intern!(py, "_wake"))?;
+                                y.call_method1(intern!(py, "add_done_callback"), (wake,))?;
+                                Ok(())
+                            })();
+                            if let Err(e) = subscribed {
+                                if is_process_exit(py, &e) {
+                                    return Err(e);
+                                }
+                                throw = Some(e);
+                                continue;
+                            }
                             slf.borrow_mut().waiting_on = Some(yielded.clone_ref(py));
                             // A cancel() that arrived while this step ran
                             // could only latch must_cancel (nothing was
@@ -4498,12 +4766,20 @@ impl AppTask {
                             return Ok(StepOutcome::Suspended);
                         }
                         _ => {
-                            throw =
-                                Some(PyRuntimeError::new_err(format!("Task got bad yield: {}", y.repr()?)));
+                            throw = Some(PyRuntimeError::new_err(format!(
+                                "Task got bad yield: {}",
+                                repr_or_type(y)
+                            )));
                         }
                     }
                 }
                 Err(e) => {
+                    // cancelled() describes the terminal outcome, not
+                    // whether cancel() was ever requested (an app may
+                    // catch CancelledError and continue successfully).
+                    if e.is_instance(py, cancelled_error_type(py)?.bind(py)) {
+                        slf.borrow_mut().cancelled = true;
+                    }
                     if let Err(fatal) = app_failure(py, core, tid, epoch, e) {
                         // SystemExit or KeyboardInterrupt, going on out of
                         // the loop: the coroutine that raised it is
@@ -4584,6 +4860,7 @@ impl HttpTaskDone {
         // last reference.
         let ptr = task.as_ptr();
         let stored = core.with_net(|net, _| {
+            net.forget_ws_orphan(self.tid);
             let on_conn =
                 net.http_conn_mut(self.tid).filter(|c| c.task.as_ref().is_some_and(|t| t.as_ptr() == ptr));
             match on_conn {

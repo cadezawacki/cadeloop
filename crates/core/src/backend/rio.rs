@@ -219,6 +219,8 @@ pub struct RioBackend {
     cq_ledger: CqLedger,
     rq_recv: u32,
     rq_send: u32,
+    /// CQ slots each request queue reserves (`rq_reservation`).
+    rq_reserve: u32,
     /// socket -> (RQ, reserved CQ slots). RQ handles die with closesocket.
     rqs: HashMap<SOCKET, (RIO_RQ, u32)>,
     /// Recv-slab regions registered via the trait hook (R-043).
@@ -256,6 +258,12 @@ unsafe impl Send for RioBackend {}
 
 impl RioBackend {
     pub fn new(cq_size: u32, rq_recv: u32, rq_send: u32) -> io::Result<Self> {
+        let rq_reserve = super::rio_util::rq_reservation(rq_recv, rq_send, CQ_MAX).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("rio_rq_recv + rio_rq_send must be at most {CQ_MAX}, got {rq_recv} + {rq_send}"),
+            )
+        })?;
         let (t, anchor) = resolve_table_anchored()
             .map_err(|e| io::Error::new(e.kind(), format!("RIO unavailable on this system: {e}")))?;
         // Every entry point we rely on must have resolved.
@@ -317,6 +325,7 @@ impl RioBackend {
             cq_ledger: CqLedger::new(cq_size, CQ_MAX),
             rq_recv: rq_recv.max(1),
             rq_send: rq_send.max(1),
+            rq_reserve,
             rqs: HashMap::new(),
             regions: RegionMap::new(),
             staging_regions: Vec::new(),
@@ -455,6 +464,26 @@ impl Drop for RioBackend {
 }
 
 impl IoBackend for RioBackend {
+    fn quiesce(&mut self, budget: Duration) -> usize {
+        // What Drop reaps (RIO has no cancellation: loop.close() closed the
+        // RQ sockets, which flushes their requests through the CQ), done
+        // before the loop's buffers go -- then the IOCP side's own ops.
+        let deadline = Instant::now() + budget;
+        let mut sink: Vec<Completion> = Vec::new();
+        while self.inflight > 0 {
+            if self.drain_cq(&mut sink).is_err() {
+                break;
+            }
+            sink.clear();
+            if self.inflight == 0 || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let rest = deadline.saturating_duration_since(Instant::now());
+        self.inflight as usize + IoBackend::quiesce(&mut self.inner, rest)
+    }
+
     fn register_socket(&mut self, socket: RawSocket) -> io::Result<()> {
         // Port binding + skip-modes for the IOCP-side ops (accept, connect).
         self.inner.register_socket(socket)?;
@@ -465,7 +494,7 @@ impl IoBackend for RioBackend {
         // treat a failed registration as never having happened and close
         // the socket without detaching it, which left the inner backend's
         // records for a handle value the OS reissues (ADR-25).
-        let reserve = self.rq_recv + self.rq_send;
+        let reserve = self.rq_reserve;
         let grow = match self.cq_ledger.plan_reserve(reserve) {
             Ok(g) => g,
             Err(()) => {
@@ -483,6 +512,7 @@ impl IoBackend for RioBackend {
                 self.inner.detach_socket(socket);
                 return Err(err);
             }
+            self.cq_ledger.grown(new_size);
         }
         let rq = unsafe {
             (self.t.RIOCreateRequestQueue.unwrap())(
@@ -504,7 +534,7 @@ impl IoBackend for RioBackend {
             // safe here; the mixed mode is by design (see module docs).
             return Ok(());
         }
-        self.cq_ledger.commit(reserve, grow);
+        self.cq_ledger.commit(reserve, None); // any growth is recorded already
         self.rqs.insert(socket, (rq, reserve));
         Ok(())
     }
@@ -645,6 +675,22 @@ impl IoBackend for RioBackend {
         // socket: nothing is posted on the watched socket itself, so a
         // REGISTERED_IO socket can be watched like any other.
         self.inner.set_watch(socket, readable, writable)
+    }
+
+    fn set_pipe_watch(
+        &mut self,
+        key: RawSocket,
+        handle: RawSocket,
+        readable: bool,
+        writable: bool,
+    ) -> io::Result<()> {
+        // Pipe watches post to the shared port under KEY_PIPE, which the
+        // dequeue below hands to the inner backend like any non-RIO key.
+        self.inner.set_pipe_watch(key, handle, readable, writable)
+    }
+
+    fn pipe_is_synchronous(&mut self, handle: RawSocket) -> io::Result<bool> {
+        self.inner.pipe_is_synchronous(handle)
     }
 
     fn detach_socket(&mut self, socket: RawSocket) {
