@@ -21,12 +21,32 @@ import pytest
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows pipes")
 
 
+_WATCHDOG_FILE = None
+
+
+def _watchdog_file(config):
+    """Where a hang's traceback goes: the stderr pytest's capture set aside.
+    Dumped into the capture file instead, it died with the process, and CI
+    showed only a run that stopped mid-line with exit code 1."""
+    global _WATCHDOG_FILE
+    if _WATCHDOG_FILE is None:
+        try:
+            capman = config.pluginmanager.getplugin("capturemanager")
+            saved = capman._global_capturing.err.targetfd_save
+            _WATCHDOG_FILE = os.fdopen(os.dup(saved), "w")
+        except Exception:  # capture off, or another pytest: the plain stream
+            _WATCHDOG_FILE = sys.__stderr__
+    return _WATCHDOG_FILE
+
+
 @pytest.fixture()
-def loop():
+def loop(request):
     lp = cadeloop.new_event_loop()
     asyncio.set_event_loop(lp)
-    # A hang here is the failure these tests exist to catch: fail loudly.
-    faulthandler.dump_traceback_later(60, exit=True)
+    # A hang here is the failure these tests exist to catch: fail loudly. A
+    # faulthandler thread needs no GIL, which a loop stuck in a system call
+    # still holds, so it fires where pytest-timeout cannot.
+    faulthandler.dump_traceback_later(60, exit=True, file=_watchdog_file(request.config))
     yield lp
     faulthandler.cancel_dump_traceback_later()
     asyncio.set_event_loop(None)

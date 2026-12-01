@@ -689,6 +689,10 @@ impl IoBackend for RioBackend {
         self.inner.set_pipe_watch(key, handle, readable, writable)
     }
 
+    fn check_pipe_conflict(&self, key: RawSocket, handle: RawSocket) -> io::Result<()> {
+        self.inner.check_pipe_conflict(key, handle)
+    }
+
     fn pipe_is_synchronous(&mut self, handle: RawSocket) -> io::Result<bool> {
         self.inner.pipe_is_synchronous(handle)
     }

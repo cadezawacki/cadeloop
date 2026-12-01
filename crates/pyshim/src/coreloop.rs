@@ -811,6 +811,13 @@ fn start_watch(
     readable: bool,
     writable: bool,
 ) -> std::io::Result<()> {
+    // A pipe already watched under another number is refused before the
+    // socket attempt below: that attempt asks the handle (WSAIoctl), and a
+    // synchronous pipe answers nothing until its watch's read ends.
+    #[cfg(windows)]
+    if let Some(handle) = pipe_handle {
+        backend.check_pipe_conflict(sock, handle as RawSocket)?;
+    }
     let res = backend.set_watch(sock, readable, writable);
     #[cfg(windows)]
     if let Err(e) = &res {

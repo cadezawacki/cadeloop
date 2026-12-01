@@ -253,6 +253,17 @@ pub trait IoBackend {
         Err(io::Error::new(io::ErrorKind::Unsupported, "set_pipe_watch"))
     }
 
+    /// Windows: refuse a watch of `handle` under `key` when another key
+    /// already watches that pipe and it is synchronous. Answered without
+    /// asking the handle anything, and so called before `set_watch` tries
+    /// it as a socket: Winsock's question about a handle it does not know
+    /// goes to the handle, and on a synchronous pipe every call waits
+    /// behind the watch's pending read -- the loop with it, until data
+    /// arrives.
+    fn check_pipe_conflict(&self, _key: RawSocket, _handle: RawSocket) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Windows: was the pipe `handle` opened without FILE_FLAG_OVERLAPPED?
     /// Answered from a watch already on that pipe when there is one, since
     /// asking the handle itself would wait behind that watch's read.
