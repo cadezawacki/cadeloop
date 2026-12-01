@@ -310,6 +310,16 @@ fn page_out(ptr: *mut u8, len: usize) -> bool {
         // handed out again.
         #[cfg(not(miri))]
         unsafe {
+            // A size class is not necessarily a whole OS page on Linux
+            // systems with 16/64 KiB base pages. madvise works in pages;
+            // decline partial-page reclamation instead of affecting a
+            // neighbouring slot that may still be live.
+            static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let page =
+                *PAGE_SIZE.get_or_init(|| usize::try_from(libc::sysconf(libc::_SC_PAGESIZE)).unwrap_or(0));
+            if page == 0 || !(ptr as usize).is_multiple_of(page) || !len.is_multiple_of(page) {
+                return false;
+            }
             libc::madvise(ptr.cast(), len, libc::MADV_DONTNEED) == 0
         }
         // Under Miri, which does not model this advice, do what it does
