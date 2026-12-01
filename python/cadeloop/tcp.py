@@ -603,7 +603,11 @@ class TcpSurface:
             my_exceptions = None
         try:
             return await fut
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, GeneratorExit):
+            # GeneratorExit too: a coroutine closed rather than cancelled
+            # (its task destroyed while pending) left `fut` uncancelled, and
+            # the connect's completion then handed it a connected descriptor
+            # nobody would ever close.
             if fut.done() and not fut.cancelled() and fut.exception() is None:
                 # Connected before the cancellation landed -- a timeout
                 # firing in the iteration the connect completed, or a
@@ -617,7 +621,9 @@ class TcpSurface:
                 # leaves N-1 sockets in a half-open connect until the OS
                 # times them out -- which can be minutes. The completion
                 # still arrives and closes the socket; this only brings
-                # that forward.
+                # that forward. Cancelled here as well (a no-op after a
+                # task's cancel()), so the completion closes its socket.
+                fut.cancel()
                 self._core.cancel_connect(op)
             raise
         except OSError as exc:

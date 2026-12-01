@@ -2232,8 +2232,11 @@ fn http_conn_busy(entry: &TransportEntry) -> bool {
     }
     let ProtoKind::Http(conn) = &entry.proto else { return false };
     // Done/Idle are between-requests states, so only a live app, a queued
-    // pipeline, or a mid-flight response counts.
-    conn.active
+    // pipeline, or a mid-flight response counts -- and plaintext TLS has
+    // not encrypted yet: staged while a renegotiation waits on the peer,
+    // it is a response still going out, not an idle connection.
+    conn.tls.as_ref().is_some_and(|t| !t.staged.is_empty())
+        || conn.active
         || !conn.pending.is_empty()
         || matches!(conn.resp, crate::http::RespPhase::Started | crate::http::RespPhase::Streaming)
 }
@@ -2286,7 +2289,9 @@ pub(crate) fn http_sweep(
         let busy = http_conn_busy(entry);
         // Nothing is queued or in flight for the peer (checked on `entry`,
         // before the borrow of `entry.proto` below).
-        let nothing_to_send = entry.wq.is_empty() && entry.send_op.is_none();
+        let nothing_to_send = entry.wq.is_empty()
+            && entry.send_op.is_none()
+            && !matches!(&entry.proto, ProtoKind::Http(c) if c.tls.as_ref().is_some_and(|t| !t.staged.is_empty()));
         let ProtoKind::Http(conn) = &mut entry.proto else { continue };
         // `!saw_bytes` is the head phase too: a connection that has sent
         // nothing at all reports `in_head() == false`, and calling that

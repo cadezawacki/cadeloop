@@ -835,3 +835,26 @@ def test_config_refuses_rio_queues_no_completion_queue_can_hold():
     with pytest.raises(ValueError, match="rio_rq_recv"):
         Config(rio_rq_recv=2**31, rio_rq_send=2**31)
     Config(rio_rq_recv=4 * 1024 * 1024, rio_rq_send=4 * 1024 * 1024)
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="counts descriptors through /proc")
+def test_a_connect_whose_coroutine_is_closed_leaks_no_socket():
+    """A16: a connect awaited by a coroutine that was closed (its task
+    destroyed while pending) rather than cancelled left its future
+    uncancelled; the completion then gave it a connected descriptor that
+    nothing would ever close."""
+    listener = socket.create_server(("127.0.0.1", 0))
+    loop = cadeloop.Loop()
+    try:
+        loop.run_until_complete(asyncio.sleep(0))  # its signal wakeup pair exists from here on
+        before = _open_fds()
+        coro = loop._connect_one(listener.getsockname(), socket.AF_INET, None, [])
+        coro.send(None)  # the connect is posted; the coroutine waits for it
+        coro.close()
+        loop.run_until_complete(asyncio.sleep(0.2))  # its completion arrives
+        accepted, _ = listener.accept()
+        accepted.close()
+        assert _open_fds() <= before
+    finally:
+        loop.close()
+        listener.close()

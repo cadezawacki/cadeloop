@@ -360,7 +360,9 @@ pub trait Wakeup: Send + Sync {
     fn wake(&self);
 }
 
-/// Milliseconds to wait, rounding a nonzero duration UP.
+/// Milliseconds to wait: truncated, except that a nonzero duration under
+/// a millisecond is rounded UP to 1. (A truncated wait can end up to a
+/// millisecond early; the loop then re-parks for the rest, never late.)
 ///
 /// `as_millis()` truncates, so any deadline under a millisecond became a
 /// zero-timeout wait: the syscall returned at once, the tick ran again,

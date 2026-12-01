@@ -45,6 +45,18 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - run: cargo fmt --all --check
       - run: cargo clippy -p cadeloop-core --all-targets -- -D warnings
+      - name: a free-threaded build is refused
+        # The extension's state relies on the GIL (gil_boundary.rs), so a
+        # free-threaded CPython must not get a build at all. PyO3 refuses
+        # 3.13t itself; crates/pyshim/src/lib.rs refuses the rest. This
+        # checks the build fails, and for that reason.
+        run: |
+          pipx install uv || pip install uv
+          uv python install 3.14t
+          if PYO3_PYTHON="$(uv python find 3.14t)" cargo check -p cadeloop-pyshim 2> ft.log; then
+            echo "::error::a free-threaded CPython build compiled"; exit 1
+          fi
+          grep -q "does not support free-threaded CPython" ft.log || { cat ft.log; exit 1; }
       # pyproject.toml has carried a [tool.ruff] section since the start
       # and nothing ever ran it. The rule set is bug-shaped (pyflakes,
       # bugbear, the ASYNC family) rather than style-shaped -- see the
