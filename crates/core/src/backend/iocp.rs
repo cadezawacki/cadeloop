@@ -1069,6 +1069,24 @@ impl IocpBackend {
         self.pipe_watches.values().find(|w| w.same_object(handle) == Some(true)).map(|w| w.synchronous)
     }
 
+    /// See `IoBackend::check_pipe_conflict`. A key that already has a
+    /// watch is that watch's business (set_watch updates it).
+    fn pipe_conflict(&self, key: SOCKET, handle: HANDLE) -> io::Result<()> {
+        let taken = self
+            .pipe_watches
+            .iter()
+            .any(|(&k, w)| k != key && w.synchronous && w.same_object(handle) == Some(true));
+        if taken {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "this pipe is already being watched under another descriptor: a pipe opened \
+                 without FILE_FLAG_OVERLAPPED can be watched only once on Windows, since \
+                 every other call on it waits for the watch's pending read",
+            ));
+        }
+        Ok(())
+    }
+
     /// Start (readable), keep, or stop (neither) the pipe watch on `key`.
     fn update_pipe_watch(&mut self, key: SOCKET, readable: bool, writable: bool) -> io::Result<()> {
         if writable {
@@ -2033,14 +2051,7 @@ impl IoBackend for IocpBackend {
         // Before anything asks the handle itself: on a synchronous pipe
         // already watched, every such question waits for that watch's read,
         // which lasts until data arrives -- with the loop stopped meanwhile.
-        if self.pipe_watch_on(h) == Some(true) {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "this pipe is already being watched under another descriptor: a pipe opened \
-                 without FILE_FLAG_OVERLAPPED can be watched only once on Windows, since \
-                 every other call on it waits for the watch's pending read",
-            ));
-        }
+        self.pipe_conflict(k, h)?;
         // Not a pipe: WSAENOTSOCK, which the caller turns back into the
         // socket path's own error. A pipe asked to be written: why not.
         super::iocp_pipes::check_watchable(h)?;
@@ -2055,6 +2066,10 @@ impl IoBackend for IocpBackend {
         // Armed at the next poll, as a socket watch's first poll is.
         self.queue_pipe_rearm(k);
         Ok(())
+    }
+
+    fn check_pipe_conflict(&self, key: RawSocket, handle: RawSocket) -> io::Result<()> {
+        self.pipe_conflict(key as SOCKET, handle as HANDLE)
     }
 
     fn pipe_is_synchronous(&mut self, handle: RawSocket) -> io::Result<bool> {
