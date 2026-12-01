@@ -1088,10 +1088,10 @@ class TcpSurface:
             if sock is not None:
                 raise ValueError("path and sock can not be specified at the same time")
             path = os.fspath(path)
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             # Clear a stale socket file left by a crashed prior instance
             # (matches stdlib: abstract-namespace paths start with a NUL
-            # and have no filesystem entry to check).
+            # and have no filesystem entry to check). Before the socket is
+            # made: an empty path fails here, and left that socket open.
             if path[0] not in (0, "\x00"):
                 try:
                     if stat.S_ISSOCK(os.stat(path).st_mode):
@@ -1100,6 +1100,7 @@ class TcpSurface:
                     pass
                 except OSError as err:
                     logger.error("Unable to check or remove stale UNIX socket %r: %r", path, err)
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
                 sock.bind(path)
             except OSError as exc:
@@ -1116,26 +1117,46 @@ class TcpSurface:
             if sock.family != socket.AF_UNIX or sock.type != socket.SOCK_STREAM:
                 raise ValueError(f"A UNIX Domain Stream Socket was expected, got {sock!r}")
 
-        cleanup = None
-        if cleanup_socket:
-            bound = sock.getsockname()
-            # Not for the abstract namespace (no file); str and bytes paths.
-            if bound and bound[0] not in (0, "\x00"):
-                try:
-                    cleanup = (bound, os.stat(bound).st_ino)
-                except FileNotFoundError:
-                    pass
+        made = None  # (path, inode) of a socket file this call created
+        if path is not None and path[0] not in (0, "\x00"):
+            try:
+                made = (path, os.stat(path).st_ino)
+            except OSError:
+                pass
+        try:
+            cleanup = None
+            if cleanup_socket:
+                bound = sock.getsockname()
+                # Not for the abstract namespace (no file); str and bytes paths.
+                if bound and bound[0] not in (0, "\x00"):
+                    try:
+                        cleanup = (bound, os.stat(bound).st_ino)
+                    except FileNotFoundError:
+                        pass
 
-        sock.listen(backlog)  # create_server's sock= path expects this done already
-        sock.setblocking(False)
-        server = await self.create_server(
-            protocol_factory,
-            sock=sock,
-            ssl=ssl,
-            ssl_handshake_timeout=ssl_handshake_timeout,
-            ssl_shutdown_timeout=ssl_shutdown_timeout,
-            start_serving=start_serving,
-        )
+            sock.listen(backlog)  # create_server's sock= path expects this done already
+            sock.setblocking(False)
+            server = await self.create_server(
+                protocol_factory,
+                sock=sock,
+                ssl=ssl,
+                ssl_handshake_timeout=ssl_handshake_timeout,
+                ssl_shutdown_timeout=ssl_shutdown_timeout,
+                start_serving=start_serving,
+            )
+        except BaseException:
+            # Failed after this call made the socket and its file: neither
+            # is anyone else's to clean up. (A sock= the caller passed in
+            # is handed back untouched, as asyncio does.)
+            if path is not None:
+                sock.close()
+                if made is not None:
+                    try:
+                        if os.stat(made[0]).st_ino == made[1]:
+                            os.remove(made[0])
+                    except OSError:
+                        pass
+            raise
         server._unix_cleanup = cleanup
         return server
 
@@ -1311,7 +1332,18 @@ class TcpSurface:
         def on_writable():
             if fut.done():
                 return
-            e = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+            try:
+                e = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+            except (SystemExit, KeyboardInterrupt):
+                raise
+            except BaseException as exc:
+                # The socket closed under the connect, say (EBADF), as
+                # asyncio's _sock_connect_cb settles it. Raised from here
+                # instead, it went to the exception handler and the
+                # level-triggered watch fired again at once: a spin, and
+                # a connect that never finished.
+                fut.set_exception(exc)
+                return
             if e == 0:
                 if sys.platform == "win32":
                     # IOCP writable watches are zero-byte-send probes, which
@@ -1751,16 +1783,19 @@ class _DatagramTransport(asyncio.DatagramTransport, asyncio.Transport):
         return self._protocol
 
     def set_protocol(self, protocol):
-        self._protocol = protocol
         # _open() cached BOUND methods of the previous protocol in the
         # native endpoint, so without this every datagram and send error
         # kept going to the old object while get_protocol() reported the
         # new one. connection_lost already routes through a transport
-        # method, which is why only these two need swapping.
+        # method, which is why only these two need swapping. Swapped
+        # first: a protocol whose methods cannot be bound, or a swap the
+        # core refuses, leaves the old protocol in place on both sides
+        # rather than reported by one and called by the other.
         if self._did is not None:
             self._loop._core.udp_set_callbacks(
                 self._did, protocol.datagram_received, protocol.error_received
             )
+        self._protocol = protocol
 
     def get_write_buffer_size(self):
         # Payloads are copied into the engine, but they still sit in its

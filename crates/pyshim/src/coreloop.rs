@@ -847,6 +847,11 @@ impl CoreLoop {
                 "invalid backend {backend:?}: expected 'auto', 'iocp', 'rio' or 'epoll'"
             ))
         })?;
+        // As set_write_buffer_limits() refuses for one transport: inverted
+        // marks make resume_writing() fire above the high mark.
+        if low_water > high_water {
+            return Err(PyValueError::new_err("low_water must be <= high_water"));
+        }
         // Align the loop clock with time.monotonic() where the raw platform
         // clock is not already the same one (core::time module docs).
         let clock_offset = if RAW_IS_PYTHON_MONOTONIC {

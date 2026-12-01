@@ -17,6 +17,7 @@ import errno
 import gc
 import importlib
 import importlib.util
+import itertools
 import json
 import logging
 import os
@@ -29,6 +30,7 @@ import subprocess
 import sys
 import threading
 import time
+import warnings
 
 from .config import Config
 from .loop import Loop, _run_until_complete_cb
@@ -374,11 +376,51 @@ def _allowed_cpus() -> list[int]:
     return list(range(os.cpu_count() or 1))
 
 
+def _cgroup_cpu_limit(root: str = "/sys/fs/cgroup") -> int | None:
+    """The CPUs a cgroup CPU quota allows, rounded up; None for no quota
+    or nothing readable. cgroup v2's ``cpu.max`` ("max 100000" or
+    "<quota> <period>"), else v1's ``cpu.cfs_quota_us`` (-1: none) over
+    ``cpu.cfs_period_us``. Read at the mount a container sees as its own."""
+    def read(path):
+        try:
+            with open(path) as f:
+                return f.read().split()
+        except (OSError, ValueError):
+            return None
+
+    fields = read(os.path.join(root, "cpu.max"))
+    if fields and len(fields) == 2:
+        quota, period = fields
+    else:
+        quota = read(os.path.join(root, "cpu", "cpu.cfs_quota_us"))
+        period = read(os.path.join(root, "cpu", "cpu.cfs_period_us"))
+        if not quota or not period:
+            return None
+        quota, period = quota[0], period[0]
+    try:
+        quota, period = int(quota), int(period)
+    except ValueError:
+        return None  # "max": no quota
+    if quota <= 0 or period <= 0:
+        return None
+    return max(1, -(-quota // period))
+
+
 def _worker_count(workers: int) -> int:
     """``workers=0``: one per CPU the process may use. os.cpu_count() counts
     the machine, so `taskset -c 2,3 ... -w 0` started four workers on a
-    four-CPU box, two of them on CPUs the operator had excluded."""
-    return workers if workers > 0 else len(_allowed_cpus())
+    four-CPU box, two of them on CPUs the operator had excluded. A CPU
+    quota caps it too: a container limited to 2 CPUs on a 64-CPU host saw
+    64 CPUs in its affinity mask, and 64 workers then shared 2 CPUs' time
+    -- each one's memory, and all of them preempting each other."""
+    if workers > 0:
+        return workers
+    n = len(_allowed_cpus())
+    quota = _cgroup_cpu_limit() if sys.platform.startswith("linux") else None
+    if quota is not None and quota < n:
+        logger.info("cadeloop: workers=0 -> %d (CPU quota), of %d CPUs in the affinity mask", quota, n)
+        n = quota
+    return n
 
 
 def serve(
@@ -1116,8 +1158,11 @@ def _drain_connections(loop, grace, shutdown=None):
         return
     logger.info("cadeloop: draining %d connection(s), grace=%ss", busy, grace)
     deadline = loop.time() + grace
+    pending = None
 
     def poll():
+        nonlocal pending
+        pending = None
         if (
             loop._core.http_connection_count() + loop._core.http_detached_count() == 0
             or loop.time() >= deadline
@@ -1125,14 +1170,20 @@ def _drain_connections(loop, grace, shutdown=None):
         ):
             loop.stop()
         else:
-            loop.call_later(0.02, poll)
+            pending = loop.call_later(0.02, poll)
 
-    loop.call_soon(poll)
+    pending = loop.call_soon(poll)
     try:
         loop.run_forever()
     except KeyboardInterrupt:
         # A second interrupt during the drain means "now", not "later".
         return
+    finally:
+        # Stopped by anything but poll itself (an interrupt, the app's own
+        # loop.stop()), the poll still armed would stop whatever runs the
+        # loop next: request cancellation, lifespan shutdown, finalizing.
+        if pending is not None:
+            pending.cancel()
     left = loop._core.http_connection_count()
     if left:
         logger.warning(
@@ -1167,10 +1218,20 @@ def _finalize_loop(loop, budget: float) -> None:
     default executor. Going straight to close() meant a background task's
     ``finally`` (a metrics flusher, a consumer committing its offsets) and
     an async generator's cleanup never ran at all.
+
+    The budget is one deadline for all three. Each stage used to get the
+    whole budget, async generators none at all -- one whose cleanup
+    awaited held the shutdown for as long as it took -- and on 3.11 a
+    cancelled wait for the executor still joined its thread.
     """
     if loop.is_closed():
         return
-    budget = max(budget, 0.25)  # even at grace=0, one pass to run cleanup that does not await
+    # Even at grace=0, one pass to run cleanup that does not await.
+    deadline = time.monotonic() + max(budget, 0.25)
+
+    def left() -> float:
+        return max(deadline - time.monotonic(), 0.05)
+
     try:
         tasks = [t for t in asyncio.all_tasks(loop) if not t.done()]
         # The eager engine runs a request without an asyncio Task (R-056),
@@ -1187,7 +1248,7 @@ def _finalize_loop(loop, budget: float) -> None:
             for driver in drivers:
                 driver.cancel()
             finished = [_when_finished(loop, driver) for driver in drivers]
-            loop.run_until_complete(asyncio.wait(tasks + finished, timeout=budget))
+            loop.run_until_complete(asyncio.wait(tasks + finished, timeout=left()))
             for task in tasks:
                 if task.done() and not task.cancelled() and task.exception() is not None:
                     loop.call_exception_handler(
@@ -1200,11 +1261,24 @@ def _finalize_loop(loop, budget: float) -> None:
             pending = sum(not t.done() for t in tasks) + sum(not d.done() for d in drivers)
             if pending:
                 logger.warning("cadeloop: %d task(s) still running after cancellation", pending)
-        loop.run_until_complete(loop.shutdown_asyncgens())
-        loop.run_until_complete(asyncio.wait_for(loop.shutdown_default_executor(), budget))
+        try:
+            loop.run_until_complete(asyncio.wait_for(loop.shutdown_asyncgens(), left()))
+        except (TimeoutError, asyncio.TimeoutError):
+            # The executor is still joined: it is the next stage, not this one.
+            logger.warning("cadeloop: async generator cleanup did not finish in time")
+        with warnings.catch_warnings(record=True) as raised:
+            warnings.simplefilter("always")
+            # A timeout, on every version: 3.11's own path joins the
+            # executor's thread even when the wait for it is cancelled.
+            loop.run_until_complete(loop.shutdown_default_executor(timeout=left()))
+        for w in raised:
+            if issubclass(w.category, RuntimeWarning) and "did not finish" in str(w.message):
+                # asyncio's warning for this, logged with the rest of shutdown.
+                logger.warning("cadeloop: default executor still busy at shutdown; not waited for")
+            else:
+                warnings.warn_explicit(w.message, w.category, w.filename, w.lineno)
     except (RuntimeError, TimeoutError, asyncio.TimeoutError) as exc:
-        # A forced exit stopped the loop under us, or the executor would
-        # not finish in time: close anyway.
+        # A forced exit stopped the loop under us: close anyway.
         logger.debug("cadeloop: loop finalization cut short: %r", exc)
 
 
@@ -2299,7 +2373,7 @@ class _SpawnWorker:
     """
 
     __slots__ = ("proc", "sock", "stdin", "idx", "spawned", "broken", "_outq", "_writer",
-                 "_stop_requested", "_closing")
+                 "_stop_requested", "_closing", "_retired")
 
     def __init__(self, proc, sock, stdin, idx, spawned):
         self.proc = proc
@@ -2312,6 +2386,9 @@ class _SpawnWorker:
         self._writer = None
         self._stop_requested = False
         self._closing = False
+        # Set once nothing will take from the queue again (the writer has
+        # exited, or close() has emptied it for the last time).
+        self._retired = False
 
     def alive(self) -> bool:
         return self.proc.poll() is None
@@ -2334,7 +2411,7 @@ class _SpawnWorker:
         so the receiving worker may legally associate it with its own
         (ADR-25).
         """
-        if self.broken or self._stop_requested:
+        if self.broken or self._stop_requested or self._closing:
             return False
         try:
             if timeout is None:
@@ -2343,6 +2420,13 @@ class _SpawnWorker:
                 self._outq.put(conn, timeout=timeout)
         except queue.Full:
             return False
+        if self._retired:
+            # The writer retired between the check above and the put (the
+            # accept thread offers from a snapshot of the live workers):
+            # nothing would ever take this connection or close it, and its
+            # client would wait on it until the snapshot was collected.
+            # Closed now, it at least sees its connection end.
+            self._drop_queued()
         return True
 
     def request_stop(self):
@@ -2379,6 +2463,7 @@ class _SpawnWorker:
             # can be delivered any more.
             self.broken = True
         finally:
+            self._retired = True
             self._drop_queued()
 
     def _drop_queued(self):
@@ -2409,6 +2494,7 @@ class _SpawnWorker:
                         closer.close()
                 except OSError:
                     pass
+        self._retired = True
         self._drop_queued()
 
 
@@ -2495,6 +2581,7 @@ def _spawn_shared_worker(spec, config: Config, idx: int, cpus) -> _SpawnWorker:
         _send_frame(worker, b"HELLO " + json.dumps(header).encode())
     except (OSError, ValueError):
         proc.kill()
+        proc.wait()  # reaped here, not left to Popen's own cleanup
         worker.close()
         raise
     worker.start_writer()
@@ -2526,32 +2613,7 @@ def _serve_multi_spawn(spec: str, host, port, config: Config, n: int):
         )
     if spec.partition(":")[0] == "__main__":
         _check_app_spec(spec)  # raises: a spawned worker has a different __main__
-    # Resolve first: hardcoding AF_INET made every IPv6 host ("::1", an
-    # IPv6-only deployment) fail at bind, even though the single-worker
-    # and fork paths accept them.
-    infos = _socket.getaddrinfo(
-        host, port, type=_socket.SOCK_STREAM, flags=_socket.AI_PASSIVE
-    )
-    if not infos:
-        raise OSError(f"getaddrinfo returned nothing for {host!r}:{port}")
-    family, socktype, proto, _canon, sockaddr = infos[0]
-    lsock = _socket.socket(family, socktype, proto)
-    try:
-        if family == _socket.AF_INET6 and hasattr(_socket, "IPV6_V6ONLY"):
-            # Keep a wildcard IPv6 listener off the IPv4 port, matching
-            # create_server's per-family listeners.
-            lsock.setsockopt(_socket.IPPROTO_IPV6, _socket.IPV6_V6ONLY, 1)
-        if hasattr(_socket, "SO_EXCLUSIVEADDRUSE"):
-            # Windows lets a later socket that sets SO_REUSEADDR bind over
-            # this one and take its connections; the native listener was
-            # already made exclusive, this one -- bound here in Python --
-            # was not.
-            lsock.setsockopt(_socket.SOL_SOCKET, _socket.SO_EXCLUSIVEADDRUSE, 1)
-        lsock.bind(sockaddr)
-        lsock.listen(1024)
-    except OSError:
-        lsock.close()
-        raise
+    listeners = _spawn_listeners(host, port)
     cpus = _allowed_cpus()
     logger.info("cadeloop supervisor: %d workers on http://%s:%s (accept+handoff)", n, host, port)
 
@@ -2590,35 +2652,36 @@ def _serve_multi_spawn(spec: str, host, port, config: Config, n: int):
                 w.proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 w.proc.kill()
+                w.proc.wait()
             w.close()
-        try:
-            lsock.close()
-        except OSError:
-            pass
+        _close_listeners(listeners)
         raise
 
     def _stop_all():
         nonlocal stopping
         stopping = True
         stop_event.set()
-        try:
-            # Wakes a blocked accept() on Linux, where close() alone does
-            # not (the descriptor stays referenced by the call in progress
-            # and the socket keeps listening).
-            lsock.shutdown(_socket.SHUT_RDWR)
-        except OSError:
-            pass
-        try:
-            lsock.close()  # unblocks the accept loop on Windows
-        except OSError:
-            pass
+        for lsock in listeners:
+            try:
+                # Wakes a blocked accept() on Linux, where close() alone
+                # does not (the descriptor stays referenced by the call in
+                # progress and the socket keeps listening).
+                lsock.shutdown(_socket.SHUT_RDWR)
+            except OSError:
+                pass
+        _close_listeners(listeners)  # unblocks the accept loops on Windows
         for w in _live_workers():
             w.request_stop()
 
-    def _accept_loop():
+    # One accept thread per listener, one round-robin over the workers for
+    # all of them: `next()` on a count is a single atomic step.
+    turns = itertools.count()
+    dropped_lock = threading.Lock()
+    dropped = 0
+
+    def _accept_loop(lsock):
         """Distribute connections round-robin over the live workers."""
-        turn = 0
-        dropped = 0
+        nonlocal dropped
         failures = 0
         while not stopping:
             try:
@@ -2654,8 +2717,7 @@ def _serve_multi_spawn(spec: str, host, port, config: Config, n: int):
                 # add or remove workers at any moment.
                 live = [w for w in _live_workers() if w.alive()]
                 for _ in range(len(live)):
-                    w = live[turn % len(live)]
-                    turn += 1
+                    w = live[next(turns) % len(live)]
                     if w.offer(conn):
                         handed = True
                         break
@@ -2663,23 +2725,28 @@ def _serve_multi_spawn(spec: str, host, port, config: Config, n: int):
                     # Every queue is full: a burst, or stalled workers.
                     deadline = time.monotonic() + _HANDOFF_WAIT
                     while not handed and not stopping and time.monotonic() < deadline:
-                        w = live[turn % len(live)]
-                        turn += 1
+                        w = live[next(turns) % len(live)]
                         handed = w.offer(conn, timeout=0.05)
                 if not handed:
-                    dropped += 1
-                    if dropped == 1 or dropped % 100 == 0:
+                    with dropped_lock:
+                        dropped += 1
+                        total = dropped
+                    if total == 1 or total % 100 == 0:
                         logger.warning(
                             "no worker could take a connection (%d dropped so far): "
                             "workers dead or not reading their channels",
-                            dropped,
+                            total,
                         )
             finally:
                 if not handed:
                     conn.close()  # handed: the worker's writer owns it now
 
-    accepter = threading.Thread(target=_accept_loop, name="cadeloop-accept", daemon=True)
-    accepter.start()
+    accepters = [
+        threading.Thread(target=_accept_loop, args=(lsock,), name=f"cadeloop-accept-{i}", daemon=True)
+        for i, lsock in enumerate(listeners)
+    ]
+    for accepter in accepters:
+        accepter.start()
 
     streaks: dict[int, int] = {}
     try:
@@ -2691,7 +2758,7 @@ def _serve_multi_spawn(spec: str, host, port, config: Config, n: int):
                 # only ever enforced after it already had.
                 break
             time.sleep(0.2)
-            if not accepter.is_alive() and not stopping:
+            if not all(a.is_alive() for a in accepters) and not stopping:
                 exc = accept_failure[0] if accept_failure else None
                 logger.error("the accept loop stopped (%r); shutting the pool down", exc)
                 exit_code = 1
@@ -2761,9 +2828,60 @@ def _serve_multi_spawn(spec: str, host, port, config: Config, n: int):
         finally:
             for w in _live_workers():
                 w.close()
-            try:
-                lsock.close()
-            except OSError:
-                pass
+            _close_listeners(listeners)
     if exit_code:
         raise SystemExit(exit_code)
+
+
+def _spawn_listeners(host, port) -> list:
+    """The spawn supervisor's listening sockets: one per address the host
+    resolves to, as ``_listen_all`` binds them for the other worker models.
+
+    It bound only getaddrinfo's FIRST answer. On Windows -- the platform
+    this model exists for -- ``localhost`` resolves to ::1 first and a
+    passive ``None`` to ``::``, and with V6ONLY set every IPv4 client was
+    refused under ``workers > 1`` while ``workers=1`` served it. An address
+    the host cannot use at all is skipped; any other failure is raised,
+    with every socket already bound closed.
+    """
+    listeners = []
+    skipped = None
+    try:
+        for ip, flowinfo, scope_id in _bind_candidates(host, port):
+            v6 = ":" in ip
+            lsock = None
+            try:
+                lsock = _socket.socket(_socket.AF_INET6 if v6 else _socket.AF_INET, _socket.SOCK_STREAM)
+                if v6 and hasattr(_socket, "IPV6_V6ONLY"):
+                    # Keep a wildcard IPv6 listener off the IPv4 port,
+                    # matching create_server's per-family listeners.
+                    lsock.setsockopt(_socket.IPPROTO_IPV6, _socket.IPV6_V6ONLY, 1)
+                if hasattr(_socket, "SO_EXCLUSIVEADDRUSE"):
+                    # Windows lets a later socket that sets SO_REUSEADDR
+                    # bind over this one and take its connections; the
+                    # native listener is exclusive, and so is this one.
+                    lsock.setsockopt(_socket.SOL_SOCKET, _socket.SO_EXCLUSIVEADDRUSE, 1)
+                lsock.bind((ip, port, flowinfo, scope_id) if v6 else (ip, port))
+                lsock.listen(1024)
+            except OSError as exc:
+                if lsock is not None:
+                    lsock.close()
+                if _os_errno(exc) in _UNUSABLE_ADDRESS_ERRNOS:
+                    skipped = exc
+                    continue
+                raise
+            listeners.append(lsock)
+    except BaseException:
+        _close_listeners(listeners)
+        raise
+    if not listeners:
+        raise skipped
+    return listeners
+
+
+def _close_listeners(listeners) -> None:
+    for lsock in listeners:
+        try:
+            lsock.close()
+        except OSError:
+            pass

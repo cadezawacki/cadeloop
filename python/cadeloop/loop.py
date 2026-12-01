@@ -18,6 +18,8 @@ import contextvars
 import errno
 import functools
 import io
+import math
+import numbers
 import os
 import signal as signal_module
 import socket
@@ -57,6 +59,24 @@ def _exception_of_its_own(exc):
     return own.with_traceback(exc.__traceback__)
 
 __all__ = ["Loop"]
+
+
+async def _write_buffer_at_most(transport, limit):
+    """Wait until ``transport`` has at most ``limit`` bytes queued.
+
+    Polled, as there is no event for "the queue fell below N" to wait on --
+    but backing off, 1 ms doubling to 20 ms: a 1 ms poll was a thousand
+    wakeups a second for every transfer to a slow reader. The doubling
+    never sleeps past twice the time the queue took to drain to the
+    limit, and the ``limit`` bytes still queued cover that for the 16 KiB
+    blocks the fallback writes, so the connection is not left idle.
+    """
+    delay = 0.001
+    while transport.get_write_buffer_size() > limit:
+        if transport.is_closing():
+            raise ConnectionResetError("transport closed while sending file")
+        await tasks.sleep(delay)
+        delay = min(delay * 2, 0.02)
 
 _DNS_CACHE_MAX = 1024
 
@@ -116,6 +136,21 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
             raise TypeError(f"resolver_threads must be an int, got {resolver_threads!r}")
         if resolver_threads < 0:
             raise ValueError("resolver_threads must be >= 0")
+        # What Config checks for serve(), checked for a loop built directly
+        # as well. Inverted watermarks were accepted and reported back as
+        # such, and resume_writing() then came while the buffer was still
+        # above the high mark. A NaN TTL made a cache that never hits, an
+        # infinite one a cache that never forgets.
+        if (
+            isinstance(low_water, int)
+            and isinstance(high_water, int)
+            and low_water > high_water
+        ):
+            raise ValueError("low_water must be <= high_water")
+        if isinstance(dns_cache_ttl, bool) or not isinstance(dns_cache_ttl, numbers.Real):
+            raise TypeError(f"dns_cache_ttl must be a number, got {type(dns_cache_ttl).__name__}")
+        if not math.isfinite(dns_cache_ttl) or dns_cache_ttl < 0:
+            raise ValueError(f"dns_cache_ttl must be a finite number >= 0, got {dns_cache_ttl!r}")
         # Backend resolution: explicit arg > CADELOOP_BACKEND env (lets the
         # whole test/bench suite run against a chosen backend, e.g. "rio"
         # on Windows) > "auto".
@@ -263,15 +298,20 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
     def run_forever(self):
         self._check_closed()
         self._check_running()
-        self._set_coroutine_origin_tracking(self.get_debug())
         old_agen_hooks = sys.get_asyncgen_hooks()
-        sys.set_asyncgen_hooks(
-            firstiter=self._asyncgen_firstiter_hook,
-            finalizer=self._asyncgen_finalizer_hook,
-        )
-        events._set_running_loop(self)
-        wakeup = self._install_signal_wakeup()
+        # Everything installed below is undone by the `finally`, including
+        # when installing a later piece fails: a signal wakeup that could
+        # not be set up left this loop as the thread's running loop, and
+        # every loop run on the thread after it refused to start.
+        wakeup = None
         try:
+            self._set_coroutine_origin_tracking(self.get_debug())
+            sys.set_asyncgen_hooks(
+                firstiter=self._asyncgen_firstiter_hook,
+                finalizer=self._asyncgen_finalizer_hook,
+            )
+            events._set_running_loop(self)
+            wakeup = self._install_signal_wakeup()
             self._core.run_forever()
         finally:
             self._remove_signal_wakeup(wakeup)
@@ -1183,8 +1223,7 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
         # claim must not release the running transfer's.
         transport._set_sendfile_active(True)
         try:
-            while transport.get_write_buffer_size() > 0:
-                await tasks.sleep(0.001)
+            await _write_buffer_at_most(transport, 0)
             return await self._sendfile_native_fd(transport, file, offset, count)
         finally:
             transport._set_sendfile_active(False)
@@ -1316,10 +1355,7 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
                     raise ConnectionResetError("transport closed while sending file")
                 transport.write(data)
                 total += len(data)
-                while transport.get_write_buffer_size() > 64 * 1024:
-                    if transport.is_closing():
-                        raise ConnectionResetError("transport closed while sending file")
-                    await tasks.sleep(0.001)
+                await _write_buffer_at_most(transport, 64 * 1024)
             return total
         finally:
             # Synchronous, unlike the reads above: awaiting here would
