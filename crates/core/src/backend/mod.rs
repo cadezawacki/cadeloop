@@ -209,6 +209,16 @@ pub trait IoBackend {
     /// write. Idempotent; a no-op where nothing can safely go early.
     fn release_poller(&mut self) {}
 
+    /// Before the loop's own state is freed: cancel what the kernel may
+    /// still own and reap it, for up to `budget`. Returns how many
+    /// operations are still in flight -- the memory they point into, the
+    /// loop's receive buffers and write queues included, must then never
+    /// be freed. A backend whose operations end synchronously (epoll, the
+    /// portable one) has nothing to wait for.
+    fn quiesce(&mut self, _budget: Duration) -> usize {
+        0
+    }
+
     /// Request cancellation of an in-flight op. MUST tolerate the op having
     /// already completed (ERROR_NOT_FOUND) — the completion is still
     /// delivered via `poll` either way (R-037).

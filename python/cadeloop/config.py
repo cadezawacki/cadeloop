@@ -41,6 +41,9 @@ _BOOL_FIELDS = (
 )
 _USIZE_MAX = sys.maxsize * 2 + 1
 _U32_MAX = 2**32 - 1
+# The RIO completion queue's cap (crates/core/src/backend/rio.rs CQ_MAX):
+# each socket's request queue reserves rio_rq_recv + rio_rq_send of it.
+_RIO_CQ_MAX = 8 * 1024 * 1024
 # field: (minimum, maximum). The maxima are the native integer types these
 # end up in: past them the failure used to surface as an OverflowError
 # from deep inside startup -- after the application's lifespan startup
@@ -270,6 +273,10 @@ class Config:
         # negative value used to reach CoreLoop's usize argument.)
         if self.write_low_water > self.write_high_water:
             raise ValueError("write_low_water must be <= write_high_water")
+        # Each alone fits a u32; their sum is what a request queue reserves,
+        # and past the queue's cap every connection's registration failed.
+        if self.rio_rq_recv + self.rio_rq_send > _RIO_CQ_MAX:
+            raise ValueError(f"rio_rq_recv + rio_rq_send must be <= {_RIO_CQ_MAX}")
 
     @classmethod
     def from_env(cls, prefix: str = "CADELOOP_") -> "Config":

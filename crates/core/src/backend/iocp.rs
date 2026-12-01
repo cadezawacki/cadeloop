@@ -135,6 +135,22 @@ pub(crate) fn ensure_winsock() {
     });
 }
 
+/// SO_UPDATE_CONNECT_CONTEXT after a ConnectEx that succeeded (R-034): 0,
+/// or the error that leaves the socket unusable. Without its connect
+/// context a socket fails getpeername, getsockname and shutdown with
+/// WSAENOTCONN; the result was ignored and the connect reported as made
+/// on a socket that could not be used. libuv fails the connect instead.
+fn update_connect_context(socket: SOCKET) -> u32 {
+    // SAFETY: a socket this backend posted a ConnectEx on; no option value.
+    let rc = unsafe { setsockopt(socket, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, std::ptr::null(), 0) };
+    if rc == SOCKET_ERROR {
+        // SAFETY: reads this thread's last Winsock error.
+        unsafe { WSAGetLastError() as u32 }
+    } else {
+        0
+    }
+}
+
 /// The Winsock error a failed socket completion reports (R-037): the code
 /// `WSAGetOverlappedResult` would have given, from the NTSTATUS alone.
 fn socket_error(status: i32) -> u32 {
@@ -538,6 +554,8 @@ impl Wakeup for IocpWakeup {
 
 pub struct IocpBackend {
     port: Arc<PortHandle>,
+    /// `IoBackend::quiesce` ran out of budget with ops still in flight.
+    quiesce_gave_up: bool,
     slab: OpSlab<IocpOp>,
     /// Pre-allocated entry buffer for GetQueuedCompletionStatusEx (R-030).
     entries: Box<[OVERLAPPED_ENTRY; POLL_BATCH]>,
@@ -694,6 +712,7 @@ impl IocpBackend {
             return Err(win_error());
         }
         Ok(IocpBackend {
+            quiesce_gave_up: false,
             port: Arc::new(PortHandle(port)),
             slab: OpSlab::new(empty_op),
             entries: Box::new(unsafe { zeroed() }),
@@ -1176,7 +1195,7 @@ impl IocpBackend {
             self.on_poll_done(socket, id, status, events, was_cancelled, out);
             return;
         }
-        let os_error = if matches!(kind, OpKind::PipeRead | OpKind::PipeWrite) {
+        let mut os_error = if matches!(kind, OpKind::PipeRead | OpKind::PipeWrite) {
             pipe_error(status)
         } else {
             socket_error(status)
@@ -1213,9 +1232,7 @@ impl IocpBackend {
                 // value reissued, even when the connect raced to success.
                 if os_error == 0 && !was_cancelled {
                     // R-034: SO_UPDATE_CONNECT_CONTEXT on completion.
-                    unsafe {
-                        setsockopt(socket, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, std::ptr::null(), 0);
-                    }
+                    os_error = update_connect_context(socket);
                 }
                 self.slab.release(id);
             }
@@ -1245,7 +1262,7 @@ impl IocpBackend {
     /// Everything reaped goes through `translate_entry`, so it is released
     /// on exactly the evidence a tick would use; the completions themselves
     /// are discarded (teardown has nobody to deliver them to).
-    pub(crate) fn quiesce(&mut self, budget: Duration) -> usize {
+    pub(crate) fn quiesce_ops(&mut self, budget: Duration) -> usize {
         let helper = self.afd.as_ref().map(|a| a.base);
         for id in self.slab.in_flight_ids() {
             let Some(slot) = self.slab.get_mut(id) else { continue };
@@ -1305,7 +1322,10 @@ impl Drop for IocpBackend {
         // all of it before the slab goes.
         // The park timer goes first, while the port it delivers to is open.
         self.hires = None;
-        let left = self.quiesce(DROP_DRAIN_BUDGET);
+        // Already waited out by the loop's own quiesce (`IoBackend::quiesce`)
+        // when that gave up: not a second budget.
+        let budget = if self.quiesce_gave_up { Duration::ZERO } else { DROP_DRAIN_BUDGET };
+        let left = self.quiesce_ops(budget);
         // Accepted connections the transport layer never collected, and
         // sockets parked for reuse: ours alone, so close them.
         for id in self.untaken_accepts.drain() {
@@ -1333,6 +1353,12 @@ impl Drop for IocpBackend {
 }
 
 impl IoBackend for IocpBackend {
+    fn quiesce(&mut self, budget: Duration) -> usize {
+        let left = self.quiesce_ops(budget);
+        self.quiesce_gave_up = left > 0;
+        left
+    }
+
     fn foreign_completions(&self) -> u64 {
         self.foreign_completions + self.dropped_completions
     }
@@ -1714,11 +1740,17 @@ impl IoBackend for IocpBackend {
             )
         };
         if ok != 0 {
-            unsafe {
-                setsockopt(socket, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, std::ptr::null(), 0);
-            }
+            // With no completion packet to follow, the connect is reported
+            // here -- as failed if its context cannot be set. With one, the
+            // completion sets (and checks) it.
             if self.inline_ok(socket) {
-                self.complete_inline(id, 0);
+                match update_connect_context(socket) {
+                    0 => self.complete_inline(id, 0),
+                    err => {
+                        self.retire_unreaped(id);
+                        self.inline_completions.push(Completion::Io { op: id, bytes: 0, os_error: err });
+                    }
+                }
             }
             return Ok(id);
         }
@@ -2340,7 +2372,7 @@ mod tests {
         b.set_watch(raw(&client), true, false).unwrap();
         b.poll(&mut Vec::new(), Some(Duration::ZERO)).unwrap();
         assert_eq!(b.slab.in_flight(), 2, "a pending recv and a pending poll");
-        assert_eq!(b.quiesce(Duration::from_secs(2)), 0);
+        assert_eq!(b.quiesce_ops(Duration::from_secs(2)), 0);
         b.detach_socket(ss);
     }
 
@@ -2464,6 +2496,6 @@ mod tests {
         b.cancel(accept).unwrap();
         b.detach_socket(l6);
         drop(v6);
-        assert_eq!(b.quiesce(Duration::from_secs(2)), 0);
+        assert_eq!(b.quiesce_ops(Duration::from_secs(2)), 0);
     }
 }

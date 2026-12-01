@@ -824,3 +824,14 @@ def test_a_request_whose_client_left_is_reclaimed_either_way(eager, hangup):
     finally:
         loop._core.listener_close(lid)
         loop.close()
+
+
+def test_config_refuses_rio_queues_no_completion_queue_can_hold():
+    """A45: each RIO request-queue depth was checked alone, never their
+    sum -- which is what each socket reserves, past which every
+    registration failed (and which wrapped in a release build)."""
+    with pytest.raises(ValueError, match="rio_rq_recv"):
+        Config(rio_rq_recv=5_000_000, rio_rq_send=5_000_000)
+    with pytest.raises(ValueError, match="rio_rq_recv"):
+        Config(rio_rq_recv=2**31, rio_rq_send=2**31)
+    Config(rio_rq_recv=4 * 1024 * 1024, rio_rq_send=4 * 1024 * 1024)

@@ -47,7 +47,14 @@ use crate::handles::{run_handle, CallArgs, DispatchOutcome, Handle, HandleRef, T
 use crate::net::{self, NetEvent, NetState, Transport};
 use crate::taskfast;
 
+/// How long a dropped loop waits for the kernel to give back what it was
+/// still doing (`LoopState::drop`).
+const DROP_QUIESCE_BUDGET: Duration = Duration::from_secs(1);
+
 pub(crate) struct LoopState {
+    // `reactor` (and with it the backend) is declared, so dropped, before
+    // `net`, whose buffers the backend's operations point into; `drop`
+    // below settles those operations before either goes.
     pub reactor: Reactor<HandleRef>,
     pub net: NetState,
     /// Scratch for per-tick completion copies (reused, no per-tick alloc).
@@ -61,6 +68,23 @@ impl Drop for LoopState {
     /// the cancel counter this drop frees -- and release their references,
     /// so none of them is left holding a cycle (handles.rs module docs).
     fn drop(&mut self) {
+        // A cancelled operation is the kernel's until its completion is
+        // reaped (R-073), and the memory it reads or writes is this state's:
+        // the receive pool, write queues, reap guards, pipe buffers. The
+        // backend reaps what it can as it drops, and on IOCP keeps its own
+        // op slab when the budget runs out -- but these were freed all the
+        // same, right after it. Settled here first; if anything is still in
+        // flight, its memory is kept for good as well, as the slab is.
+        // (Epoll's operations end synchronously: nothing to wait for.)
+        let left = self.reactor.backend_mut().quiesce(DROP_QUIESCE_BUDGET);
+        if left > 0 {
+            std::mem::forget(std::mem::take(&mut self.net.buffers));
+            std::mem::forget(std::mem::take(&mut self.net.reap_guards));
+            std::mem::forget(std::mem::take(&mut self.net.closed_pipe_ops));
+            std::mem::forget(std::mem::take(&mut self.net.ops));
+            std::mem::forget(std::mem::take(&mut self.net.transports));
+            std::mem::forget(std::mem::take(&mut self.net.datagrams));
+        }
         let mut pending: Vec<HandleRef> = self.reactor.clear_pending();
         pending.extend(std::mem::take(&mut self.net.ready_scratch).into_iter().map(HandleRef));
         pending.extend(self.net.readers.drain().map(|(_, h)| HandleRef(h)));
