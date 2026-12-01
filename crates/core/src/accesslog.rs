@@ -26,7 +26,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -71,12 +71,20 @@ pub struct LineLog {
     stamp: [u8; 19],
     /// Records dropped since the log last said so.
     dropped: u64,
-    /// Records dropped in all, for `stats()`.
+    /// Records not enqueued (backlog or disconnected writer).
     pub total_dropped: u64,
+    /// Records in batches whose write/flush failed. Separate because the
+    /// OS may have accepted a partial batch before reporting an error.
+    write_failed_records: Arc<AtomicU64>,
+}
+
+struct Chunk {
+    bytes: Vec<u8>,
+    records: u64,
 }
 
 struct Writer {
-    tx: Option<Sender<Vec<u8>>>,
+    tx: Option<Sender<Chunk>>,
     queued: Arc<AtomicUsize>,
     done: Receiver<()>,
 }
@@ -85,17 +93,19 @@ impl LineLog {
     /// `path`: a file to append to, `-` for standard output, or None for
     /// a log nobody writes (its records are formatted nowhere).
     pub fn open(path: Option<&str>, format: Format) -> std::io::Result<LineLog> {
+        let write_failed_records = Arc::new(AtomicU64::new(0));
         let writer = match path {
             None => None,
             Some(path) => {
                 let target = Target::open(path)?;
-                let (tx, rx) = mpsc::channel::<Vec<u8>>();
+                let (tx, rx) = mpsc::channel::<Chunk>();
                 let (done_tx, done) = mpsc::channel::<()>();
                 let queued = Arc::new(AtomicUsize::new(0));
                 let counter = queued.clone();
+                let failed = write_failed_records.clone();
                 std::thread::Builder::new()
                     .name("cadeloop-access-log".into())
-                    .spawn(move || write_loop(rx, target, counter, done_tx))?;
+                    .spawn(move || write_loop(rx, target, counter, failed, done_tx))?;
                 Some(Writer { tx: Some(tx), queued, done })
             }
         };
@@ -108,7 +118,12 @@ impl LineLog {
             stamp: [0; 19],
             dropped: 0,
             total_dropped: 0,
+            write_failed_records,
         })
+    }
+
+    pub fn write_failed_records(&self) -> u64 {
+        self.write_failed_records.load(Ordering::Relaxed)
     }
 
     /// Format one finished request, stamped with the current time. Does
@@ -183,6 +198,7 @@ impl LineLog {
             return;
         }
         let mut chunk = Vec::with_capacity(self.lines.len() + 64);
+        let missed = self.dropped;
         if self.dropped > 0 {
             match self.format {
                 Format::Text => {
@@ -196,10 +212,15 @@ impl LineLog {
         }
         chunk.extend_from_slice(&self.lines);
         self.lines.clear();
-        self.pending = 0;
-        writer.queued.fetch_add(chunk.len(), Ordering::Relaxed);
-        if let Some(tx) = &writer.tx {
-            let _ = tx.send(chunk);
+        let records = std::mem::take(&mut self.pending);
+        let size = chunk.len();
+        writer.queued.fetch_add(size, Ordering::Relaxed);
+        let sent = writer.tx.as_ref().is_some_and(|tx| tx.send(Chunk { bytes: chunk, records }).is_ok());
+        if !sent {
+            // Receiver exited: no thread will release this byte charge.
+            writer.queued.fetch_sub(size, Ordering::Relaxed);
+            self.dropped = missed + records;
+            self.total_dropped += records;
         }
     }
 
@@ -303,12 +324,12 @@ impl Target {
         Ok(Target::File { path, file, checked: Instant::now() })
     }
 
-    fn write(&mut self, chunk: &[u8]) {
+    fn write(&mut self, chunk: &[u8]) -> std::io::Result<()> {
         match self {
             Target::Stdout => {
                 let mut out = std::io::stdout().lock();
-                let _ = out.write_all(chunk);
-                let _ = out.flush();
+                out.write_all(chunk)?;
+                out.flush()
             }
             Target::File { path, file, checked } => {
                 if checked.elapsed() >= REOPEN_CHECK {
@@ -322,10 +343,9 @@ impl Target {
                         }
                     }
                 }
-                // A failed write (disk full, file gone) loses this chunk
-                // and nothing else: there is nowhere to report it but the
-                // log that just failed.
-                let _ = file.write_all(chunk);
+                // The writer counts a failed batch; the loop's stats do
+                // not depend on this file being writable to report it.
+                file.write_all(chunk)
             }
         }
     }
@@ -358,10 +378,18 @@ fn moved_away(path: &PathBuf, _file: &File) -> bool {
     std::fs::metadata(path).is_err()
 }
 
-fn write_loop(rx: Receiver<Vec<u8>>, mut target: Target, queued: Arc<AtomicUsize>, done: Sender<()>) {
+fn write_loop(
+    rx: Receiver<Chunk>,
+    mut target: Target,
+    queued: Arc<AtomicUsize>,
+    failed: Arc<AtomicU64>,
+    done: Sender<()>,
+) {
     while let Ok(chunk) = rx.recv() {
-        target.write(&chunk);
-        queued.fetch_sub(chunk.len(), Ordering::Relaxed);
+        if target.write(&chunk.bytes).is_err() {
+            failed.fetch_add(chunk.records, Ordering::Relaxed);
+        }
+        queued.fetch_sub(chunk.bytes.len(), Ordering::Relaxed);
     }
     let _ = done.send(());
 }
@@ -447,7 +475,7 @@ mod tests {
     fn a_writer_that_falls_behind_drops_and_says_so() {
         let mut log = LineLog::open(None, Format::Text).unwrap();
         // A writer whose queue is already full, with nobody reading it.
-        let (tx, _rx) = mpsc::channel::<Vec<u8>>();
+        let (tx, _rx) = mpsc::channel::<Chunk>();
         let (_done_tx, done) = mpsc::channel::<()>();
         let queued = Arc::new(AtomicUsize::new(QUEUE_LIMIT));
         log.writer = Some(Writer { tx: Some(tx), queued: queued.clone(), done });
@@ -462,10 +490,50 @@ mod tests {
         log.format_line(Duration::new(0, 0), "-", "GET", b"/later", 200, 1.0);
         log.pending += 1;
         log.hand_off();
-        let chunk = String::from_utf8(_rx.try_recv().unwrap()).unwrap();
+        let chunk = String::from_utf8(_rx.try_recv().unwrap().bytes).unwrap();
         assert!(chunk.starts_with("# access log fell behind: 3 record(s) dropped\n"), "{chunk}");
         assert!(chunk.contains("/later"));
         assert_eq!(log.dropped, 0);
+    }
+
+    #[test]
+    fn disconnected_writer_releases_charge_and_counts_records() {
+        let mut log = LineLog::open(None, Format::Text).unwrap();
+        let (tx, rx) = mpsc::channel::<Chunk>();
+        drop(rx);
+        let (_done_tx, done) = mpsc::channel::<()>();
+        let queued = Arc::new(AtomicUsize::new(0));
+        log.writer = Some(Writer { tx: Some(tx), queued: queued.clone(), done });
+        log.record("-", "GET", b"/", 200, 1.0);
+        log.hand_off();
+        assert_eq!(queued.load(Ordering::Relaxed), 0);
+        assert_eq!(log.total_dropped, 1);
+    }
+
+    #[test]
+    fn writer_counts_a_failed_batch_and_releases_charge() {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("cadeloop-accesslog-failed-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("access.log");
+        std::fs::write(&path, b"").unwrap();
+        // A read-only handle is an ordinary injected write failure, with
+        // no dependency on a full disk or a platform-specific device.
+        let target =
+            Target::File { path: path.clone(), file: File::open(&path).unwrap(), checked: Instant::now() };
+        let (tx, rx) = mpsc::channel::<Chunk>();
+        let (done_tx, done) = mpsc::channel::<()>();
+        let queued = Arc::new(AtomicUsize::new(3));
+        let failed = Arc::new(AtomicU64::new(0));
+        tx.send(Chunk { bytes: b"ok\n".to_vec(), records: 1 }).unwrap();
+        drop(tx);
+        write_loop(rx, target, queued.clone(), failed.clone(), done_tx);
+        assert!(done.try_recv().is_ok());
+        assert_eq!(queued.load(Ordering::Relaxed), 0);
+        assert_eq!(failed.load(Ordering::Relaxed), 1);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     /// Properties, over generated input: the target is the one field of a

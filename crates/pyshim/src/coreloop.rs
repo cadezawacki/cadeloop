@@ -966,7 +966,7 @@ impl CoreLoop {
         // R-122 "close with pending ops": tear down every live connection
         // and listener (cancels in-flight kernel ops), then drop all
         // pending work outside the cell.
-        let (handles, py_refs, net_events) = self.state.with(|st| {
+        let (handles, py_refs, net_events, access, access_sink) = self.state.with(|st| {
             let tids: Vec<u64> = st.net.transports.keys().copied().collect();
             for tid in tids {
                 net::teardown(&mut st.net, st.reactor.backend_mut(), tid, None);
@@ -1039,7 +1039,13 @@ impl CoreLoop {
             // &mut, and a finalizer reached by one of those decrefs can
             // re-enter the loop and alias the state. Move them out and drop
             // after leaving the cell, exactly as the tick path does.
-            (dropped, dropped_py, std::mem::take(&mut st.net.events))
+            (
+                dropped,
+                dropped_py,
+                std::mem::take(&mut st.net.events),
+                st.net.access.take(),
+                st.net.access_sink.take(),
+            )
         })?;
         for h in &handles {
             h.get().release(py);
@@ -1047,6 +1053,11 @@ impl CoreLoop {
         drop(handles);
         drop(py_refs);
         drop(net_events);
+        drop(access_sink);
+        // close() discards queued Python callbacks, including a tap; the
+        // native writer still owns a real resource and must be retired.
+        // serve() explicitly closes the access log first to flush the tap.
+        self.retire_access_log(py, access);
         self.drain_graveyards(py)?;
         Ok(())
     }
@@ -1481,9 +1492,10 @@ impl CoreLoop {
     /// receiving (peername, method, target_bytes, status, duration_ms).
     #[pyo3(signature = (sink=None))]
     fn set_access_log(&self, sink: Option<Bound<'_, PyAny>>) -> PyResult<()> {
-        self.with_net(|net, _| {
-            net.access_sink = sink.map(|s| s.unbind());
-        })
+        self.check_closed()?;
+        let old = self.with_net(|net, _| std::mem::replace(&mut net.access_sink, sink.map(Bound::unbind)))?;
+        drop(old);
+        Ok(())
     }
 
     /// R-140: start the native access log (`accesslog`). `path` is a file
@@ -1498,6 +1510,7 @@ impl CoreLoop {
         format: &str,
         tap: Option<Bound<'_, PyAny>>,
     ) -> PyResult<()> {
+        slf.get().check_closed()?;
         let format = crate::accesslog::Format::parse(format).ok_or_else(|| {
             PyValueError::new_err(format!("access log format must be 'text' or 'json', got {format:?}"))
         })?;
@@ -2131,6 +2144,9 @@ impl CoreLoop {
             if let Some(access) = st.net.access.as_ref() {
                 access.visit_refs(&visit)?;
             }
+            if let Some(sink) = st.net.access_sink.as_ref() {
+                visit.call(sink)?;
+            }
             for h in st.reactor.pending_iter() {
                 h.get().visit_refs(&visit)?;
             }
@@ -2149,7 +2165,8 @@ impl CoreLoop {
             return;
         }
         self.snaps.clear(py);
-        if let Ok(access) = self.state.with(|st| st.net.access.take()) {
+        if let Ok((access, sink)) = self.state.with(|st| (st.net.access.take(), st.net.access_sink.take())) {
+            drop(sink);
             self.retire_access_log(py, access);
         }
         let Ok(handles) = self.state.with(|st| {
@@ -2245,11 +2262,12 @@ impl CoreLoop {
         d.set_item("timers_len", timers)?;
         // The native access log: requests recorded, and records lost to a
         // writer that fell behind or a tap that could not be called.
-        if let Some((records, dropped)) =
-            self.with_net(|net, _| net.access.as_ref().map(|a| (a.total_records, a.total_dropped())))?
-        {
+        if let Some((records, dropped, write_failed)) = self.with_net(|net, _| {
+            net.access.as_ref().map(|a| (a.total_records, a.total_dropped(), a.write_failed_records()))
+        })? {
             d.set_item("access_log_records", records)?;
             d.set_item("access_log_dropped", dropped)?;
+            d.set_item("access_log_write_failed_records", write_failed)?;
         }
         d.set_item("connections", netstats.0)?;
         d.set_item("listeners", netstats.1)?;

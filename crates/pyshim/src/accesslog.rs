@@ -60,7 +60,11 @@ impl AccessLog {
     /// Records lost in all: by a writer that fell behind, or a tap that
     /// could not be called.
     pub(crate) fn total_dropped(&self) -> u64 {
-        self.lines.total_dropped + self.tap_dropped
+        self.lines.total_dropped + self.lines.write_failed_records() + self.tap_dropped
+    }
+
+    pub(crate) fn write_failed_records(&self) -> u64 {
+        self.lines.write_failed_records()
     }
 
     /// Record one finished request. Runs in the state cell: no Python

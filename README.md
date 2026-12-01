@@ -1178,9 +1178,12 @@ What to know:
 - Lines reach the writer once per tick and the file as fast as it takes
   them. If the writer falls more than 8 MiB behind, new records are dropped
   and counted, and the count is written into the log when it catches up.
-  `loop.stats()` reports `access_log_records` and `access_log_dropped`.
-- A process killed outright loses the lines of its last tick; a normal
-  shutdown writes everything.
+  `loop.stats()` reports `access_log_records` and `access_log_dropped`
+  while the log is open. The latter includes
+  `access_log_write_failed_records`, the number of records in batches
+  affected by a writer I/O error (some may have been partially written).
+- A process killed outright may lose queued lines; a normal shutdown
+  attempts to flush them within the writer's shutdown budget.
 - It does not go through `logging`, so handlers and filters do not apply.
   `access_log=True` still does, and both can be on at once.
 
