@@ -1553,14 +1553,11 @@ pub(crate) fn reap_at_close(py: Python<'_>, net: &mut NetState, backend: Backend
     let mut comps: Vec<Completion> = Vec::new();
     let deadline = Instant::now() + CLOSE_REAP_BUDGET;
     loop {
-        // Accepts too: a cancelled AcceptEx owns the socket it pre-created,
-        // and only reaping its completion closes it. Waiting on guards and
-        // pipes alone left every pooled accept socket of every listener the
-        // close tore down -- 64 apiece by default -- open for good.
-        let ops_left = net.ops.values().any(|t| {
-            matches!(t, OpTarget::PipeRead { .. } | OpTarget::PipeWrite { .. } | OpTarget::Accept(_))
-        });
-        if net.reap_guards.is_empty() && !ops_left {
+        // All remaining targets belong to the cancelled operations. Stream
+        // receives own a slot reference in OpTarget::Recv (not reap_guards),
+        // and accepts own their pre-created sockets. Waiting only on the
+        // guards, pipes and accepts skipped an ordinary idle stream recv.
+        if net.reap_guards.is_empty() && net.ops.is_empty() {
             break;
         }
         comps.clear();
@@ -2769,10 +2766,11 @@ pub(crate) fn listener_remove(net: &mut NetState, backend: Backend<'_>, lid: u64
     }
     match listener.kind {
         ListenerKind::Factory(factory) => net.graveyard_py.push(factory),
-        ListenerKind::Http { app, pyloop, state, .. } => {
+        ListenerKind::Http { app, pyloop, state, tls, .. } => {
             net.graveyard_py.push(app);
             net.graveyard_py.push(pyloop);
             net.graveyard_py.push(state);
+            net.graveyard_py.extend(tls);
         }
     }
 }

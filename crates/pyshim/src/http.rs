@@ -4052,6 +4052,7 @@ pub struct AppTask {
     coro: Py<PyAny>,
     pyloop: Py<PyAny>,
     finished: bool,
+    cancelled: bool,
     must_cancel: bool,
     /// The message of the cancel() that latched `must_cancel`
     /// (Task._cancel_message). anyio tells its own cancellations from
@@ -4147,16 +4148,35 @@ impl AppTask {
     }
 
     fn cancelled(&self) -> bool {
-        false
+        self.cancelled
     }
 
     fn cancelling(&self) -> u32 {
         self.cancels_requested
     }
 
-    fn uncancel(&mut self) -> u32 {
-        self.cancels_requested = self.cancels_requested.saturating_sub(1);
-        self.cancels_requested
+    fn uncancel(slf: &Bound<'_, Self>) -> u32 {
+        let mut this = slf.borrow_mut();
+        // Task.uncancel changes nothing when no cancellation is counted.
+        if this.cancels_requested == 0 {
+            return 0;
+        }
+        this.cancels_requested -= 1;
+        let remaining = this.cancels_requested;
+        // 3.13 Task.uncancel rescinds a not-yet-delivered cancellation
+        // when the count reaches zero; 3.11 and 3.12 leave it latched. The message is dropped after the borrow:
+        // a decref is never made while this object is mutably borrowed.
+        #[cfg(Py_3_13)]
+        let rescinded = if remaining == 0 {
+            this.must_cancel = false;
+            this.cancel_msg.take()
+        } else {
+            None
+        };
+        drop(this);
+        #[cfg(Py_3_13)]
+        drop(rescinded);
+        remaining
     }
 
     /// asyncio.Task private surface read directly (not called) by anyio's
@@ -4291,6 +4311,7 @@ impl AppTask {
                 coro,
                 pyloop,
                 finished: false,
+                cancelled: false,
                 must_cancel: false,
                 cancel_msg: None,
                 cancels_requested: 0,
@@ -4504,6 +4525,12 @@ impl AppTask {
                     }
                 }
                 Err(e) => {
+                    // cancelled() describes the terminal outcome, not
+                    // whether cancel() was ever requested (an app may
+                    // catch CancelledError and continue successfully).
+                    if e.is_instance(py, cancelled_error_type(py)?.bind(py)) {
+                        slf.borrow_mut().cancelled = true;
+                    }
                     if let Err(fatal) = app_failure(py, core, tid, epoch, e) {
                         // SystemExit or KeyboardInterrupt, going on out of
                         // the loop: the coroutine that raised it is
