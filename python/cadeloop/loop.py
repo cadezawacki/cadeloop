@@ -36,6 +36,7 @@ from asyncio import base_events, constants, events, format_helpers, futures, tas
 # routed, filtered and silenced through logging.getLogger("asyncio") by
 # applications and test harnesses alike.
 from asyncio.log import logger
+from collections import OrderedDict
 
 from . import _core
 from .tcp import _PY312, _PY313, TcpSurface, _DatagramTransport, _fileno, _seekable
@@ -56,6 +57,8 @@ def _exception_of_its_own(exc):
     return own.with_traceback(exc.__traceback__)
 
 __all__ = ["Loop"]
+
+_DNS_CACHE_MAX = 1024
 
 _MILESTONES = {
     "tcp": "TCP transports arrive with the IOCP backend in milestone M1",
@@ -212,7 +215,7 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
         self._exception_handler = None
         self._default_executor = None
         self._executor_shutdown_called = False
-        self._dns_cache: dict = {}
+        self._dns_cache: OrderedDict = OrderedDict()
         # R-055: off by default (matches the AbstractEventLoop contract —
         # real asyncio.getaddrinfo never caches). cadeloop.Config/serve()
         # default this on (documented: RFC TTLs ignored) since a short
@@ -426,6 +429,7 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
             self._resolver.shutdown(wait=False, cancel_futures=True)
             self._resolver = None
         self._dns_inflight.clear()
+        self._dns_cache.clear()
         self._core.close()
 
     def _check_closed(self):
@@ -607,12 +611,18 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
     # numeric hosts (TcpSurface._ensure_resolved).
 
     async def getaddrinfo(self, host, port, *, family=0, type=0, proto=0, flags=0):
+        self._check_closed()
         key = (host, port, family, type, proto, flags)
         if self._dns_cache_enabled:
             hit = self._dns_cache.get(key)
-            if hit is not None and hit[0] > self.time():
-                self._dns_cache_hits += 1
-                return hit[1]
+            if hit is not None:
+                if hit[0] > self.time():
+                    self._dns_cache_hits += 1
+                    self._dns_cache.move_to_end(key)
+                    # socket.getaddrinfo returns a mutable list of immutable
+                    # address tuples. Never expose the cache's own list.
+                    return list(hit[1]) if isinstance(hit[1], list) else hit[1]
+                del self._dns_cache[key]
         if self._resolver_threads:
             shared = self._dns_inflight.get(key)
             if shared is None:
@@ -646,10 +656,15 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
         return result
 
     def _remember_lookup(self, key, result):
-        if self._dns_cache_enabled:
-            if len(self._dns_cache) > 1024:
-                self._dns_cache.clear()
-            self._dns_cache[key] = (self.time() + self._dns_cache_ttl, result)
+        if self._dns_cache_enabled and self._dns_cache_ttl > 0:
+            # The non-coalesced caller also receives the original result.
+            # Keep a private copy on insertion, and evict one LRU entry
+            # rather than invalidating every hot name at the capacity cliff.
+            stored = list(result) if isinstance(result, list) else result
+            self._dns_cache[key] = (self.time() + self._dns_cache_ttl, stored)
+            self._dns_cache.move_to_end(key)
+            if len(self._dns_cache) > _DNS_CACHE_MAX:
+                self._dns_cache.popitem(last=False)
 
     def _resolver_pool(self):
         self._check_closed()

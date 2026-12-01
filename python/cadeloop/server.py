@@ -1567,11 +1567,10 @@ class _AccessLog:
 def _arm_timeout_sweep(loop, config: Config):
     """R-080: arm the coarse repeating timer driving the head/idle
     timeout sweep. Interval adapts so short (test-sized) timeouts still
-    fire promptly; 0/negative timeouts disable their window natively."""
+    fire promptly; 0 disables the corresponding window, not housekeeping
+    for lingering closes and disconnected request drivers."""
     windows = [t for t in (config.request_line_timeout, config.keepalive_idle) if t and t > 0]
-    if not windows:
-        return
-    interval = max(0.05, min(1.0, min(windows) / 4))
+    interval = max(0.05, min(1.0, min(windows) / 4)) if windows else 1.0
 
     def sweep():
         loop._core.http_sweep()

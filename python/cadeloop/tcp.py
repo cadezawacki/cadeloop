@@ -364,7 +364,13 @@ class Server(asyncio.AbstractServer):
             return
         waiter = self._loop.create_future()
         self._waiters.append(waiter)
-        await waiter
+        try:
+            await waiter
+        finally:
+            # _wakeup takes the whole list once the server closes. Until
+            # then, cancelled waits must not accumulate for its lifetime.
+            if self._waiters is not None:
+                self._waiters.remove(waiter)
 
     async def __aenter__(self):
         return self
