@@ -548,6 +548,21 @@ every test on both. Two deliberate differences from CPython 3.11–3.13: a
 `BufferedProtocol` with a `bytearray` buffer gets correct data, and `close()`
 works when the peer closed while reading was paused (both paths).
 
+### Pipes on Windows
+
+Windows has no readiness signal for pipes. cadeloop waits on one with a
+zero-byte read instead (ADR-52), so pipes work where asyncio's Windows
+loops take sockets only.
+
+| | pipes |
+|---|---|
+| `add_reader` | overlapped, plain (`os.pipe()`, `subprocess`) and non-blocking pipes, as C runtime descriptors or HANDLEs |
+| `add_writer` | `NotImplementedError`: nothing signals that a pipe has room. Use `connect_write_pipe()` |
+| `connect_read_pipe` / `connect_write_pipe` | overlapped pipes through the completion port; plain pipes by readiness (read) and a writer thread (write) |
+
+A non-blocking pipe (`os.set_blocking(fd, False)`) cannot wait, so its
+watch polls it, at most 16 ms apart.
+
 ### `loop.stats()`
 
 A dict of counters, cheap to read; `--stats-endpoint` serves it as JSON.

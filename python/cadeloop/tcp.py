@@ -118,6 +118,32 @@ def _fileno(fd):
     return fileno
 
 
+def _pipe_handle(fd, fileno):
+    """Windows: the HANDLE a watch on ``fileno`` reads through if it is not
+    a socket (ADR-52), or None to try the number itself as a HANDLE.
+
+    A number alone is ambiguous there: C runtime descriptors (``os.pipe()``,
+    ``sys.stdin.fileno()``, any file object) and raw HANDLEs are both small
+    integers. Descriptors are what ``fileno()`` means to Python, so they win,
+    except for the objects whose ``fileno()`` is documented to be the HANDLE
+    itself. The core tries sockets before any of this.
+    """
+    if not isinstance(fd, int):
+        from asyncio.windows_utils import PipeHandle
+        from multiprocessing.connection import PipeConnection
+
+        if isinstance(fd, (PipeHandle, PipeConnection)):
+            return fileno
+    import msvcrt
+
+    try:
+        handle = msvcrt.get_osfhandle(fileno)
+    except (OSError, OverflowError, ValueError):
+        return None
+    # -2: a descriptor with no stream behind it (stdin in a GUI process).
+    return handle if handle >= 0 else None
+
+
 def _seekable(file):
     """Whether the sendfile paths may set `file`'s position. They restore
     it (and the fallbacks start from `offset` even when it is 0), but a
@@ -1169,13 +1195,21 @@ class TcpSurface:
     # -- readiness callbacks (R-057) ---------------------------------------
 
     def add_reader(self, fd, callback, *args):
-        self._core.add_reader(self._ensure_fd_no_transport(fd), callback, *args)
+        fileno = self._ensure_fd_no_transport(fd)
+        if sys.platform == "win32":
+            self._core.add_reader(fileno, callback, *args, pipe_handle=_pipe_handle(fd, fileno))
+        else:
+            self._core.add_reader(fileno, callback, *args)
 
     def remove_reader(self, fd):
         return self._core.remove_reader(self._ensure_fd_no_transport(fd))
 
     def add_writer(self, fd, callback, *args):
-        self._core.add_writer(self._ensure_fd_no_transport(fd), callback, *args)
+        fileno = self._ensure_fd_no_transport(fd)
+        if sys.platform == "win32":
+            self._core.add_writer(fileno, callback, *args, pipe_handle=_pipe_handle(fd, fileno))
+        else:
+            self._core.add_writer(fileno, callback, *args)
 
     def remove_writer(self, fd):
         return self._core.remove_writer(self._ensure_fd_no_transport(fd))

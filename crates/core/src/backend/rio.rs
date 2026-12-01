@@ -677,6 +677,18 @@ impl IoBackend for RioBackend {
         self.inner.set_watch(socket, readable, writable)
     }
 
+    fn set_pipe_watch(
+        &mut self,
+        key: RawSocket,
+        handle: RawSocket,
+        readable: bool,
+        writable: bool,
+    ) -> io::Result<()> {
+        // Pipe watches post to the shared port under KEY_PIPE, which the
+        // dequeue below hands to the inner backend like any non-RIO key.
+        self.inner.set_pipe_watch(key, handle, readable, writable)
+    }
+
     fn detach_socket(&mut self, socket: RawSocket) {
         if let Some((_rq, reserve)) = self.rqs.remove(&socket) {
             // The RQ handle dies with closesocket; its outstanding

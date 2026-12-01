@@ -799,6 +799,49 @@ impl CoreLoop {
 /// "am I attached?" probe (a `__tls_get_addr` call in a cdylib) buys
 /// nothing here.
 #[inline]
+/// `set_watch`, and on Windows, for a number that is not a socket, a pipe
+/// watch: through `pipe_handle` (the HANDLE a C runtime descriptor maps
+/// to) when given, else through the number as a raw HANDLE (ADR-52).
+fn start_watch(
+    backend: &mut (dyn cadeloop_core::backend::IoBackend + Send),
+    sock: RawSocket,
+    pipe_handle: Option<u64>,
+    readable: bool,
+    writable: bool,
+) -> std::io::Result<()> {
+    let res = backend.set_watch(sock, readable, writable);
+    #[cfg(windows)]
+    if let Err(e) = &res {
+        // What asking a non-socket for its base handle answers: WSAENOTSOCK,
+        // or WSAEOPNOTSUPP where the request reaches the handle's own driver
+        // (Wine; some layered providers). The pipe path checks for itself
+        // that it was given no socket.
+        const WSAENOTSOCK: i32 = 10038;
+        const WSAEOPNOTSUPP: i32 = 10045;
+        if matches!(e.raw_os_error(), Some(WSAENOTSOCK | WSAEOPNOTSUPP)) {
+            let handle = pipe_handle.map_or(sock, |h| h as RawSocket);
+            return match backend.set_pipe_watch(sock, handle, readable, writable) {
+                // Not a pipe either: the socket path's own answer.
+                Err(pe) if pe.raw_os_error() == Some(WSAENOTSOCK) => res,
+                other => other,
+            };
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = pipe_handle;
+    res
+}
+
+/// A watch the backend refused: what it cannot do is NotImplementedError,
+/// as asyncio's loops raise for unsupported operations; the rest as
+/// `net::io_error`.
+fn watch_error(e: std::io::Error) -> PyErr {
+    if e.kind() == std::io::ErrorKind::Unsupported && e.raw_os_error().is_none() {
+        return pyo3::exceptions::PyNotImplementedError::new_err(e.to_string());
+    }
+    net::io_error(e)
+}
+
 fn release_batch(py: Python<'_>, batch: &mut VecDeque<HandleRef>) {
     for token in batch.drain(..) {
         release_token(py, token);
@@ -1929,6 +1972,39 @@ impl CoreLoop {
     // transports (python/cadeloop/_winpipes.py) — pipes are not the hot
     // path, so there is no native-transport machinery here.
 
+    /// Is the pipe HANDLE synchronous (opened without FILE_FLAG_OVERLAPPED)?
+    /// Such a pipe cannot be read through the completion port without
+    /// blocking the loop; `connect_read_pipe` drives it by readiness
+    /// instead (ADR-52).
+    #[staticmethod]
+    fn pipe_is_synchronous(handle: u64) -> PyResult<bool> {
+        #[cfg(windows)]
+        {
+            cadeloop_core::backend::pipe_is_synchronous(handle as usize).map_err(watch_error)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = handle;
+            Err(pyo3::exceptions::PyNotImplementedError::new_err("Windows pipes only"))
+        }
+    }
+
+    /// Cancel the synchronous I/O the thread `thread_id` (a native id, as
+    /// `threading.get_native_id()` gives) is blocked in. True if there was
+    /// some. How a synchronous pipe's writer thread is stopped mid-write.
+    #[staticmethod]
+    fn cancel_thread_io(thread_id: u32) -> PyResult<bool> {
+        #[cfg(windows)]
+        {
+            cadeloop_core::backend::cancel_thread_io(thread_id).map_err(net::io_error)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = thread_id;
+            Err(pyo3::exceptions::PyNotImplementedError::new_err("Windows only"))
+        }
+    }
+
     /// Associate a pipe HANDLE with the backend's completion port.
     fn pipe_register(&self, handle: u64) -> PyResult<()> {
         self.check_closed()?;
@@ -1990,13 +2066,17 @@ impl CoreLoop {
 
     // ---- readiness watches (R-057) ---------------------------------------
 
-    #[pyo3(signature = (fd, callback, *args))]
+    /// `pipe_handle` (Windows): the HANDLE `fd` names as a C runtime
+    /// descriptor (`msvcrt.get_osfhandle`), for when `fd` turns out not to
+    /// be a socket; without it `fd` is tried as a raw HANDLE (ADR-52).
+    #[pyo3(signature = (fd, callback, *args, pipe_handle=None))]
     fn add_reader(
         &self,
         py: Python<'_>,
         fd: u64,
         callback: Bound<'_, PyAny>,
         args: Bound<'_, PyTuple>,
+        pipe_handle: Option<u64>,
     ) -> PyResult<Py<Handle>> {
         self.check_closed()?;
         let handle = self
@@ -2008,7 +2088,7 @@ impl CoreLoop {
         self.with_net(|net, reactor| -> std::io::Result<()> {
             let displaced = net.readers.insert(sock, token);
             let w = net.writers.contains_key(&sock);
-            if let Err(e) = reactor.backend_mut().set_watch(sock, true, w) {
+            if let Err(e) = start_watch(reactor.backend_mut(), sock, pipe_handle, true, w) {
                 // Undo the map change. Leaving it makes the loop claim a
                 // watcher the backend refused to register -- `remove_reader`
                 // returns True for an fd nothing is watching -- and silently
@@ -2028,7 +2108,7 @@ impl CoreLoop {
             }
             Ok(())
         })?
-        .map_err(net::io_error)?;
+        .map_err(watch_error)?;
         self.drain_graveyards(py)?;
         Ok(handle)
     }
@@ -2063,13 +2143,16 @@ impl CoreLoop {
         Ok(removed)
     }
 
-    #[pyo3(signature = (fd, callback, *args))]
+    /// `pipe_handle`: as for `add_reader`, so that a pipe is refused with a
+    /// reason rather than as a non-socket.
+    #[pyo3(signature = (fd, callback, *args, pipe_handle=None))]
     fn add_writer(
         &self,
         py: Python<'_>,
         fd: u64,
         callback: Bound<'_, PyAny>,
         args: Bound<'_, PyTuple>,
+        pipe_handle: Option<u64>,
     ) -> PyResult<Py<Handle>> {
         self.check_closed()?;
         let handle = self
@@ -2081,7 +2164,7 @@ impl CoreLoop {
         self.with_net(|net, reactor| -> std::io::Result<()> {
             let displaced = net.writers.insert(sock, token);
             let r = net.readers.contains_key(&sock);
-            if let Err(e) = reactor.backend_mut().set_watch(sock, r, true) {
+            if let Err(e) = start_watch(reactor.backend_mut(), sock, pipe_handle, r, true) {
                 // Same rollback as add_reader: see the note there.
                 let ours = match displaced {
                     Some(prev) => net.writers.insert(sock, prev),
@@ -2097,7 +2180,7 @@ impl CoreLoop {
             }
             Ok(())
         })?
-        .map_err(net::io_error)?;
+        .map_err(watch_error)?;
         self.drain_graveyards(py)?;
         Ok(handle)
     }

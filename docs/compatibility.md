@@ -8,7 +8,8 @@ usage documentation is in the [README](../README.md).
 | Scheduling: `call_soon`, `call_later`, `call_at`, timers, threadsafe, tasks | ✅ tested |
 | TCP transports, `create_server` / `create_connection`, streams | ✅ tested |
 | TLS: native termination (`serve(ssl=...)`, https/wss), client `ssl=` / `start_tls` | ✅ tested |
-| `sock_*`, `add_reader` / `add_writer`, signals | ✅ tested |
+| `sock_*`, `add_reader` / `add_writer`, signals | ✅ tested; on Windows `add_reader` also takes pipes, `add_writer` sockets only (ADR-52) |
+| `connect_read_pipe` / `connect_write_pipe` | ✅ tested; on Windows overlapped and plain (`os.pipe()`, `subprocess`) pipes |
 | UDP (`create_datagram_endpoint`) | ✅ tested |
 | WebSockets (RFC 6455, native engine; `permessage-deflate` with `ws_compression`) | ✅ tested |
 | Native HTTP/1.1 + ASGI engine, lifespan, CLI | ✅ tested (Starlette, FastAPI) |

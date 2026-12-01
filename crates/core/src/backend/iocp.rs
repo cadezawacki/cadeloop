@@ -68,9 +68,10 @@ use windows_sys::Win32::System::IO::{
     IO_STATUS_BLOCK, OVERLAPPED, OVERLAPPED_ENTRY,
 };
 
+use super::iocp_pipes::{Armed, PipeWatch};
 use super::iocp_util::{
     afd_outcome, afd_poll_events, afd_reported_events, get_or_try_init, nt_error, nt_success,
-    ntstatus_to_wsa, overlapped_status, PollOutcome, Quarantine, SocketPool, IOCTL_AFD_POLL,
+    ntstatus_to_wsa, overlapped_status, PipeProbe, PollOutcome, Quarantine, SocketPool, IOCTL_AFD_POLL,
     STATUS_BUFFER_OVERFLOW, STATUS_PENDING,
 };
 use super::{Completion, IoBackend, IoSlice, RawSocket, Wakeup, MAX_GATHER};
@@ -92,6 +93,9 @@ pub(crate) const KEY_RIO: usize = 3;
 const KEY_DRAIN: usize = 4;
 /// The high-resolution park timer's expiry (`HiResTimer`).
 const KEY_TIMER: usize = 5;
+/// A watched pipe is readable (`iocp_pipes`); the OVERLAPPED field carries
+/// the watch's token, not a pointer.
+pub(crate) const KEY_PIPE: usize = 6;
 /// How far past a precise park's deadline its coarse backstop timeout
 /// lies: more than one default clock tick (15.6 ms), the most a coarse wait
 /// can expire early, so the timer's packet always ends the park first.
@@ -392,13 +396,13 @@ type NtAssociateWaitCompletionPacketFn = unsafe extern "system" fn(
 ) -> i32;
 type NtCancelWaitCompletionPacketFn = unsafe extern "system" fn(HANDLE, u8) -> i32;
 
-struct WaitPacketFns {
-    create: NtCreateWaitCompletionPacketFn,
-    associate: NtAssociateWaitCompletionPacketFn,
-    cancel: NtCancelWaitCompletionPacketFn,
+pub(crate) struct WaitPacketFns {
+    pub(crate) create: NtCreateWaitCompletionPacketFn,
+    pub(crate) associate: NtAssociateWaitCompletionPacketFn,
+    pub(crate) cancel: NtCancelWaitCompletionPacketFn,
 }
 
-fn wait_packet_fns() -> Option<&'static WaitPacketFns> {
+pub(crate) fn wait_packet_fns() -> Option<&'static WaitPacketFns> {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     static FNS: OnceLock<Option<WaitPacketFns>> = OnceLock::new();
     FNS.get_or_init(|| unsafe {
@@ -524,7 +528,7 @@ impl Drop for HiResTimer {
     }
 }
 
-struct PortHandle(HANDLE);
+pub(crate) struct PortHandle(pub(crate) HANDLE);
 // SAFETY: an IOCP handle is thread-safe by OS contract (PQCS/GQCS are the
 // documented cross-thread mechanism).
 unsafe impl Send for PortHandle {}
@@ -577,6 +581,14 @@ pub struct IocpBackend {
     watches: FxHashMap<SOCKET, Watch>,
     watch_rearm: Vec<SOCKET>,
     afd: Option<AfdHelper>,
+    /// Readiness watches on pipes (ADR-52), keyed like `watches` by the
+    /// number the caller watches; `pipe_tokens` maps the token a KEY_PIPE
+    /// packet carries back to that key. A token is never reused, so a
+    /// packet for a watch since removed finds nothing.
+    pipe_watches: FxHashMap<SOCKET, PipeWatch>,
+    pipe_tokens: FxHashMap<usize, SOCKET>,
+    next_pipe_token: usize,
+    pipe_rearm: Vec<SOCKET>,
     /// The signal-wakeup fd (R-052): watched, but not I/O interest --
     /// see has_io_interest.
     wake_only: Option<RawSocket>,
@@ -725,6 +737,10 @@ impl IocpBackend {
             watches: FxHashMap::default(),
             watch_rearm: Vec::new(),
             afd: None,
+            pipe_watches: FxHashMap::default(),
+            pipe_tokens: FxHashMap::default(),
+            next_pipe_token: 1,
+            pipe_rearm: Vec::new(),
             wake_only: None,
             skip_ok: FxHashSet::default(),
             accept_socket_flags: WSA_FLAG_OVERLAPPED | crate::netsys::WSA_FLAG_NO_HANDLE_INHERIT,
@@ -799,6 +815,9 @@ impl IocpBackend {
 
     /// Submit the polls of every watch queued for one (start of each poll).
     fn rearm_watches(&mut self) {
+        if !self.pipe_rearm.is_empty() {
+            self.rearm_pipes();
+        }
         if self.watch_rearm.is_empty() {
             return;
         }
@@ -941,6 +960,101 @@ impl IocpBackend {
             }
             WatchStep::Queue => self.queue_rearm(socket),
             _ => {}
+        }
+    }
+
+    // ---- pipe readiness watches (ADR-52) ------------------------------------
+
+    fn queue_pipe_rearm(&mut self, key: SOCKET) {
+        if let Some(w) = self.pipe_watches.get_mut(&key) {
+            if !w.queued && !w.dead {
+                w.queued = true;
+                self.pipe_rearm.push(key);
+            }
+        }
+    }
+
+    /// Arm every pipe watch queued for it. One that is readable at once is
+    /// reported now and queued again: one report per tick while the pipe
+    /// stays readable, as a level-triggered watch makes.
+    fn rearm_pipes(&mut self) {
+        let queued = std::mem::take(&mut self.pipe_rearm);
+        let mut later = false;
+        for key in queued {
+            let Some(w) = self.pipe_watches.get_mut(&key) else { continue };
+            w.queued = false;
+            if w.dead {
+                continue;
+            }
+            match w.arm(&self.port) {
+                Armed::Waiting => {}
+                Armed::Later => {
+                    later = true;
+                    self.queue_pipe_rearm(key);
+                }
+                Armed::Ready => {
+                    self.inline_completions.push(Completion::Ready {
+                        socket: key as RawSocket,
+                        readable: true,
+                        writable: false,
+                    });
+                    self.queue_pipe_rearm(key);
+                }
+                Armed::Failed => {
+                    w.dead = true;
+                    self.inline_completions.push(Completion::Ready {
+                        socket: key as RawSocket,
+                        readable: true,
+                        writable: false,
+                    });
+                }
+            }
+        }
+        if later {
+            // Nothing else may end the coming park; the retry must not wait
+            // for an unrelated wake.
+            unsafe { PostQueuedCompletionStatus(self.port.0, 0, KEY_WAKEUP, std::ptr::null_mut()) };
+        }
+    }
+
+    /// A KEY_PIPE packet: the watch its token names, if still there, is
+    /// readable -- or its read ended some other way that only needs it
+    /// re-armed.
+    fn on_pipe_packet(&mut self, token: usize, out: &mut Vec<Completion>) {
+        let Some(&key) = self.pipe_tokens.get(&token) else { return };
+        let Some(w) = self.pipe_watches.get_mut(&key) else { return };
+        if let Some(PipeProbe::Ready) = w.on_packet() {
+            out.push(Completion::Ready { socket: key as RawSocket, readable: true, writable: false });
+        }
+        // Level-trigger cadence; arming a watch already waiting is a no-op.
+        self.queue_pipe_rearm(key);
+    }
+
+    /// Start (readable), keep, or stop (neither) the pipe watch on `key`.
+    fn update_pipe_watch(&mut self, key: SOCKET, readable: bool, writable: bool) -> io::Result<()> {
+        if writable {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "add_writer() cannot watch a pipe on Windows: nothing signals that a pipe has room \
+                 to write (connect_write_pipe() writes to pipes without one)",
+            ));
+        }
+        if !readable {
+            if let Some(w) = self.pipe_watches.remove(&key) {
+                self.pipe_tokens.remove(&w.token);
+                w.shutdown(DROP_DRAIN_BUDGET);
+            }
+        }
+        Ok(())
+    }
+
+    /// End every pipe watch, waiting until `deadline` at most for their
+    /// reads to be cancelled.
+    fn shutdown_pipe_watches(&mut self, deadline: Instant) {
+        self.pipe_tokens.clear();
+        self.pipe_rearm.clear();
+        for (_, w) in self.pipe_watches.drain() {
+            w.shutdown(deadline.saturating_duration_since(Instant::now()));
         }
     }
 
@@ -1146,6 +1260,10 @@ impl IocpBackend {
             }
             return;
         }
+        if entry.lpCompletionKey == KEY_PIPE {
+            self.on_pipe_packet(entry.lpOverlapped as usize, out);
+            return;
+        }
         if entry.lpCompletionKey == KEY_DRAIN {
             // Every packet queued before the sentinel has now been seen,
             // in this batch or an earlier one (the port is FIFO).
@@ -1263,6 +1381,9 @@ impl IocpBackend {
     /// on exactly the evidence a tick would use; the completions themselves
     /// are discarded (teardown has nobody to deliver them to).
     pub(crate) fn quiesce_ops(&mut self, budget: Duration) -> usize {
+        // Pipe watches first: their reads are not slab ops, and their
+        // workers post to this port.
+        self.shutdown_pipe_watches(Instant::now() + budget);
         let helper = self.afd.as_ref().map(|a| a.base);
         for id in self.slab.in_flight_ids() {
             let Some(slot) = self.slab.get_mut(id) else { continue };
@@ -1795,6 +1916,9 @@ impl IoBackend for IocpBackend {
     /// sock_accept waited.
     fn set_watch(&mut self, socket: RawSocket, readable: bool, writable: bool) -> io::Result<()> {
         let s = socket as SOCKET;
+        if self.pipe_watches.contains_key(&s) {
+            return self.update_pipe_watch(s, readable, writable);
+        }
         if !(readable || writable) {
             let step = match self.watches.get_mut(&s) {
                 None => WatchStep::Nothing,
@@ -1852,6 +1976,32 @@ impl IoBackend for IocpBackend {
             WatchStep::Queue => self.queue_rearm(s),
             _ => {}
         }
+        Ok(())
+    }
+
+    fn set_pipe_watch(
+        &mut self,
+        key: RawSocket,
+        handle: RawSocket,
+        readable: bool,
+        writable: bool,
+    ) -> io::Result<()> {
+        let k = key as SOCKET;
+        if self.pipe_watches.contains_key(&k) || !readable {
+            return self.update_pipe_watch(k, readable, writable);
+        }
+        if writable {
+            // Say why when it IS a pipe; otherwise keep the socket error.
+            super::iocp_pipes::check_watchable(handle as HANDLE)?;
+            return self.update_pipe_watch(k, readable, writable);
+        }
+        let token = self.next_pipe_token;
+        self.next_pipe_token += 1;
+        let w = PipeWatch::new(handle as HANDLE, &self.port, token)?;
+        self.pipe_tokens.insert(token, k);
+        self.pipe_watches.insert(k, w);
+        // Armed at the next poll, as a socket watch's first poll is.
+        self.queue_pipe_rearm(k);
         Ok(())
     }
 
@@ -1924,6 +2074,11 @@ impl IoBackend for IocpBackend {
         // that: in-flight ops other than the wake fd's own poll. O(1): a
         // watch is always either polling (in flight), queued, or dead.
         if !self.inline_completions.is_empty() || !self.watch_rearm.is_empty() {
+            return true;
+        }
+        // A pipe watch's packet is a completion like any other. Rare, and
+        // the scan only runs while one exists.
+        if !self.pipe_rearm.is_empty() || self.pipe_watches.values().any(|w| w.waiting()) {
             return true;
         }
         let wake_polls = self

@@ -175,6 +175,11 @@ benchmark regression >5%, soak clean (R-113, §14 exit criteria).
 - [x] `native_tls` on by default (after 1.1.5); `native_tls=False` /
       `CADELOOP_NATIVE_TLS=0` keep the stdlib sslproto path, which CI
       still runs every suite against
+- [x] Pipes on Windows (ADR-52): `add_reader` on overlapped, plain and
+      PIPE_NOWAIT pipes (zero-byte reads: a wait completion packet, or a
+      worker thread); `connect_read_pipe` / `connect_write_pipe` on plain
+      pipes (readiness, and a writer thread); C runtime descriptors
+      resolved to their HANDLEs
 - [x] RFC 6455 WebSockets (R-087): upgrade via llhttp pause semantics,
       handshake validation + accept-key (inline SHA-1/base64, zero new
       deps), Rust frame codec (masking, fragmentation, control frames,

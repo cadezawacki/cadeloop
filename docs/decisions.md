@@ -1531,3 +1531,64 @@ load generator over TLS 1.3:
 With RSA the handshake is the private-key operation, about equal in both
 libraries; everywhere else the gain is what used to be spent in the
 interpreter around each record.
+
+## ADR-52: Pipes on Windows are waited on with zero-byte reads
+
+`add_reader()` on Windows took sockets only: the watches are
+`IOCTL_AFD_POLL` requests (ADR-30), and AFD is the Winsock driver. That
+was never IOCP's limit; Windows has no readiness API for pipes at all
+(`select`, `WSAPoll` and AFD all stop at sockets), which is why asyncio's
+Proactor loop has no `add_reader` and its Selector loop, like libuv's
+`uv_poll`, takes sockets only. `connect_read_pipe()` and
+`connect_write_pipe()` worked only for overlapped pipes: a handle opened
+without FILE_FLAG_OVERLAPPED (`os.pipe()`, `subprocess` pipes, a
+redirected stdin) cannot be bound to a completion port, and the call
+failed with ERROR_INVALID_PARAMETER. A file object's `fileno()`, a C
+runtime descriptor, was also taken for a HANDLE.
+
+What a pipe offers is the zero-byte read: it waits until the pipe has data
+or its writer is gone, and consumes nothing (libuv reads pipes this way).
+A pipe watch keeps one outstanding:
+
+- An overlapped handle: an overlapped zero-byte `ReadFile` whose event a
+  wait completion packet ties to the loop's port (the mechanism the
+  high-resolution park timer uses). Its completion is an ordinary
+  dequeue; no thread.
+- A synchronous handle: the read blocks whatever it is given, so a worker
+  thread per watch makes it and posts a packet when it returns. Removing
+  the watch interrupts it with `CancelSynchronousIo`.
+- A PIPE_NOWAIT pipe (`os.set_blocking(fd, False)`) cannot wait at all:
+  its worker polls, 1 ms after an empty poll, doubling to 16 ms.
+
+The watched handle is never bound to the port, for ADR-30's reason, and
+every read carries an event with its low bit set, which keeps it off any
+port the handle already belongs to. Each watch reads through a duplicate
+of the handle: closing the last handle to a synchronous file object waits
+for any read in progress on it, and the worker's read lasts until data
+arrives, so without the duplicate `os.close()` on a watched pipe hung.
+
+Watches are level-triggered like the socket ones: re-armed after the
+iteration that reported them. `add_writer()` on a pipe raises
+NotImplementedError: Windows has no signal for a pipe with room to write
+(the quota `NtQueryInformationFile` reports is known to miscount, which
+is what made Cygwin's `select()` on pipes unreliable), and polling it
+would be a guess.
+
+A number is resolved socket first (`SIO_BASE_HANDLE`), then as a C
+runtime descriptor (`msvcrt.get_osfhandle`), then as a raw HANDLE;
+`multiprocessing` and `asyncio.windows_utils` pipe objects, whose
+`fileno()` is the HANDLE, skip the descriptor step. `GetFileType` calls
+sockets pipes, so the pipe path checks for a socket itself: a zero-byte
+read of a datagram socket would consume a datagram.
+
+`connect_read_pipe()` on a synchronous pipe is driven by a pipe watch:
+when it fires, `PeekNamedPipe` says how much is there and the read asks
+for no more, so it returns at once. `connect_write_pipe()` on one hands
+its buffer to a writer thread, since a write blocks until the reader has
+made room; `abort()` cancels a write nobody is reading. Overlapped pipes
+keep the completion-port transports.
+
+Tested on Windows CPython 3.12 under Wine 10, which has no wait completion
+packets: there the overlapped path falls back to the worker thread, as it
+would on any system without them. `CADELOOP_PIPE_WATCH_THREADS=1` forces
+that fallback, so the tests run both paths where packets exist.

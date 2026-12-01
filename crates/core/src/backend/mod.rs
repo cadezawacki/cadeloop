@@ -24,6 +24,10 @@ use crate::opslab::OpId;
 pub mod epoll;
 #[cfg(windows)]
 pub mod iocp;
+#[cfg(windows)]
+mod iocp_pipes;
+#[cfg(windows)]
+pub use iocp_pipes::{cancel_thread_io, pipe_is_synchronous};
 pub mod iocp_util;
 #[cfg(not(any(windows, target_os = "linux")))]
 pub mod portable;
@@ -231,6 +235,22 @@ pub trait IoBackend {
     /// interest.
     fn set_watch(&mut self, _socket: RawSocket, _readable: bool, _writable: bool) -> io::Result<()> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "set_watch"))
+    }
+
+    /// Windows: watch `key`, which is not a socket, through the pipe
+    /// `handle` -- the HANDLE a C runtime descriptor maps to, which only
+    /// the caller's runtime can answer, or `key` itself when it is a raw
+    /// HANDLE. Readable only; `set_watch` on `key` then updates or ends the
+    /// watch like any other (ADR-52). Elsewhere every descriptor is a
+    /// socket to `set_watch` already.
+    fn set_pipe_watch(
+        &mut self,
+        _key: RawSocket,
+        _handle: RawSocket,
+        _readable: bool,
+        _writable: bool,
+    ) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "set_pipe_watch"))
     }
 
     /// Forget all backend state for a socket (pending-op bookkeeping,

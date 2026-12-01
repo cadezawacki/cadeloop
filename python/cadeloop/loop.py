@@ -1571,7 +1571,7 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
         if sys.platform == "win32":
             from . import _winpipes
 
-            transport = _winpipes.ReadPipeTransport(self, pipe, protocol, waiter)
+            transport = _winpipes.read_pipe_transport(self, pipe, protocol, waiter)
         else:
             from asyncio import unix_events
 
@@ -1589,7 +1589,7 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
         if sys.platform == "win32":
             from . import _winpipes
 
-            transport = _winpipes.WritePipeTransport(self, pipe, protocol, waiter)
+            transport = _winpipes.write_pipe_transport(self, pipe, protocol, waiter)
         else:
             from asyncio import unix_events
 
