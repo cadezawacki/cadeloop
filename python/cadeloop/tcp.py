@@ -120,13 +120,15 @@ def _fileno(fd):
 
 def _pipe_handle(fd, fileno):
     """Windows: the HANDLE a watch on ``fileno`` reads through if it is not
-    a socket (ADR-52), or None to try the number itself as a HANDLE.
+    a socket (ADR-52). Passing it is what lets the core watch a pipe at all;
+    the loop's own socket paths pass none.
 
     A number alone is ambiguous there: C runtime descriptors (``os.pipe()``,
     ``sys.stdin.fileno()``, any file object) and raw HANDLEs are both small
     integers. Descriptors are what ``fileno()`` means to Python, so they win,
     except for the objects whose ``fileno()`` is documented to be the HANDLE
-    itself. The core tries sockets before any of this.
+    itself; a number no descriptor has is taken as a HANDLE. The core tries
+    sockets before any of this.
     """
     if not isinstance(fd, int):
         from asyncio.windows_utils import PipeHandle
@@ -139,9 +141,9 @@ def _pipe_handle(fd, fileno):
     try:
         handle = msvcrt.get_osfhandle(fileno)
     except (OSError, OverflowError, ValueError):
-        return None
+        return fileno
     # -2: a descriptor with no stream behind it (stdin in a GUI process).
-    return handle if handle >= 0 else None
+    return handle if handle >= 0 else fileno
 
 
 def _seekable(file):

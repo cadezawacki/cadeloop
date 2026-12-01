@@ -689,6 +689,10 @@ impl IoBackend for RioBackend {
         self.inner.set_pipe_watch(key, handle, readable, writable)
     }
 
+    fn pipe_is_synchronous(&mut self, handle: RawSocket) -> io::Result<bool> {
+        self.inner.pipe_is_synchronous(handle)
+    }
+
     fn detach_socket(&mut self, socket: RawSocket) {
         if let Some((_rq, reserve)) = self.rqs.remove(&socket) {
             // The RQ handle dies with closesocket; its outstanding

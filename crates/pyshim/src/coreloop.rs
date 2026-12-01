@@ -800,8 +800,10 @@ impl CoreLoop {
 /// nothing here.
 #[inline]
 /// `set_watch`, and on Windows, for a number that is not a socket, a pipe
-/// watch: through `pipe_handle` (the HANDLE a C runtime descriptor maps
-/// to) when given, else through the number as a raw HANDLE (ADR-52).
+/// watch through `pipe_handle` -- the HANDLE the caller resolved the number
+/// to (ADR-52). Without one, as on the loop's own socket paths (`sock_*`),
+/// only a socket will do: a closed socket's number, reissued to some pipe,
+/// must fail as it always has rather than start watching that pipe.
 fn start_watch(
     backend: &mut (dyn cadeloop_core::backend::IoBackend + Send),
     sock: RawSocket,
@@ -818,9 +820,8 @@ fn start_watch(
         // that it was given no socket.
         const WSAENOTSOCK: i32 = 10038;
         const WSAEOPNOTSUPP: i32 = 10045;
-        if matches!(e.raw_os_error(), Some(WSAENOTSOCK | WSAEOPNOTSUPP)) {
-            let handle = pipe_handle.map_or(sock, |h| h as RawSocket);
-            return match backend.set_pipe_watch(sock, handle, readable, writable) {
+        if let (Some(handle), Some(WSAENOTSOCK | WSAEOPNOTSUPP)) = (pipe_handle, e.raw_os_error()) {
+            return match backend.set_pipe_watch(sock, handle as RawSocket, readable, writable) {
                 // Not a pipe either: the socket path's own answer.
                 Err(pe) if pe.raw_os_error() == Some(WSAENOTSOCK) => res,
                 other => other,
@@ -833,11 +834,18 @@ fn start_watch(
 }
 
 /// A watch the backend refused: what it cannot do is NotImplementedError,
-/// as asyncio's loops raise for unsupported operations; the rest as
-/// `net::io_error`.
+/// as asyncio's loops raise for unsupported operations; a pipe already
+/// watched is RuntimeError, as asyncio's guard for a descriptor a
+/// transport drives is; the rest as `net::io_error`.
 fn watch_error(e: std::io::Error) -> PyErr {
-    if e.kind() == std::io::ErrorKind::Unsupported && e.raw_os_error().is_none() {
-        return pyo3::exceptions::PyNotImplementedError::new_err(e.to_string());
+    if e.raw_os_error().is_none() {
+        match e.kind() {
+            std::io::ErrorKind::Unsupported => {
+                return pyo3::exceptions::PyNotImplementedError::new_err(e.to_string())
+            }
+            std::io::ErrorKind::AlreadyExists => return PyRuntimeError::new_err(e.to_string()),
+            _ => {}
+        }
     }
     net::io_error(e)
 }
@@ -1973,20 +1981,14 @@ impl CoreLoop {
     // path, so there is no native-transport machinery here.
 
     /// Is the pipe HANDLE synchronous (opened without FILE_FLAG_OVERLAPPED)?
-    /// Such a pipe cannot be read through the completion port without
-    /// blocking the loop; `connect_read_pipe` drives it by readiness
-    /// instead (ADR-52).
-    #[staticmethod]
-    fn pipe_is_synchronous(handle: u64) -> PyResult<bool> {
-        #[cfg(windows)]
-        {
-            cadeloop_core::backend::pipe_is_synchronous(handle as usize).map_err(watch_error)
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = handle;
-            Err(pyo3::exceptions::PyNotImplementedError::new_err("Windows pipes only"))
-        }
+    /// No completion port takes such a pipe; `connect_read_pipe` and
+    /// `connect_write_pipe` drive it by readiness and a writer thread
+    /// instead (ADR-52). A pipe this loop already watches is answered from
+    /// the watch, without asking the handle.
+    fn pipe_is_synchronous(&self, handle: u64) -> PyResult<bool> {
+        self.check_closed()?;
+        self.with_net(|_, reactor| reactor.backend_mut().pipe_is_synchronous(handle as RawSocket))?
+            .map_err(watch_error)
     }
 
     /// Cancel the synchronous I/O the thread `thread_id` (a native id, as
@@ -2286,6 +2288,13 @@ impl CoreLoop {
     /// loop -- `self.loop = loop; self.h = loop.call_later(...)` -- forms a
     /// cycle the collector could otherwise never see. Only while the state
     /// is quiescent (`peek_for_gc`); `__clear__` then breaks the cycle.
+    ///
+    /// That is over-reporting, and it has a price the paragraph above does
+    /// not cover: with the loop garbage, a callback that only a handle holds
+    /// counts as garbage too, even while user code still holds that handle
+    /// (a TimerHandle kept past the loop), and the collector may clear it.
+    /// Such a handle can never run -- its loop is gone -- so this is accepted
+    /// rather than tracking every handle, which `call_soon` would pay for.
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         for slot in [&self.owner, &self.error_hook, &self.net_error_hook, &self.slow_callback_hook] {
             if let Some(obj) = slot.get() {

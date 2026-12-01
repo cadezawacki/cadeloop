@@ -577,3 +577,133 @@ def test_connect_write_pipe_feeds_a_child_process(loop):
         assert proc.stdout.read() == b"SHOUT"
     finally:
         proc.wait(30)
+
+
+# --------------------------------------------------------------------- #
+# review fixes                                                           #
+# --------------------------------------------------------------------- #
+
+
+def test_a_number_that_is_nothing_still_fails_as_a_socket_for_writers(loop):
+    """add_writer() on a number that names nothing raises what it always
+    did, not the pipe refusal (which used to answer before anything
+    checked that the number was a pipe)."""
+    with pytest.raises(OSError):
+        loop.add_writer(987_654, lambda: None)
+    assert loop.remove_writer(987_654) is False
+
+
+def test_the_loops_own_socket_paths_never_fall_back_to_pipes(loop):
+    """sock_* and the private watch methods name sockets: a number that is
+    not one fails as it did, even when it happens to name a pipe."""
+    r, w = os.pipe()
+    try:
+        handle = __import__("msvcrt").get_osfhandle(r)
+        with pytest.raises(OSError):
+            loop._add_reader(handle, lambda: None)
+        with pytest.raises(OSError):
+            loop._add_writer(987_654, lambda: None)
+    finally:
+        os.close(r)
+        os.close(w)
+
+
+def test_a_watched_synchronous_pipe_is_not_watched_twice(loop):
+    """Every call on a synchronous pipe waits for a read in progress on it;
+    a second watch -- or its probes -- would stop the loop until data came.
+    It is refused instead, without asking the handle anything."""
+    import msvcrt
+
+    r, w = os.pipe()
+    try:
+        loop.add_reader(r, lambda: None)
+        loop.run_until_complete(asyncio.sleep(0.1))  # the first watch's read is pending
+        t0 = time.monotonic()
+        with pytest.raises(RuntimeError, match="already being watched"):
+            loop.add_reader(msvcrt.get_osfhandle(r), lambda: None)
+        assert time.monotonic() - t0 < 2
+        assert loop.remove_reader(r) is True
+    finally:
+        os.close(r)
+        os.close(w)
+
+
+def test_a_pipe_that_cannot_be_read_is_reported_once(loop):
+    """A pipe's write end fails every read: reported readable once (the
+    callback's own read raises), then no more -- not every iteration."""
+    r, w = os.pipe()
+    try:
+        calls = []
+        loop.add_reader(w, calls.append, 1)
+        loop.run_until_complete(asyncio.sleep(0.3))
+        assert calls == [1]
+        loop.remove_reader(w)
+    finally:
+        os.close(r)
+        os.close(w)
+
+
+def test_closing_a_watched_descriptor_ends_its_watch(loop):
+    """A callback that closes its descriptor at end of file without
+    remove_reader(): the watch ends, as epoll forgets a closed descriptor,
+    instead of reporting the end of file forever through its own duplicate
+    -- which it also lets go of, so the pipe really closes."""
+    r, w = os.pipe()
+    calls = []
+
+    def readable():
+        calls.append(os.read(r, 10))
+        if not calls[-1]:
+            os.close(r)
+
+    loop.add_reader(r, readable)
+    os.write(w, b"x")
+    loop.run_until_complete(asyncio.sleep(0.2))
+    os.close(w)
+    loop.run_until_complete(asyncio.sleep(0.3))
+    assert calls == [b"x", b""], calls
+    loop.remove_reader(r)
+
+
+def test_closing_a_watched_descriptor_releases_the_pipe(loop):
+    r, w = os.pipe()
+    loop.add_reader(r, lambda: os.read(r, 10))
+    loop.run_until_complete(asyncio.sleep(0.1))
+    os.close(r)
+    os.write(w, b"wake")  # the watch's read returns, and finds r closed
+    loop.run_until_complete(asyncio.sleep(0.3))
+    # The reader is gone for good: the write fails (EINVAL through the C
+    # runtime's os.write on Windows) instead of filling the pipe and then
+    # blocking for ever behind a duplicate nobody reads.
+    with pytest.raises(OSError):
+        for _ in range(64):
+            os.write(w, b"x" * 4096)
+    os.close(w)
+
+
+def test_an_unclosed_write_transport_is_collected_and_closes_its_pipe(loop):
+    import gc
+    import threading
+
+    r, w = os.pipe()
+    eof = threading.Event()
+
+    def drain():
+        while os.read(r, 65536):
+            pass
+        eof.set()
+
+    threading.Thread(target=drain, daemon=True).start()
+
+    async def main():
+        transport, _proto = await _connect_writer(loop, w)
+        transport.write(b"left behind")
+        await asyncio.sleep(0.2)
+
+    # Nothing holds the transport once main() returns (the writer thread
+    # only has a weak reference), so it goes then, by reference count.
+    with pytest.warns(ResourceWarning, match="unclosed transport"):
+        loop.run_until_complete(main())
+        gc.collect()
+    assert eof.wait(10), "the reader never saw EOF: the pipe stayed open"
+    os.close(r)

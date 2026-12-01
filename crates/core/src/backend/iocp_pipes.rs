@@ -69,6 +69,35 @@ fn not_a_socket() -> io::Error {
     io::Error::from_raw_os_error(10038) // WSAENOTSOCK
 }
 
+/// What a KEY_PIPE packet's byte count says: the watch is readable, or its
+/// worker has stopped waiting for good (a read that can never succeed, or
+/// a worker that could not go on) and the watch must be reported and ended.
+pub(crate) const PIPE_READY: u32 = 0;
+pub(crate) const PIPE_FAILED: u32 = 1;
+
+type CompareObjectHandlesFn = unsafe extern "system" fn(HANDLE, HANDLE) -> i32;
+
+/// Do two handles name the same kernel object? None where Windows cannot
+/// say (CompareObjectHandles arrived in Windows 10 1607; resolved at run
+/// time). It reads the handle table only, so unlike every query that goes
+/// to the file object it never waits behind a read in progress on a
+/// synchronous pipe.
+pub(crate) fn same_object(a: HANDLE, b: HANDLE) -> Option<bool> {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    static F: OnceLock<Option<CompareObjectHandlesFn>> = OnceLock::new();
+    let f = (*F.get_or_init(|| unsafe {
+        let name: Vec<u16> = "kernelbase.dll\0".encode_utf16().collect();
+        let module = GetModuleHandleW(name.as_ptr());
+        if module.is_null() {
+            return None;
+        }
+        let f = GetProcAddress(module, c"CompareObjectHandles".as_ptr().cast())?;
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, CompareObjectHandlesFn>(f))
+    }))?;
+    Some(unsafe { f(a, b) } != 0)
+}
+
 /// Is `handle` a socket after all? GetFileType calls sockets pipes, and a
 /// zero-byte read of one is a zero-byte recv: it would consume a datagram.
 fn is_socket(handle: HANDLE) -> bool {
@@ -109,7 +138,7 @@ pub(crate) fn check_watchable(handle: HANDLE) -> io::Result<()> {
 /// `subprocess` pipes, a redirected stdin)? Its reads block the calling
 /// thread whatever OVERLAPPED they carry, so `connect_read_pipe` must not
 /// issue them from the loop (ADR-52). An error for anything not a pipe.
-pub fn pipe_is_synchronous(handle: usize) -> io::Result<bool> {
+pub(crate) fn pipe_is_synchronous(handle: usize) -> io::Result<bool> {
     let handle = handle as HANDLE;
     check_watchable(handle)?;
     is_synchronous(handle)
@@ -407,8 +436,8 @@ impl Shared {
         unsafe { WaitForSingleObject(raw(&self.stop), 0) == WAIT_OBJECT_0 }
     }
 
-    fn post(&self) {
-        unsafe { PostQueuedCompletionStatus(self.port.0, 0, KEY_PIPE, self.token as *mut OVERLAPPED) };
+    fn post(&self, code: u32) {
+        unsafe { PostQueuedCompletionStatus(self.port.0, code, KEY_PIPE, self.token as *mut OVERLAPPED) };
     }
 }
 
@@ -491,6 +520,16 @@ impl Backoff {
 const WAIT_TIMEOUT_U32: u32 = windows_sys::Win32::Foundation::WAIT_TIMEOUT;
 
 fn worker(sh: Arc<Shared>) {
+    run_worker(&sh);
+    // Every way out but a stop is a failure the loop must hear of: a watch
+    // whose worker has gone would otherwise stay armed for good, waiting for
+    // a packet nothing will send.
+    if !sh.stopped() {
+        sh.post(PIPE_FAILED);
+    }
+}
+
+fn run_worker(sh: &Shared) {
     let backoff = Backoff::new();
     // The overlapped probe's own request and event (the synchronous one
     // needs neither).
@@ -507,8 +546,8 @@ fn worker(sh: Arc<Shared>) {
         let mut poll_ms = 0;
         loop {
             let probed = match &event {
-                None => probe_synchronous(&sh),
-                Some(ev) => probe_overlapped(&sh, &mut req, raw(ev)),
+                None => probe_synchronous(sh),
+                Some(ev) => probe_overlapped(sh, &mut req, raw(ev)),
             };
             match probed {
                 Probed::Stopped => return,
@@ -518,14 +557,17 @@ fn worker(sh: Arc<Shared>) {
                     return;
                 }
                 Probed::Is(PipeProbe::Ready) => {
-                    sh.post();
+                    sh.post(PIPE_READY);
                     break;
                 }
+                // Reading this handle can never succeed: stop (the caller
+                // reports the failure).
+                Probed::Is(PipeProbe::Failed) => return,
                 // Someone else's CancelIo: just read again.
                 Probed::Is(PipeProbe::Cancelled) => {}
                 Probed::Is(PipeProbe::Empty) => {
                     poll_ms = next_pipe_poll_ms(poll_ms);
-                    if backoff.sleep(&sh, poll_ms) {
+                    if backoff.sleep(sh, poll_ms) {
                         return;
                     }
                 }
@@ -560,15 +602,24 @@ impl ThreadWaiter {
         Ok(ThreadWaiter { shared, thread: Some(thread), armed: false })
     }
 
-    fn arm(&mut self) {
+    /// False: the worker has exited (it reported why, or could not).
+    fn arm(&mut self) -> bool {
+        if self.thread.as_ref().is_none_or(|t| t.is_finished()) {
+            return false;
+        }
         if !self.armed {
             self.armed = true;
             unsafe { SetEvent(raw(&self.shared.arm)) };
         }
+        true
     }
 
-    fn on_packet(&mut self) -> Option<PipeProbe> {
-        std::mem::replace(&mut self.armed, false).then_some(PipeProbe::Ready)
+    fn on_packet(&mut self, code: u32) -> Option<PipeProbe> {
+        let armed = std::mem::replace(&mut self.armed, false);
+        if code == PIPE_FAILED {
+            return Some(PipeProbe::Failed);
+        }
+        armed.then_some(PipeProbe::Ready)
     }
 
     /// Stop the worker and wait, up to `budget`, for it to exit. One that
@@ -614,6 +665,13 @@ enum Waiter {
 pub(crate) struct PipeWatch {
     pub(crate) token: usize,
     waiter: Waiter,
+    /// The handle the caller watches (its, not ours: ours is a duplicate).
+    /// Once it no longer names our pipe the caller has closed it, and the
+    /// watch ends, as epoll forgets a closed descriptor.
+    source: usize,
+    /// Opened without FILE_FLAG_OVERLAPPED: its worker's read holds the
+    /// file object, and every other call on it waits until that read ends.
+    pub(crate) synchronous: bool,
     /// In the loop's re-arm queue.
     pub(crate) queued: bool,
     /// Could not be waited on: reported once, never armed again.
@@ -650,7 +708,27 @@ impl PipeWatch {
             Some(fns) => Waiter::Packet(PacketWaiter::new(own, fns)?),
             None => Waiter::Thread(ThreadWaiter::new(own, synchronous, port, token)?),
         };
-        Ok(PipeWatch { token, waiter, queued: false, dead: false })
+        Ok(PipeWatch { token, waiter, source: handle as usize, synchronous, queued: false, dead: false })
+    }
+
+    /// Our duplicate of the watched handle.
+    fn own_handle(&self) -> HANDLE {
+        match &self.waiter {
+            Waiter::Packet(p) => raw(&p.handle),
+            Waiter::Thread(t) => raw(&t.shared.handle),
+            Waiter::Gone => null_mut(),
+        }
+    }
+
+    /// Does `handle` name the pipe this watch reads? (See `same_object`.)
+    pub(crate) fn same_object(&self, handle: HANDLE) -> Option<bool> {
+        same_object(self.own_handle(), handle)
+    }
+
+    /// The caller closed the handle it watches (its number may even name
+    /// something else by now): the watch should end, unreported.
+    pub(crate) fn is_stale(&self) -> bool {
+        self.same_object(self.source as HANDLE) == Some(false)
     }
 
     /// A read is outstanding, or a packet otherwise expected.
@@ -665,8 +743,7 @@ impl PipeWatch {
     pub(crate) fn arm(&mut self, port: &Arc<PortHandle>) -> Armed {
         let outcome = match &mut self.waiter {
             Waiter::Thread(t) => {
-                t.arm();
-                return Armed::Waiting;
+                return if t.arm() { Armed::Waiting } else { Armed::Failed };
             }
             Waiter::Packet(p) => p.arm(port.0, self.token),
             Waiter::Gone => return Armed::Failed,
@@ -675,7 +752,7 @@ impl PipeWatch {
             PacketArm::Waiting => Armed::Waiting,
             PacketArm::Later | PacketArm::Now(PipeProbe::Cancelled) => Armed::Later,
             PacketArm::Now(PipeProbe::Ready) => Armed::Ready,
-            PacketArm::Failed => Armed::Failed,
+            PacketArm::Failed | PacketArm::Now(PipeProbe::Failed) => Armed::Failed,
             // PIPE_NOWAIT, or a server end with no client: a read cannot
             // wait, so hand the handle to a worker that polls it. Or the
             // packet could not be associated: a worker waits instead.
@@ -689,9 +766,13 @@ impl PipeWatch {
                 drop((packet, event));
                 match ThreadWaiter::new(handle, false, port, self.token) {
                     Ok(mut t) => {
-                        t.arm();
+                        let armed = t.arm();
                         self.waiter = Waiter::Thread(t);
-                        Armed::Waiting
+                        if armed {
+                            Armed::Waiting
+                        } else {
+                            Armed::Failed
+                        }
                     }
                     Err(_) => Armed::Failed,
                 }
@@ -702,13 +783,13 @@ impl PipeWatch {
     /// A KEY_PIPE packet carrying this watch's token arrived. Some(probe):
     /// what its read found; None: nothing to report. Either way the watch
     /// is re-armed next, which a stale packet leaves unchanged.
-    pub(crate) fn on_packet(&mut self) -> Option<PipeProbe> {
+    pub(crate) fn on_packet(&mut self, code: u32) -> Option<PipeProbe> {
         match &mut self.waiter {
             Waiter::Packet(p) => match p.on_packet() {
                 PacketSeen::Done(probe) => Some(probe),
                 PacketSeen::Stale | PacketSeen::Spurious => None,
             },
-            Waiter::Thread(t) => t.on_packet(),
+            Waiter::Thread(t) => t.on_packet(code),
             Waiter::Gone => None,
         }
     }

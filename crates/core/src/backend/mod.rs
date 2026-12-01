@@ -27,7 +27,7 @@ pub mod iocp;
 #[cfg(windows)]
 mod iocp_pipes;
 #[cfg(windows)]
-pub use iocp_pipes::{cancel_thread_io, pipe_is_synchronous};
+pub use iocp_pipes::cancel_thread_io;
 pub mod iocp_util;
 #[cfg(not(any(windows, target_os = "linux")))]
 pub mod portable;
@@ -251,6 +251,13 @@ pub trait IoBackend {
         _writable: bool,
     ) -> io::Result<()> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "set_pipe_watch"))
+    }
+
+    /// Windows: was the pipe `handle` opened without FILE_FLAG_OVERLAPPED?
+    /// Answered from a watch already on that pipe when there is one, since
+    /// asking the handle itself would wait behind that watch's read.
+    fn pipe_is_synchronous(&mut self, _handle: RawSocket) -> io::Result<bool> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "Windows pipes only"))
     }
 
     /// Forget all backend state for a socket (pending-op bookkeeping,

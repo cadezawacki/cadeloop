@@ -981,6 +981,10 @@ impl IocpBackend {
         let queued = std::mem::take(&mut self.pipe_rearm);
         let mut later = false;
         for key in queued {
+            if self.pipe_watches.get(&key).is_some_and(PipeWatch::is_stale) {
+                self.drop_pipe_watch(key);
+                continue;
+            }
             let Some(w) = self.pipe_watches.get_mut(&key) else { continue };
             w.queued = false;
             if w.dead {
@@ -1018,16 +1022,51 @@ impl IocpBackend {
     }
 
     /// A KEY_PIPE packet: the watch its token names, if still there, is
-    /// readable -- or its read ended some other way that only needs it
-    /// re-armed.
-    fn on_pipe_packet(&mut self, token: usize, out: &mut Vec<Completion>) {
+    /// readable, has failed for good, or ended its read some other way that
+    /// only needs it re-armed.
+    fn on_pipe_packet(&mut self, token: usize, code: u32, out: &mut Vec<Completion>) {
         let Some(&key) = self.pipe_tokens.get(&token) else { return };
         let Some(w) = self.pipe_watches.get_mut(&key) else { return };
-        if let Some(PipeProbe::Ready) = w.on_packet() {
-            out.push(Completion::Ready { socket: key as RawSocket, readable: true, writable: false });
+        if w.dead {
+            // Already reported and ended (a worker that failed as it was
+            // armed is seen there too): once is all it gets.
+            return;
+        }
+        let probe = w.on_packet(code);
+        if matches!(probe, Some(PipeProbe::Ready | PipeProbe::Failed)) && w.is_stale() {
+            // The caller closed what it watched: nothing to report to.
+            self.drop_pipe_watch(key);
+            return;
+        }
+        let ready = Completion::Ready { socket: key as RawSocket, readable: true, writable: false };
+        match probe {
+            Some(PipeProbe::Ready) => out.push(ready),
+            Some(PipeProbe::Failed) => {
+                // Reported once, so the callback's own read raises; never
+                // waited on again.
+                w.dead = true;
+                out.push(ready);
+                return;
+            }
+            _ => {}
         }
         // Level-trigger cadence; arming a watch already waiting is a no-op.
         self.queue_pipe_rearm(key);
+    }
+
+    /// End the pipe watch on `key`, if any.
+    fn drop_pipe_watch(&mut self, key: SOCKET) {
+        if let Some(w) = self.pipe_watches.remove(&key) {
+            self.pipe_tokens.remove(&w.token);
+            w.shutdown(DROP_DRAIN_BUDGET);
+        }
+    }
+
+    /// The pipe watch already reading the pipe `handle` names, under
+    /// whatever key, and whether that pipe is synchronous. Found without
+    /// touching the handle (see `iocp_pipes::same_object`).
+    fn pipe_watch_on(&self, handle: HANDLE) -> Option<bool> {
+        self.pipe_watches.values().find(|w| w.same_object(handle) == Some(true)).map(|w| w.synchronous)
     }
 
     /// Start (readable), keep, or stop (neither) the pipe watch on `key`.
@@ -1040,10 +1079,7 @@ impl IocpBackend {
             ));
         }
         if !readable {
-            if let Some(w) = self.pipe_watches.remove(&key) {
-                self.pipe_tokens.remove(&w.token);
-                w.shutdown(DROP_DRAIN_BUDGET);
-            }
+            self.drop_pipe_watch(key);
         }
         Ok(())
     }
@@ -1261,7 +1297,7 @@ impl IocpBackend {
             return;
         }
         if entry.lpCompletionKey == KEY_PIPE {
-            self.on_pipe_packet(entry.lpOverlapped as usize, out);
+            self.on_pipe_packet(entry.lpOverlapped as usize, entry.dwNumberOfBytesTransferred, out);
             return;
         }
         if entry.lpCompletionKey == KEY_DRAIN {
@@ -1987,22 +2023,45 @@ impl IoBackend for IocpBackend {
         writable: bool,
     ) -> io::Result<()> {
         let k = key as SOCKET;
-        if self.pipe_watches.contains_key(&k) || !readable {
+        if self.pipe_watches.contains_key(&k) {
             return self.update_pipe_watch(k, readable, writable);
         }
+        if !(readable || writable) {
+            return Ok(());
+        }
+        let h = handle as HANDLE;
+        // Before anything asks the handle itself: on a synchronous pipe
+        // already watched, every such question waits for that watch's read,
+        // which lasts until data arrives -- with the loop stopped meanwhile.
+        if self.pipe_watch_on(h) == Some(true) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "this pipe is already being watched under another descriptor: a pipe opened \
+                 without FILE_FLAG_OVERLAPPED can be watched only once on Windows, since \
+                 every other call on it waits for the watch's pending read",
+            ));
+        }
+        // Not a pipe: WSAENOTSOCK, which the caller turns back into the
+        // socket path's own error. A pipe asked to be written: why not.
+        super::iocp_pipes::check_watchable(h)?;
         if writable {
-            // Say why when it IS a pipe; otherwise keep the socket error.
-            super::iocp_pipes::check_watchable(handle as HANDLE)?;
             return self.update_pipe_watch(k, readable, writable);
         }
         let token = self.next_pipe_token;
         self.next_pipe_token += 1;
-        let w = PipeWatch::new(handle as HANDLE, &self.port, token)?;
+        let w = PipeWatch::new(h, &self.port, token)?;
         self.pipe_tokens.insert(token, k);
         self.pipe_watches.insert(k, w);
         // Armed at the next poll, as a socket watch's first poll is.
         self.queue_pipe_rearm(k);
         Ok(())
+    }
+
+    fn pipe_is_synchronous(&mut self, handle: RawSocket) -> io::Result<bool> {
+        if let Some(synchronous) = self.pipe_watch_on(handle as HANDLE) {
+            return Ok(synchronous);
+        }
+        super::iocp_pipes::pipe_is_synchronous(handle)
     }
 
     fn detach_socket(&mut self, socket: RawSocket) {

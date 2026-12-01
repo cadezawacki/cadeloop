@@ -1514,6 +1514,12 @@ the certificate:
 Cert files also cross a spawn boundary where a context cannot, so HTTPS
 now works with `workers > 1` on Windows: each worker loads the files.
 
+A client's `close_notify` is handled as a plaintext EOF is, by both TLS
+paths: after the plaintext that preceded it is delivered, an idle
+connection closes (answering with our own alert), and one with a request
+in flight writes its response first. Both used to close at once, so a
+client that half-closed its session after a request got only the alert.
+
 rustls is a default cargo feature of the extension. `--no-default-features`
 drops it (ring compiles C, which a cross-check host may lack), and
 `_core.HAS_RUSTLS` tells the server to fall back to OpenSSL.
@@ -1587,6 +1593,34 @@ for no more, so it returns at once. `connect_write_pipe()` on one hands
 its buffer to a writer thread, since a write blocks until the reader has
 made room; `abort()` cancels a write nobody is reading. Overlapped pipes
 keep the completion-port transports.
+
+Where a watch meets a closed or unreadable pipe it behaves as epoll would:
+
+- The caller closing what it watches ends the watch, unreported. The
+  duplicate would otherwise keep the pipe open (its writer never seeing a
+  broken pipe) and an end of file readable for ever. Checked before each
+  report and re-arm with `CompareObjectHandles`, which reads the handle
+  table only (Windows 10 1607+; resolved at run time).
+- A read that can never succeed -- a pipe's write end -- is reported once,
+  so the callback's own read raises, and never waited on again. A worker
+  that stops for any reason but removal says so the same way.
+
+A synchronous pipe's file object serializes every call on it, so while a
+watch's read is pending, a query of the handle -- `GetFileType`, the mode
+check, a second watch's probes, `os.fstat()` -- waits for data. A second
+watch on a synchronous pipe already watched (`connect_read_pipe(stdin)`,
+then `add_reader(0)`) is refused with RuntimeError, found through
+`CompareObjectHandles` before anything asks the handle; `connect_*_pipe`
+takes such a pipe's mode from its watch. What cannot be helped: adding a
+watch on a pipe another thread is blocked reading waits for that read,
+and so does `os.fstat()` of a watched synchronous pipe.
+
+The fallback to pipes is opt-in: `add_reader`/`add_writer` and the pipe
+transports pass a handle; `sock_*` and the private watch methods pass
+none, so a closed socket's number reissued to a pipe still fails as a
+socket. Transport watches are keyed with a bit no descriptor or HANDLE
+has. The synchronous write transport's thread holds only a weak reference
+to it, so one dropped unclosed is collected and its pipe closed.
 
 Tested on Windows CPython 3.12 under Wine 10, which has no wait completion
 packets: there the overlapped path falls back to the worker thread, as it

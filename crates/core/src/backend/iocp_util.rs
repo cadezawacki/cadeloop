@@ -181,10 +181,13 @@ pub const STATUS_END_OF_FILE: i32 = 0xC000_0011_u32 as i32;
 pub const STATUS_PIPE_EMPTY: i32 = 0xC000_00D9_u32 as i32;
 /// A server end no client has connected to yet (Win32: ERROR_PIPE_LISTENING).
 pub const STATUS_PIPE_LISTENING: i32 = 0xC000_00B3_u32 as i32;
+/// A server end whose client has gone (Win32: ERROR_PIPE_NOT_CONNECTED).
+pub const STATUS_PIPE_DISCONNECTED: i32 = 0xC000_00B0_u32 as i32;
 
 pub const ERROR_HANDLE_EOF: u32 = 38;
 pub const ERROR_BROKEN_PIPE: u32 = 109;
 pub const ERROR_NO_DATA: u32 = 232;
+pub const ERROR_PIPE_NOT_CONNECTED: u32 = 233;
 pub const ERROR_MORE_DATA: u32 = 234;
 pub const ERROR_PIPE_LISTENING: u32 = 536;
 pub const ERROR_OPERATION_ABORTED: u32 = 995;
@@ -205,18 +208,26 @@ pub enum PipeProbe {
     /// The read was cancelled: by us when the watch goes, or by someone
     /// else's CancelIo on the handle, after which it is simply reissued.
     Cancelled,
+    /// The read itself is refused (no read access -- a pipe's write end --
+    /// or a handle that cannot be read at all). Reported readable once, so
+    /// the callback's own read surfaces the error, and never waited on
+    /// again: re-reading would only fail again, every iteration.
+    Failed,
 }
 
 /// A zero-byte `ReadFile` that returned at once: 0 for success, else its
 /// `GetLastError`.
 pub fn pipe_probe_from_win32(err: u32) -> PipeProbe {
     match err {
+        // Data, a waiting message, or the other end gone: the callback's
+        // read gets the data or the end of file, every time it is asked
+        // (an end of file stays readable, as on any platform).
+        0 | ERROR_MORE_DATA | ERROR_BROKEN_PIPE | ERROR_HANDLE_EOF | ERROR_PIPE_NOT_CONNECTED => {
+            PipeProbe::Ready
+        }
         ERROR_NO_DATA | ERROR_PIPE_LISTENING => PipeProbe::Empty,
         ERROR_OPERATION_ABORTED => PipeProbe::Cancelled,
-        // 0, ERROR_MORE_DATA (a message is waiting), ERROR_BROKEN_PIPE and
-        // ERROR_HANDLE_EOF (the writer is gone), and anything else: the
-        // callback's read gets the data, the EOF or the error.
-        _ => PipeProbe::Ready,
+        _ => PipeProbe::Failed,
     }
 }
 
@@ -225,7 +236,11 @@ pub fn pipe_probe_from_status(status: i32) -> PipeProbe {
     match status {
         STATUS_PIPE_EMPTY | STATUS_PIPE_LISTENING => PipeProbe::Empty,
         STATUS_CANCELLED => PipeProbe::Cancelled,
-        _ => PipeProbe::Ready,
+        STATUS_BUFFER_OVERFLOW | STATUS_PIPE_BROKEN | STATUS_END_OF_FILE | STATUS_PIPE_DISCONNECTED => {
+            PipeProbe::Ready
+        }
+        s if nt_success(s) => PipeProbe::Ready,
+        _ => PipeProbe::Failed,
     }
 }
 
@@ -651,17 +666,29 @@ mod tests {
     fn zero_byte_pipe_reads() {
         // Readable: data, a waiting message, end of file, or an error the
         // callback's own read reports.
-        for err in [0, ERROR_MORE_DATA, ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, 5 /* ACCESS_DENIED */] {
+        for err in [0, ERROR_MORE_DATA, ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_PIPE_NOT_CONNECTED] {
             assert_eq!(pipe_probe_from_win32(err), PipeProbe::Ready, "{err}");
+        }
+        // A read that can never succeed (the write end; no read access):
+        // reported once, never re-armed, rather than readable forever.
+        for err in [1 /* INVALID_FUNCTION */, 5 /* ACCESS_DENIED */, 6 /* INVALID_HANDLE */] {
+            assert_eq!(pipe_probe_from_win32(err), PipeProbe::Failed, "{err}");
         }
         // Could not wait: PIPE_NOWAIT, or a server end with no client yet.
         assert_eq!(pipe_probe_from_win32(ERROR_NO_DATA), PipeProbe::Empty);
         assert_eq!(pipe_probe_from_win32(ERROR_PIPE_LISTENING), PipeProbe::Empty);
         assert_eq!(pipe_probe_from_win32(ERROR_OPERATION_ABORTED), PipeProbe::Cancelled);
 
-        for st in [STATUS_SUCCESS, STATUS_BUFFER_OVERFLOW, STATUS_PIPE_BROKEN, STATUS_END_OF_FILE] {
+        for st in [
+            STATUS_SUCCESS,
+            STATUS_BUFFER_OVERFLOW,
+            STATUS_PIPE_BROKEN,
+            STATUS_END_OF_FILE,
+            STATUS_PIPE_DISCONNECTED,
+        ] {
             assert_eq!(pipe_probe_from_status(st), PipeProbe::Ready, "{st:#x}");
         }
+        assert_eq!(pipe_probe_from_status(0xC000_0022_u32 as i32 /* ACCESS_DENIED */), PipeProbe::Failed);
         assert_eq!(pipe_probe_from_status(STATUS_PIPE_EMPTY), PipeProbe::Empty);
         assert_eq!(pipe_probe_from_status(STATUS_PIPE_LISTENING), PipeProbe::Empty);
         assert_eq!(pipe_probe_from_status(STATUS_CANCELLED), PipeProbe::Cancelled);
