@@ -17,6 +17,20 @@ methodology: [benchmarks.md](benchmarks.md).*
 > items land. Newest first. (A row's commit id is filled in by the next
 > commit — a commit cannot contain its own hash.)
 >
+> **Cross-audit of v1.1.5 (on `cross-audit-improvements`): an external reliability, performance and memory audit -- 52 findings and a candidate patch for 13 of them -- each finding checked against the code and this record, the real ones reproduced on v1.1.5 and fixed with a test that fails there. Every finding's verdict: [cross-audit-v1.1.5.md](cross-audit-v1.1.5.md)**
+>
+> | Area | Fix | Commit |
+> |---|---|---|
+> | Core | A loop dropped without `close()` with any connection, server or datagram endpoint on it was never collected: the references its network state held were not shown to the collector, each of which leads back to the loop. Its descriptors stayed open for the life of the process and its `__del__`, which closes it, never ran. asyncio's is collected (A19) | `6f412ea` |
+> | HTTP | Eager engine: an application awaiting a future-like object that cannot be subscribed to stopped the whole worker's loop. The error goes into the coroutine now, and the request answers 500 (A33) | `081a67d` |
+> | WS | A WebSocket torn down under a busy application kept its close code in a list of the last 64 closes: past that, a late `receive()` got `http.disconnect`, and messages sent before the close were lost. Kept with the request now (A37) | `081a67d` |
+> | Buffers | On 16/64 KiB-page Linux, paging out a 4 KiB receive slot zeroed its live neighbors: `madvise` rounds the length up to a page. Declined for anything but whole pages (A13) | `2a0f96a` |
+> | Net | Close left an idle stream's receive and its slot in place (A01); the native access log and its sink survived close, the sink as an uncollectable cycle (A08); a socket being wired could outlive `loop.close()` if `Server._attach` raised (A16); a `bytes` allocation failure in the receive path aborted the process (A18) | `c480458`, `8ea6a6c`, `6f412ea` |
+> | Server | Shutdown held to one deadline: async generators had none, and on 3.11 the executor's thread was joined past it (A40). The Windows multi-worker supervisor bound only the first address `localhost` resolves to, refusing IPv4 (A42). `_AccessLog.close` could wait on a stuck handler past its timeout (A39) | `1497a55`, `f1ddcc0` |
+> | Logging | A tick that staged more than the 8 MiB backlog lost all its records; Windows log rotation by rename-then-create was never followed; the log's totals and a writer that missed its budget are reported at close (A38, A39) | `f1ddcc0` |
+> | Windows | Memory a cancelled IOCP op still owns is kept, not freed, when a dropped loop's reap times out (A14); a failed connect-context update fails the connect (A17); RIO queue sizes are checked (A45, A46). Clippy-checked for MSVC here; the Windows CI runs them | `7604969` |
+> | Bench | The CI benchmark gate passed with every benchmark crashed; the report ranked cells some of whose runs had failed; loadgen accepted `-d 0` (A48–A50) | `d1247c2` |
+>
 > **Pre-release pass (on `claude/sleepy-ride-p2rndm`): an independent review of the release diff, edge cases, then three more reviews, each of one part: the transport core, native TLS, the HTTP and WebSocket server; then the whole verification, twice, which found one more each time; then the first run on Windows and on an IPv6 host, in CI**
 >
 > | Area | Fix | Commit |
