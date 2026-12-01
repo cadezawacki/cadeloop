@@ -1554,3 +1554,59 @@ def test_the_websockets_library_still_works_without_compression(loop):
     loop.run_until_complete(main())
     loop._core.listener_close(lid)
 
+
+
+@pytest.mark.parametrize("eager", [True, False])
+def test_a_late_receive_gets_the_messages_and_the_close_it_missed(loop, eager):
+    """A37: what a WebSocket torn down under a busy application had left --
+    its close code -- was kept in a 64-entry list of recent closes. Once
+    64 other connections had closed, a late receive() got `http.disconnect`,
+    not a WebSocket event at all (Starlette raises on it). And messages the
+    peer sent before its close frame were dropped with the connection."""
+    import struct
+
+    gate = asyncio.Event()
+    got = {}
+
+    async def app(scope, receive, send):
+        assert (await receive())["type"] == "websocket.connect"
+        await send({"type": "websocket.accept"})
+        if scope["path"] == "/slow":
+            await gate.wait()  # busy elsewhere while the peer closes
+            msgs = []
+            for _ in range(3):
+                msgs.append(await receive())
+                if msgs[-1]["type"] != "websocket.receive":
+                    break
+            got["slow"] = msgs
+            return
+        while (await receive())["type"] != "websocket.disconnect":
+            pass
+
+    lid, port = listen(loop, app, eager=eager)
+
+    async def main():
+        reader, writer, *_ = await handshake(port, "/slow")
+        writer.write(client_frame(0x1, b"hi"))
+        writer.write(client_frame(0x8, struct.pack(">H", 1000)))
+        await writer.drain()
+        await asyncio.wait_for(reader.read(), 5)  # the server answers the close and hangs up
+        writer.close()
+        for _ in range(70):
+            r2, w2, *_ = await handshake(port, "/other")
+            w2.write(client_frame(0x8, struct.pack(">H", 1001)))
+            await w2.drain()
+            await asyncio.wait_for(r2.read(), 5)
+            w2.close()
+        gate.set()
+        for _ in range(100):
+            if "slow" in got:
+                break
+            await asyncio.sleep(0.01)
+
+    loop.run_until_complete(main())
+    loop._core.listener_close(lid)
+    assert got["slow"] == [
+        {"type": "websocket.receive", "text": "hi"},
+        {"type": "websocket.disconnect", "code": 1000},
+    ]

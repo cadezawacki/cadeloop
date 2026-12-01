@@ -572,8 +572,8 @@ impl Detached {
         Detached { run: DetachedRun::Driver(driver), reclaim_ns, anchor_ns: 0 }
     }
 
-    pub(crate) fn task(task: Py<PyAny>) -> Self {
-        Detached { run: DetachedRun::Task(task), reclaim_ns: 0, anchor_ns: 0 }
+    pub(crate) fn task(task: Py<PyAny>, reclaim_ns: u64) -> Self {
+        Detached { run: DetachedRun::Task(task), reclaim_ns, anchor_ns: 0 }
     }
 
     fn key(&self) -> usize {
@@ -649,12 +649,14 @@ pub(crate) struct NetState {
     /// Python refs & buffers to drop outside the cell (see gil_boundary).
     /// Buffers owned by cancelled-but-unreaped ops, keyed by op.
     pub reap_guards: HashMap<OpId, ReapGuard>,
-    /// Close codes of recently torn-down WebSocket connections, so a
-    /// receive() arriving after teardown still reports
-    /// `websocket.disconnect` with the peer's code instead of
-    /// `http.disconnect`. Bounded: a late receive lands within a tick or
-    /// two of the teardown, never thousands of connections later.
-    pub recent_ws_closes: VecDeque<(u64, u16)>,
+    /// WebSocket connections torn down while their application still
+    /// runs: what it has not read yet and the code it closed with, kept
+    /// with the request until it ends (`forget_ws_orphan`) rather than for
+    /// the next 64 closes of any connection. Evicted early, a late
+    /// receive() got `http.disconnect` -- not even a WebSocket event --
+    /// and messages sent before the close were lost. Bounded by the
+    /// WebSocket applications still running, each by the inbox budget.
+    pub ws_orphans: HashMap<u64, WsOrphan>,
     /// Pipe ops cancelled during loop close. Their buffers must outlive
     /// the cancellation request; they are released when the state is
     /// dropped, after the backend (and with it the handles) has gone.
@@ -993,10 +995,11 @@ pub(crate) enum NetEvent {
         epoch: u64,
     },
     /// Native HTTP: resolve a pending `receive()` waiter with
-    /// `http.disconnect` (or `websocket.disconnect` for WS sessions).
+    /// `http.disconnect`, or for a WebSocket `websocket.disconnect` with
+    /// this close code (1006 when the peer sent no close frame).
     HttpDisconnect {
         fut: Py<PyAny>,
-        ws: bool,
+        ws: Option<u16>,
     },
     /// R-051: a pipe ReadFile completed — `buf[..bytes]` is the data (0
     /// bytes = EOF, matching stdlib's proactor `recv()` convention).
@@ -1400,14 +1403,19 @@ fn teardown_lost(
                 net.graveyard_py.push(exc);
             }
             conn.disconnected = true;
-            let ws = conn.ws.is_some();
-            if let Some(wsc) = conn.ws.as_ref() {
-                // Outlives the entry so a receive() that arrives after
-                // this teardown still answers `websocket.disconnect` with
-                // the peer's code. 1006 = "closed abnormally, no close
-                // frame", the honest answer when it never sent one.
-                let code = wsc.close_code.unwrap_or(1006);
-                net.note_ws_close(tid, code);
+            // 1006 = "closed abnormally, no close frame", the honest answer
+            // when the peer never sent one.
+            let ws = conn.ws.as_ref().map(|w| w.close_code.unwrap_or(1006));
+            if let (Some(code), Some(wsc)) = (ws, conn.ws.as_mut()) {
+                if conn.active {
+                    // Outlives the entry, with the request: a receive()
+                    // after this teardown still gets the messages the peer
+                    // sent before closing, then `websocket.disconnect`
+                    // with its code.
+                    wsc.inbox_bytes = 0;
+                    let rest = std::mem::take(&mut wsc.inbox);
+                    net.ws_orphans.insert(tid, WsOrphan { code, rest });
+                }
             }
             // The queue will never drain now; releasing every parked
             // producer lets each one's next send() raise properly instead
@@ -1419,18 +1427,21 @@ fn teardown_lost(
                 net.events.push(NetEvent::HttpDisconnect { fut, ws });
             }
             // The request running on it, if any, runs on without it: kept
-            // where shutdown can still cancel it, and an eager one is
-            // reclaimed after the dead-peer deadline unless it finishes.
+            // where shutdown can still cancel it, and reclaimed after the
+            // dead-peer deadline unless it finishes (ADR-18) -- an asyncio
+            // Task (eager_tasks=False) as much as an eager driver. The
+            // Task's was 0, never: an abandoned request held its frame
+            // until shutdown, and a graceful drain waited out its grace.
+            let reclaim = if conn.idle_timeout_ns > 0 {
+                conn.idle_timeout_ns
+            } else {
+                DISCONNECTED_RECLAIM_FALLBACK_NS
+            };
             if let Some(driver) = conn.driver.take() {
-                let reclaim = if conn.idle_timeout_ns > 0 {
-                    conn.idle_timeout_ns
-                } else {
-                    DISCONNECTED_RECLAIM_FALLBACK_NS
-                };
                 net.detach(Detached::driver(driver, reclaim));
             }
             if let Some(task) = conn.task.take() {
-                net.detach(Detached::task(task));
+                net.detach(Detached::task(task, reclaim));
             }
         }
     }
@@ -1499,24 +1510,28 @@ pub(crate) fn teardown(net: &mut NetState, backend: Backend<'_>, tid: u64, _err:
     net.graveyard_entries.push(entry);
 }
 
-/// How many torn-down WebSocket close codes to remember. A receive() that
-/// races a teardown lands within a tick or two of it, so this only has to
-/// outlive the handful of connections closed in that window.
-const RECENT_WS_CLOSES: usize = 64;
+/// A WebSocket whose connection is gone while its application runs.
+pub(crate) struct WsOrphan {
+    pub(crate) code: u16,
+    /// Messages received before the teardown and not read yet.
+    pub(crate) rest: VecDeque<crate::http::WsMsg>,
+}
 
 impl NetState {
-    /// Remember a WebSocket's close code as its connection goes away.
-    fn note_ws_close(&mut self, tid: u64, code: u16) {
-        if self.recent_ws_closes.len() == RECENT_WS_CLOSES {
-            self.recent_ws_closes.pop_front();
-        }
-        self.recent_ws_closes.push_back((tid, code));
+    /// What a receive() on a torn-down WebSocket gets while its request
+    /// runs: each message it had not read, then its close, every time.
+    /// None for a connection that left nothing (not a WebSocket, or its
+    /// request had already finished).
+    pub(crate) fn ws_orphan_message(&mut self, tid: u64) -> Option<crate::http::WsMsg> {
+        let orphan = self.ws_orphans.get_mut(&tid)?;
+        Some(orphan.rest.pop_front().unwrap_or(crate::http::WsMsg::Disconnect(orphan.code)))
     }
 
-    /// The close code of a WebSocket connection that has already been torn
-    /// down, if it is still remembered.
-    pub(crate) fn recent_ws_close(&self, tid: u64) -> Option<u16> {
-        self.recent_ws_closes.iter().rev().find(|(t, _)| *t == tid).map(|(_, c)| *c)
+    /// The request on `tid` has ended: nothing will receive on it again.
+    pub(crate) fn forget_ws_orphan(&mut self, tid: u64) {
+        if !self.ws_orphans.is_empty() {
+            self.ws_orphans.remove(&tid);
+        }
     }
 }
 
@@ -2347,6 +2362,13 @@ pub(crate) fn http_sweep(
             if let Some(driver) = conn.driver.take() {
                 cancel_drivers.push(driver.into_any());
             }
+            // A Task (eager_tasks=False) too: it waited the same deadline.
+            // Tracked as detached until it is done -- its cleanup may
+            // await -- and its done callback (HttpTaskDone) forgets it.
+            if let Some(task) = conn.task.take() {
+                cancel_drivers.push(task.clone_ref(py));
+                net.detach(Detached::task(task, 0));
+            }
         }
         teardown_with(py, net, backend, tid, None);
     }
@@ -3062,7 +3084,7 @@ fn on_recv_done(
                 // Idle keep-alive connection: tear down now. Mid-request:
                 // keep writing the response; finish_request closes it.
                 conn.disconnected = true;
-                let ws = conn.ws.is_some();
+                let ws = conn.ws.as_ref().map(|w| w.close_code.unwrap_or(1006));
                 ((!conn.active && conn.pending.is_empty(), ws), conn.take_recv_waiters())
             }
         };
@@ -3917,10 +3939,9 @@ fn dispatch_one_event(py: Python<'_>, slf: &Bound<'_, CoreLoop>, event: NetEvent
                 let done: bool =
                     fut.call_method0(intern!(py, "done")).and_then(|v| v.extract()).unwrap_or(true);
                 if !done {
-                    let msg = if ws {
-                        crate::http::ws_message_dict(py, crate::http::WsMsg::Disconnect(1006))?
-                    } else {
-                        crate::http::disconnect_message(py)?
+                    let msg = match ws {
+                        Some(code) => crate::http::ws_message_dict(py, crate::http::WsMsg::Disconnect(code))?,
+                        None => crate::http::disconnect_message(py)?,
                     };
                     let _ = fut.call_method1(intern!(py, "set_result"), (msg,));
                 }

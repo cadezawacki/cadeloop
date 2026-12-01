@@ -714,3 +714,113 @@ def test_a_context_variable_is_released_while_the_loop_idles():
         assert loop.run_until_complete(main())
     finally:
         loop.close()
+
+
+class _FutureLike:
+    """Claims the asyncio future protocol, but cannot be subscribed to."""
+
+    _asyncio_future_blocking = False
+
+    def __await__(self):
+        self._asyncio_future_blocking = True
+        yield self
+
+
+class _YieldedNotAwaited:
+    """`yield fut` instead of `await fut`: the blocking flag stays False."""
+
+    _asyncio_future_blocking = False
+
+    def __await__(self):
+        yield self
+
+
+async def _first_line(port, path):
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    writer.write(f"GET {path} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n".encode())
+    try:
+        data = await asyncio.wait_for(reader.read(), 5)
+    finally:
+        writer.close()
+    return data.split(b"\r\n", 1)[0]
+
+
+@pytest.mark.parametrize("awaitable", [_FutureLike, _YieldedNotAwaited])
+def test_an_application_awaiting_a_bad_future_fails_its_request_only(awaitable):
+    """A33: the eager driver's first step raised the application object's
+    own error (no add_done_callback) out of the native tick, which stopped
+    the worker's loop -- every connection, for one request. A `yield` of a
+    future (blocking flag False) was subscribed to instead of refused."""
+    loop = cadeloop.Loop()
+    handled = []
+    loop.set_exception_handler(lambda _loop, context: handled.append(context))
+
+    async def app(scope, receive, send):
+        if scope["path"] == "/bad":
+            await awaitable()
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-length", b"2")]})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    lid, address, _ = loop._core.http_listen("127.0.0.1", 0, app, loop, eager=True)
+
+    async def main():
+        bad = await _first_line(address[1], "/bad")
+        good = await _first_line(address[1], "/ok")
+        return bad, good
+
+    try:
+        bad, good = loop.run_until_complete(main())
+        assert bad.startswith(b"HTTP/1.1 500"), bad
+        assert good.startswith(b"HTTP/1.1 200"), good
+        assert handled, "the application's error was reported"
+    finally:
+        loop._core.listener_close(lid)
+        loop.close()
+
+
+@pytest.mark.parametrize("eager", [True, False])
+@pytest.mark.parametrize("hangup", ["close", "reset"])
+def test_a_request_whose_client_left_is_reclaimed_either_way(eager, hangup):
+    """A32: an abandoned request is cancelled after the dead-peer deadline
+    (ADR-18) -- but only the eager driver was. With eager_tasks=False its
+    asyncio Task was kept, never cancelled, until shutdown."""
+    import struct
+
+    from cadeloop.server import _arm_timeout_sweep
+
+    loop = cadeloop.Loop()
+    started = asyncio.Event()
+    cancelled = []
+
+    async def app(scope, receive, send):
+        if scope["type"] != "http":
+            return
+        started.set()
+        try:
+            await asyncio.Event().wait()  # parked on something that never comes
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    lid, address, _ = loop._core.http_listen("127.0.0.1", 0, app, loop, eager=eager, keepalive_idle=0.2)
+    _arm_timeout_sweep(loop, Config(request_line_timeout=0, keepalive_idle=0.2))
+
+    async def main():
+        sock = socket.create_connection(("127.0.0.1", address[1]))
+        sock.sendall(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n")
+        await asyncio.wait_for(started.wait(), 5)
+        if hangup == "reset":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        sock.close()
+        for _ in range(300):
+            if cancelled and loop._core.http_detached_count() == 0:
+                break
+            await asyncio.sleep(0.01)
+
+    try:
+        loop.run_until_complete(main())
+        assert cancelled, "the abandoned request was never cancelled"
+        assert loop._core.http_detached_count() == 0
+    finally:
+        loop._core.listener_close(lid)
+        loop.close()

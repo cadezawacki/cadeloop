@@ -417,6 +417,9 @@ pub enum WsEvent {
 /// Inbound frame accumulator + message assembler. Feed raw socket bytes;
 /// drain protocol events. Limits: `max_message` bounds the ASSEMBLED
 /// message (1009 beyond it).
+/// Capacity an empty partial-frame buffer keeps between messages.
+const BUF_RETAIN: usize = 64 << 10;
+
 pub struct WsRx {
     /// The unparsed tail of earlier pushes: a frame not yet complete.
     buf: Vec<u8>,
@@ -489,6 +492,13 @@ impl WsRx {
             // ~115 ms of in-cell parse CPU (vs ~0.36 ms fed one frame at a
             // time), stalling the whole worker; the cursor makes it linear.
             buf.drain(..used);
+            // A frame that arrived over many reads grew `buf` to its size.
+            // Kept at that capacity once empty, every idle WebSocket that
+            // had ever received one large message held a megabyte or two
+            // for the rest of its life.
+            if buf.is_empty() && buf.capacity() > BUF_RETAIN {
+                buf = Vec::new();
+            }
             self.buf = buf;
         }
     }
@@ -753,6 +763,18 @@ mod tests {
     fn accept_key_rfc_vector() {
         // The vector from RFC 6455 §1.3.
         assert_eq!(accept_key(b"dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    }
+
+    #[test]
+    fn a_large_frame_read_in_pieces_leaves_no_large_buffer_behind() {
+        let mut rx = WsRx::new(1 << 20);
+        let mut out = Vec::new();
+        let wire = client_frame(OP_BINARY, &vec![7u8; 900 << 10], true);
+        for piece in wire.chunks(16 << 10) {
+            rx.push(piece, &mut out);
+        }
+        assert!(matches!(out.as_slice(), [WsEvent::Binary(b)] if b.len() == 900 << 10));
+        assert!(rx.buf.capacity() <= BUF_RETAIN, "kept {} bytes", rx.buf.capacity());
     }
 
     #[test]

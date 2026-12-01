@@ -480,3 +480,42 @@ def test_pathsend_over_tls(loop, certs, tmp_path):
     loop.run_until_complete(main())
     loop._core.listener_close(lid)
 
+
+
+@pytest.mark.parametrize("size", [(256 << 10) - 1, 256 << 10, (256 << 10) + 1, 4 << 20])
+def test_one_large_body_message_is_encrypted_whole_in_chunks(loop, certs, size):
+    """A35: the staged plaintext of a response went to SSLObject.write in
+    one call -- the body held four or five times over at once. It goes in
+    256 KiB pieces now; each byte must still arrive once, in order."""
+    server_ctx, client_ctx = certs
+    payload = bytes((i * 31 + 7) % 251 for i in range(size))
+
+    async def app(scope, receive, send):
+        if scope["type"] != "http":
+            return
+        await receive()
+        await send({
+            "type": "http.response.start",
+            "status": 200,
+            "headers": [(b"content-length", str(size).encode())],
+        })
+        await send({"type": "http.response.body", "body": payload})
+
+    lid, port = listen_tls(loop, app, server_ctx)
+
+    async def main():
+        reader, writer = await asyncio.open_connection(
+            "127.0.0.1", port, ssl=client_ctx, server_hostname="localhost"
+        )
+        writer.write(b"GET / HTTP/1.1\r\nhost: localhost\r\n\r\n")
+        await writer.drain()
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 15)
+        assert b"200" in head.split(b"\r\n", 1)[0]
+        body = await asyncio.wait_for(reader.readexactly(size), 30)
+        writer.close()
+        return body
+
+    try:
+        assert loop.run_until_complete(main()) == payload
+    finally:
+        loop._core.listener_close(lid)

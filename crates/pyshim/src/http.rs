@@ -261,7 +261,7 @@ pub(crate) struct WsConn {
     /// disconnect on the client.
     pub(crate) offered: Vec<String>,
     /// Close code the peer sent (or we failed with). Survives teardown in
-    /// `NetState.recent_ws_closes` so a receive() that arrives after the
+    /// `NetState.ws_orphans` so a receive() that arrives after the
     /// connection is gone still reports what actually happened.
     pub(crate) close_code: Option<u16>,
     /// The `Sec-WebSocket-Extensions` value to answer with, when the
@@ -710,9 +710,12 @@ fn method_obj<'py>(py: Python<'py>, m: &'static str) -> Bound<'py, PyString> {
     }
 }
 
-fn percent_decode(path: &[u8]) -> Vec<u8> {
+/// The path with its `%XX` escapes decoded; borrowed as it is when it has
+/// none, which is almost every request -- copying it anyway cost an
+/// allocation per request for nothing.
+fn percent_decode(path: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     if !path.contains(&b'%') {
-        return path.to_vec();
+        return std::borrow::Cow::Borrowed(path);
     }
     let mut out = Vec::with_capacity(path.len());
     let mut i = 0;
@@ -729,7 +732,7 @@ fn percent_decode(path: &[u8]) -> Vec<u8> {
         out.push(path[i]);
         i += 1;
     }
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 /// The ASGI two-item form of a transport address (see `build_scope`).
@@ -821,11 +824,13 @@ fn build_scope<'py>(
     // absolute-form with an empty path ("http://host?q") means "/".
     let raw_path = if raw_path.is_empty() { &b"/"[..] } else { raw_path };
     let decoded = percent_decode(raw_path);
-    let path_str = match String::from_utf8(decoded) {
-        Ok(s) => s,
-        Err(e) => e.into_bytes().iter().map(|&b| b as char).collect(),
-    };
-    scope.set_item(intern!(py, "path"), path_str)?;
+    // UTF-8 as it is; anything else read as Latin-1, byte for byte.
+    match std::str::from_utf8(&decoded) {
+        Ok(s) => scope.set_item(intern!(py, "path"), s)?,
+        Err(_) => {
+            scope.set_item(intern!(py, "path"), decoded.iter().map(|&b| b as char).collect::<String>())?
+        }
+    }
     scope.set_item(intern!(py, "raw_path"), PyBytes::new(py, raw_path))?;
     scope.set_item(intern!(py, "query_string"), PyBytes::new(py, query))?;
     scope.set_item(intern!(py, "root_path"), intern!(py, ""))?;
@@ -899,11 +904,10 @@ pub(crate) fn disconnect_message(py: Python<'_>) -> PyResult<Py<PyAny>> {
 /// the connection torn down while the app is busy elsewhere rather than
 /// parked in receive(). An app that validates the event type rejects it,
 /// and one that does not still loses the close code the peer sent.
-/// `recent_ws_closes` keeps just enough to answer correctly.
+/// `ws_orphans` keeps what it needs, for as long as its request runs.
 fn gone_message(py: Python<'_>, core: &CoreLoop, tid: u64) -> PyResult<Py<PyAny>> {
-    let ws_code = core.with_net(|net, _| net.recent_ws_close(tid))?;
-    match ws_code {
-        Some(code) => ws_message_dict(py, WsMsg::Disconnect(code)),
+    match core.with_net(|net, _| net.ws_orphan_message(tid))? {
+        Some(msg) => ws_message_dict(py, msg),
         None => disconnect_message(py),
     }
 }
@@ -913,8 +917,8 @@ fn gone_message(py: Python<'_>, core: &CoreLoop, tid: u64) -> PyResult<Py<PyAny>
 /// it closed with, when remembered) or past EOF (1006, as `HttpReceive`
 /// answers then).
 pub(crate) fn ws_gone_message(py: Python<'_>, core: &CoreLoop, tid: u64) -> PyResult<Py<PyAny>> {
-    let code = core.with_net(|net, _| net.recent_ws_close(tid))?.unwrap_or(1006);
-    ws_message_dict(py, WsMsg::Disconnect(code))
+    let msg = core.with_net(|net, _| net.ws_orphan_message(tid))?.unwrap_or(WsMsg::Disconnect(1006));
+    ws_message_dict(py, msg)
 }
 
 // --------------------------------------------------------------------- //
@@ -2396,7 +2400,7 @@ fn release_after_response(net: &mut NetState, tid: u64) {
         return;
     }
     for fut in conn.take_recv_waiters() {
-        net.events.push(net::NetEvent::HttpDisconnect { fut, ws: false });
+        net.events.push(net::NetEvent::HttpDisconnect { fut, ws: None });
     }
 }
 
@@ -2555,7 +2559,10 @@ pub(crate) fn tls_ingest(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64, da
     loop {
         match sslobj.call_method1(py, intern!(py, "read"), (65536,)) {
             Ok(obj) => {
-                let chunk: Vec<u8> = obj.extract(py)?;
+                // Read in place: extracting it as a Vec copied every
+                // decrypted chunk once more before this copy.
+                let obj = obj.into_bound(py);
+                let chunk = obj.cast::<PyBytes>()?.as_bytes();
                 if chunk.is_empty() {
                     // close_notify: orderly TLS shutdown.
                     core.with_net(|net, reactor| {
@@ -2563,7 +2570,7 @@ pub(crate) fn tls_ingest(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64, da
                     })?;
                     break;
                 }
-                plaintext.extend_from_slice(&chunk);
+                plaintext.extend_from_slice(chunk);
             }
             // WANT_WRITE is retryable here too, not just on the write
             // path: after the handshake, a TLS state transition (a
@@ -2682,13 +2689,21 @@ pub(crate) fn tls_flush_conn(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64
     // truncated on the wire with no error raised anywhere.
     let mut remaining: &[u8] = &staged;
     while !remaining.is_empty() {
-        match sslobj.call_method1(py, intern!(py, "write"), (PyBytes::new(py, remaining),)) {
+        // A chunk at a time, pumping the ciphertext out between them: the
+        // whole staged body in one write held it four or five times over
+        // (the staged bytes, their Python copy, the ciphertext in the BIO,
+        // its read and that read's copy). After a retryable failure the
+        // retry is never shorter than the write that failed -- the chunk
+        // size is fixed and what is re-staged only grows -- as OpenSSL
+        // requires of a retried SSL_write.
+        let chunk = &remaining[..remaining.len().min(TLS_WRITE_CHUNK)];
+        match sslobj.call_method1(py, intern!(py, "write"), (PyBytes::new(py, chunk),)) {
             Ok(n) => {
                 // SSLObject.write returns the plaintext bytes consumed.
                 // With an unbounded MemoryBIO that is normally all of them,
                 // but the contract permits fewer and dropping the tail
                 // would corrupt the body silently.
-                let written: usize = n.extract(py).unwrap_or(remaining.len()).min(remaining.len());
+                let written: usize = n.extract(py).unwrap_or(chunk.len()).min(chunk.len());
                 if written == 0 {
                     break; // no progress; wait for the peer
                 }
@@ -3504,7 +3519,18 @@ pub(crate) fn pump_requests(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64)
         if eager {
             // R-056: step inline; only a suspension allocates a driver.
             let task = AppTask::spawn(py, slf, tid, epoch, coro.unbind(), pyloop, ctx)?;
-            let initial = AppTask::step(task.bind(py), py, None)?;
+            // An error out of the step itself (not the coroutine's, which
+            // the step routes to app_failure) is this request's: answered
+            // as a failed one, not carried out of the tick, where it
+            // stopped the worker's loop. Process exits still go on out.
+            let initial = match AppTask::step(task.bind(py), py, None) {
+                Ok(initial) => initial,
+                Err(e) if is_process_exit(py, &e) => return Err(e),
+                Err(e) => {
+                    app_failure(py, core, tid, epoch, e)?;
+                    continue;
+                }
+            };
             match initial {
                 StepOutcome::Suspended => {
                     let parked = core.with_net(|net, _| park_driver(py, net, tid, epoch, &task))?;
@@ -3650,7 +3676,7 @@ pub(crate) fn release_request(
         }
         let task = c.task.take();
         if let Some(t) = task {
-            net.detach(net::Detached::task(t));
+            net.detach(net::Detached::task(t, 0)); // response complete: never reclaimed
         }
         true
     })?;
@@ -3718,6 +3744,18 @@ pub(crate) fn app_failure(py: Python<'_>, core: &CoreLoop, tid: u64, epoch: u64,
         core.report_net_error(py, "Exception in ASGI application", err.into_value(py).into_any())?;
     }
     fail_request(py, core, tid, epoch)
+}
+
+/// Plaintext handed to `SSLObject.write` at a time by `tls_flush_conn`.
+const TLS_WRITE_CHUNK: usize = 256 << 10;
+
+/// `repr(obj)`, or its type's name when its `__repr__` raises: for an
+/// error message, which must not fail in turn.
+fn repr_or_type(obj: &Bound<'_, PyAny>) -> String {
+    match obj.repr() {
+        Ok(r) => r.to_string(),
+        Err(_) => format!("<{} object>", obj.get_type().name().map(|n| n.to_string()).unwrap_or_default()),
+    }
 }
 
 fn is_process_exit(py: Python<'_>, err: &PyErr) -> bool {
@@ -3968,6 +4006,7 @@ pub(crate) fn finish_request(py: Python<'_>, core: &CoreLoop, tid: u64) -> PyRes
 /// did not run).
 fn drop_driver(py: Python<'_>, core: &CoreLoop, tid: u64, driver: *mut ffi::PyObject) -> PyResult<()> {
     let dropped = core.with_net(|net, _| {
+        net.forget_ws_orphan(tid);
         // On its connection, or detached: never another request's driver.
         let on_conn =
             net.http_conn_mut(tid).filter(|c| c.driver.as_ref().is_some_and(|d| d.as_ptr() == driver));
@@ -4491,14 +4530,47 @@ impl AppTask {
                                 if !fut_loop.is(owner.bind(py)) {
                                     throw = Some(PyRuntimeError::new_err(format!(
                                         "Task got Future {} attached to a different loop",
-                                        y.repr()?
+                                        repr_or_type(y)
                                     )));
                                     continue;
                                 }
                             }
-                            y.setattr(intern!(py, "_asyncio_future_blocking"), false)?;
-                            let wake = slf.getattr(intern!(py, "_wake"))?;
-                            y.call_method1(intern!(py, "add_done_callback"), (wake,))?;
+                            // `yield fut` rather than `await fut` (the flag
+                            // is False): Task.__step throws this in.
+                            match flag.is_truthy() {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    throw = Some(PyRuntimeError::new_err(format!(
+                                        "yield was used instead of yield from in task with {}",
+                                        repr_or_type(y)
+                                    )));
+                                    continue;
+                                }
+                                Err(e) => {
+                                    throw = Some(e);
+                                    continue;
+                                }
+                            }
+                            // The application's object, which may only look
+                            // like a future: what it raises goes into the
+                            // coroutine that awaited it, and from there to
+                            // the request's failure path. Raised from here,
+                            // the first step's error went out through the
+                            // native tick and stopped the worker's loop --
+                            // every connection, for one request's mistake.
+                            let subscribed = (|| -> PyResult<()> {
+                                y.setattr(intern!(py, "_asyncio_future_blocking"), false)?;
+                                let wake = slf.getattr(intern!(py, "_wake"))?;
+                                y.call_method1(intern!(py, "add_done_callback"), (wake,))?;
+                                Ok(())
+                            })();
+                            if let Err(e) = subscribed {
+                                if is_process_exit(py, &e) {
+                                    return Err(e);
+                                }
+                                throw = Some(e);
+                                continue;
+                            }
                             slf.borrow_mut().waiting_on = Some(yielded.clone_ref(py));
                             // A cancel() that arrived while this step ran
                             // could only latch must_cancel (nothing was
@@ -4526,8 +4598,10 @@ impl AppTask {
                             return Ok(StepOutcome::Suspended);
                         }
                         _ => {
-                            throw =
-                                Some(PyRuntimeError::new_err(format!("Task got bad yield: {}", y.repr()?)));
+                            throw = Some(PyRuntimeError::new_err(format!(
+                                "Task got bad yield: {}",
+                                repr_or_type(y)
+                            )));
                         }
                     }
                 }
@@ -4618,6 +4692,7 @@ impl HttpTaskDone {
         // last reference.
         let ptr = task.as_ptr();
         let stored = core.with_net(|net, _| {
+            net.forget_ws_orphan(self.tid);
             let on_conn =
                 net.http_conn_mut(self.tid).filter(|c| c.task.as_ref().is_some_and(|t| t.as_ptr() == ptr));
             match on_conn {
