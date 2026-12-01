@@ -3,6 +3,7 @@
 import asyncio
 import errno
 import gc
+import os
 import socket
 import sys
 import threading
@@ -532,5 +533,184 @@ def test_datagram_set_protocol_keeps_both_sides_on_one_protocol():
 
     try:
         loop.run_until_complete(main())
+    finally:
+        loop.close()
+
+
+def _open_fds():
+    return len(os.listdir("/proc/self/fd"))
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="counts descriptors through /proc")
+@pytest.mark.parametrize("holding", ["connection", "server", "datagram"])
+def test_an_unclosed_loop_holding_network_objects_is_collected(holding):
+    """A19: the references the loop's network state holds were not shown
+    to the collector, and each transport, server or endpoint refers back
+    to the loop. A loop dropped without close() was never collected: its
+    descriptors stayed open for the life of the process, and its
+    __del__, which closes it, never ran. asyncio's loop is collected."""
+    import warnings as _warnings
+
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def make():
+        loop = cadeloop.Loop()
+
+        async def main():
+            if holding == "connection":
+                await loop.create_connection(asyncio.Protocol, *listener.getsockname())
+            elif holding == "server":
+                await loop.create_server(asyncio.Protocol, "127.0.0.1", 0)
+            else:
+                await loop.create_datagram_endpoint(asyncio.DatagramProtocol, local_addr=("127.0.0.1", 0))
+
+        loop.run_until_complete(main())
+        return weakref.ref(loop)
+
+    try:
+        gc.collect()
+        before = _open_fds()
+        with _warnings.catch_warnings():
+            _warnings.simplefilter("ignore", ResourceWarning)
+            ref = make()
+            for _ in range(3):
+                gc.collect()
+        assert ref() is None
+        assert _open_fds() <= before
+    finally:
+        listener.close()
+
+
+def test_a_connection_whose_server_attach_raises_is_closed():
+    """A16: between registering an accepted socket and inserting its
+    transport, three exits (the id, the Transport's allocation, and
+    Server._attach() raising KeyboardInterrupt or SystemExit) left the
+    socket registered and owned by nothing -- open past loop.close()."""
+    loop = cadeloop.Loop()
+    server = loop.run_until_complete(loop.create_server(asyncio.Protocol, "127.0.0.1", 0))
+    port = server.sockets[0].getsockname()[1]
+
+    def interrupted():
+        raise KeyboardInterrupt
+
+    server._attach = interrupted
+    client = socket.create_connection(("127.0.0.1", port))
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            loop.run_until_complete(asyncio.sleep(1))
+        server.close()
+        loop.close()
+        client.settimeout(2)
+        assert client.recv(1) == b""  # the server's end was closed
+    finally:
+        client.close()
+        loop.close()
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="counts descriptors through /proc")
+def test_tcp_connect_from_another_thread_leaks_no_socket():
+    """A16: a connect refused because the loop's state belongs to another
+    thread returned before closing the socket it had just made."""
+    listener = socket.create_server(("127.0.0.1", 0))
+    loop = cadeloop.Loop()
+    seen = {}
+
+    def elsewhere():
+        time.sleep(0.1)  # the loop is parked in its poll by now
+        before = _open_fds()
+        for _ in range(5):
+            with pytest.raises(RuntimeError):
+                loop._core.tcp_connect(listener.getsockname(), None, None)
+        seen["delta"] = _open_fds() - before
+
+    thread = threading.Thread(target=elsewhere)
+    thread.start()
+    try:
+        loop.run_until_complete(asyncio.sleep(0.5))
+        thread.join()
+        assert seen["delta"] == 0
+    finally:
+        loop.close()
+        listener.close()
+
+
+def test_set_protocol_after_connection_lost_releases_outside_the_state():
+    """A27: with the connection gone, set_protocol() kept only the new
+    protocol out of the state cell; its cached methods were dropped inside
+    it, where a finalizer reached by that drop could not use the loop."""
+    seen = []
+
+    class Finalized:
+        def __init__(self, transport):
+            self.transport = transport
+
+        def __call__(self, *args):
+            pass
+
+        def __del__(self):
+            try:
+                self.transport.get_protocol()
+                seen.append("ok")
+            except RuntimeError as exc:
+                seen.append(str(exc))
+
+    class Fresh(asyncio.Protocol):
+        def __init__(self, transport):
+            self._transport = transport
+
+        @property
+        def eof_received(self):  # a new object each time: the cache holds the last reference
+            return Finalized(self._transport)
+
+    loop = cadeloop.Loop()
+
+    async def main():
+        server = await loop.create_server(asyncio.Protocol, "127.0.0.1", 0)
+        transport, _ = await loop.create_connection(asyncio.Protocol, *server.sockets[0].getsockname())
+        transport.close()
+        await asyncio.sleep(0.05)  # connection_lost has run: the entry is gone
+        transport.set_protocol(Fresh(transport))
+        server.close()
+        await server.wait_closed()
+
+    try:
+        loop.run_until_complete(main())
+    finally:
+        loop.close()
+    gc.collect()
+    assert seen and all(s == "ok" for s in seen), seen
+
+
+def test_a_context_variable_is_released_while_the_loop_idles():
+    """A20: the scratch context the last context-less callback ran in was
+    kept, values and all, for as long as only callbacks with contexts of
+    their own followed -- asyncio frees it as the callback returns."""
+    import contextvars
+
+    var = contextvars.ContextVar("held")
+
+    class Value:
+        pass
+
+    loop = cadeloop.Loop()
+
+    async def main():
+        value = Value()
+        ref = weakref.ref(value)
+        var.set(value)
+        loop.call_soon(lambda: None)  # runs in the scratch context
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        var.set(None)
+        del value
+        for _ in range(3):
+            done = loop.create_future()
+            loop.call_soon(done.set_result, None, context=contextvars.Context())
+            await done
+        gc.collect()
+        return ref() is None
+
+    try:
+        assert loop.run_until_complete(main())
     finally:
         loop.close()

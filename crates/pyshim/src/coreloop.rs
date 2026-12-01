@@ -638,8 +638,10 @@ impl CoreLoop {
         if timers > 0 {
             self.run_timers(py, batch, timers, scratch)?;
         }
-        // Let the shared context snapshot go once nothing pending uses it.
+        // Let the shared context snapshot go once nothing pending uses it,
+        // and the scratch context the snapshot's callbacks ran in with it.
         self.snaps.trim(py);
+        scratch.trim();
         if had_events {
             self.flush_corked(py, events)?;
             self.drain_graveyards(py)?;
@@ -1821,7 +1823,16 @@ impl CoreLoop {
                     Err(e)
                 }
             }
-        })?;
+        });
+        // Refused (another thread, while the loop runs): the closure did
+        // not run, so the socket is neither registered nor anyone's.
+        let res = match res {
+            Ok(res) => res,
+            Err(e) => {
+                netsys::close(sock);
+                return Err(e);
+            }
+        };
         match res {
             Err(e) => {
                 netsys::close(sock);
@@ -2193,6 +2204,7 @@ impl CoreLoop {
             for h in st.net.readers.values().chain(st.net.writers.values()) {
                 h.get().visit_refs(&visit)?;
             }
+            net::visit_owned_refs(&st.net, &visit)?;
         }
         Ok(())
     }
@@ -2303,9 +2315,9 @@ impl CoreLoop {
         // The native access log: requests recorded, and records lost to a
         // writer that fell behind or a tap that could not be called.
         if let Some((records, dropped, write_failed, reopen)) = self.with_net(|net, _| {
-            net.access.as_ref().map(|a| {
-                (a.total_records, a.total_dropped(), a.write_failed_records(), a.reopen_failures())
-            })
+            net.access
+                .as_ref()
+                .map(|a| (a.total_records, a.total_dropped(), a.write_failed_records(), a.reopen_failures()))
         })? {
             d.set_item("access_log_records", records)?;
             d.set_item("access_log_dropped", dropped)?;
@@ -2481,7 +2493,18 @@ impl CoreLoop {
                 }
             }
             Ok(lid)
-        })?;
+        });
+        let created = match created {
+            Ok(created) => created,
+            Err(e) => {
+                // Refused before the closure ran: a socket the caller does
+                // not own is still ours to close.
+                if owned {
+                    netsys::close(sock);
+                }
+                return Err(e);
+            }
+        };
         self.drain_graveyards(py)?;
         let lid = created.map_err(net::io_error)?;
         // Converted only now: an error above leaves the descriptor closed

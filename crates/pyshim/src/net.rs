@@ -44,6 +44,7 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict, PyTuple};
+use pyo3::{PyTraverseError, PyVisit};
 
 use crate::coreloop::CoreLoop;
 use crate::handles::Handle;
@@ -277,6 +278,64 @@ pub(crate) struct ProtoRefs {
     pub connection_lost: Py<PyAny>,
     pub pause_writing: Py<PyAny>,
     pub resume_writing: Py<PyAny>,
+}
+
+impl ProtoRefs {
+    fn visit(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
+        // Each bound method is its own strong reference (to the protocol).
+        visit.call(&self.protocol)?;
+        visit.call(&self.data_received)?;
+        visit.call(&self.get_buffer)?;
+        visit.call(&self.buffer_updated)?;
+        visit.call(&self.eof_received)?;
+        visit.call(&self.connection_lost)?;
+        visit.call(&self.pause_writing)?;
+        visit.call(&self.resume_writing)
+    }
+}
+
+/// The Python objects the loop's network state owns that can lead back to
+/// the loop, for its `__traverse__`: transports (the facade, the caller's
+/// socket object, the server, the protocol and its cached methods),
+/// listeners (factory or application, server, socket object) and datagram
+/// endpoints (socket object, callbacks).
+///
+/// None of them was reported, so a loop dropped without close() with any
+/// connection, server or endpoint on it -- each of which refers back to
+/// the loop -- was a cycle the collector could not see: never collected,
+/// its sockets open for the life of the process, and the facade's
+/// `__del__`, which closes it, never run. Under-reporting is what is
+/// safe here, so this reports each plainly owned reference once and
+/// leaves the native HTTP engine's (driver, waiters) out.
+pub(crate) fn visit_owned_refs(net: &NetState, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
+    for entry in net.transports.values() {
+        visit.call(&entry.pyobj)?;
+        visit.call(&entry.owner)?;
+        visit.call(&entry.server)?;
+        if let ProtoKind::Py(refs) = &entry.proto {
+            refs.visit(visit)?;
+        }
+    }
+    for listener in net.listeners.values() {
+        visit.call(&listener.owner)?;
+        visit.call(&listener.server)?;
+        match &listener.kind {
+            ListenerKind::Factory(factory) => visit.call(factory)?,
+            ListenerKind::Http { app, pyloop, state, tls, .. } => {
+                visit.call(app)?;
+                visit.call(pyloop)?;
+                visit.call(state)?;
+                visit.call(tls)?;
+            }
+        }
+    }
+    for endpoint in net.datagrams.values() {
+        visit.call(&endpoint.owner)?;
+        visit.call(&endpoint.datagram_received)?;
+        visit.call(&endpoint.error_received)?;
+        visit.call(&endpoint.connection_lost)?;
+    }
+    Ok(())
 }
 
 /// What consumes inbound bytes on a transport: a Python protocol object
@@ -1869,11 +1928,20 @@ fn on_dgram_recv_done(
     if os_error == 0 {
         let slot = entry.recv_slot.expect("recv op had a slot");
         let ptr = net.buffers.slot_ptr(slot);
-        let payload = unsafe {
-            let obj = ffi::PyBytes_FromStringAndSize(ptr.cast(), bytes as ffi::Py_ssize_t);
-            Bound::from_owned_ptr(py, obj).unbind()
-        };
-        net.events.push(NetEvent::DgramData { did, payload, addr });
+        // SAFETY: `bytes` were just received into this slot.
+        let obj = unsafe { ffi::PyBytes_FromStringAndSize(ptr.cast(), bytes as ffi::Py_ssize_t) };
+        match unsafe { Bound::from_owned_ptr_or_opt(py, obj) } {
+            Some(payload) => net.events.push(NetEvent::DgramData { did, payload: payload.unbind(), addr }),
+            None => {
+                // No memory for the datagram's bytes: it is dropped, and
+                // said so as a full send queue says it (ENOBUFS), and the
+                // endpoint keeps receiving. Unchecked, the NULL panicked
+                // inside the state cell -- in a release build, an abort of
+                // the whole process.
+                unsafe { ffi::PyErr_Clear() };
+                net.events.push(NetEvent::DgramError { did, err: ENOBUFS, callback: None });
+            }
+        }
     } else if !is_cancelled_error(os_error) {
         // Per-packet errors (e.g. ECONNREFUSED surfaced by a connected
         // socket after an ICMP unreachable): report and KEEP receiving —
@@ -3039,16 +3107,33 @@ fn on_recv_done(
         ProtoKind::Py(p) => {
             let plain = p.data_received.is_some();
             let large = plain && net.inline_backend && bytes as usize >= LARGE_READ_MIN;
-            if plain && !large {
-                // Plain Protocol: materialize bytes now (non-GC-tracked
-                // allocation, safe in-cell) and re-post into the SAME slot
-                // immediately so the kernel refills while Python processes.
+            // Plain Protocol: materialize bytes now (non-GC-tracked
+            // allocation, safe in-cell) and re-post into the SAME slot
+            // immediately so the kernel refills while Python processes.
+            let payload = if plain && !large {
                 let ptr = net.buffers.slot_ptr(slot);
-                let payload = unsafe {
-                    let obj = ffi::PyBytes_FromStringAndSize(ptr.cast(), bytes as ffi::Py_ssize_t);
-                    Bound::from_owned_ptr(py, obj).unbind()
-                };
-                net.events.push(NetEvent::Data { tid, payload });
+                // SAFETY: `bytes` were just received into this slot.
+                let obj = unsafe { ffi::PyBytes_FromStringAndSize(ptr.cast(), bytes as ffi::Py_ssize_t) };
+                let payload = unsafe { Bound::from_owned_ptr_or_opt(py, obj) };
+                if payload.is_none() {
+                    // No memory for it now. Unchecked, the NULL panicked
+                    // inside the state cell -- an abort of the whole
+                    // process in a release build. It goes the way a large
+                    // read does instead: the dispatch copies it outside the
+                    // cell, and a second failure there fails this
+                    // connection alone (deliver_slot).
+                    unsafe { ffi::PyErr_Clear() };
+                }
+                payload
+            } else {
+                None
+            };
+            if let Some(payload) = payload {
+                net.events.push(NetEvent::Data { tid, payload: payload.unbind() });
+            } else if plain && !large {
+                entry.recv_slot = None; // ref now owned by the BufData event
+                repost_at_dispatch = true;
+                net.events.push(NetEvent::BufData { tid, slot, len: bytes as usize, repost: true });
             } else {
                 // BufferedProtocol: the transport's slot reference transfers
                 // to the phase-2 event (released there after the copy); a
@@ -4243,7 +4328,16 @@ pub(crate) fn wire_stream(
     };
 
     let (high, low) = core.water_marks();
-    let reg = core.with_net(|_net, reactor| reactor.backend_mut().register_socket(sock))?;
+    let reg = match core.with_net(|_net, reactor| reactor.backend_mut().register_socket(sock)) {
+        Ok(reg) => reg,
+        Err(e) => {
+            // The state was not reachable, so nothing was registered.
+            if owned {
+                netsys::close(sock);
+            }
+            return Err(e);
+        }
+    };
     if let Err(e) = reg {
         // register_socket failed, so it is NOT associated: a bare close is
         // right here and a detach would be meaningless.
@@ -4252,13 +4346,28 @@ pub(crate) fn wire_stream(
         }
         return Err(io_error(e));
     }
-    let tid = core.with_net(|net, _| net.next_id())?;
-    let transport = Py::new(py, Transport::new(slf.clone().unbind(), tid, peer, name, (high, low)))?;
-    if let Some(server) = &server {
-        // asyncio counts the connection from the transport's creation.
-        core.guard_protocol_call(py, server.call_method0(py, intern!(py, "_attach")))?;
-    }
-    core.with_net(|net, _| {
+    // Registered, and owned by nothing until the entry below is inserted:
+    // every way out before then releases it. Three of them -- an id, the
+    // Transport's allocation, and the server's _attach() raising
+    // KeyboardInterrupt or SystemExit -- left it registered and open past
+    // even loop.close(), with the peer never seeing the connection end.
+    let built = (|| -> PyResult<(u64, Py<Transport>)> {
+        let tid = core.with_net(|net, _| net.next_id())?;
+        let transport = Py::new(py, Transport::new(slf.clone().unbind(), tid, peer, name, (high, low)))?;
+        if let Some(server) = &server {
+            // asyncio counts the connection from the transport's creation.
+            core.guard_protocol_call(py, server.call_method0(py, intern!(py, "_attach")))?;
+        }
+        Ok((tid, transport))
+    })();
+    let (tid, transport) = match built {
+        Ok(built) => built,
+        Err(e) => {
+            discard(core);
+            return Err(e);
+        }
+    };
+    let inserted = core.with_net(|net, _| {
         net.transports.insert(
             tid,
             TransportEntry {
@@ -4297,7 +4406,11 @@ pub(crate) fn wire_stream(
             },
         );
         net.fd_users.insert(sock, FdUser::Stream(tid));
-    })?;
+    });
+    if let Err(e) = inserted {
+        discard(core);
+        return Err(e);
+    }
     // connection_made BEFORE the first recv is posted: no data callback can
     // possibly precede it.
     let made = connection_made.call1((transport.clone_ref(py),));
@@ -4849,6 +4962,12 @@ fn build_transport_socket(py: Python<'_>, raw: RawSocket) -> PyResult<Py<PyAny>>
 
 #[pymethods]
 impl Transport {
+    /// Its loop: the edge back that makes loop -> transport -> loop a
+    /// cycle the collector can see (`net::visit_owned_refs`).
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.core)
+    }
+
     // ---- write path ---------------------------------------------------
 
     fn write(&self, py: Python<'_>, data: Bound<'_, PyAny>) -> PyResult<()> {
@@ -5353,10 +5472,10 @@ impl Transport {
         let core = self.core_ref(py);
         core.with_net(|net, _| {
             if let Some(entry) = net.transports.get_mut(&self.tid) {
-                // Drops must happen out-of-cell — Py refs land in
-                // graveyard_py, an HttpConn (unreachable here in practice:
-                // no Transport pyobj exists for HTTP conns) in
-                // graveyard_protos.
+                // Drops must happen out-of-cell: the old protocol (its
+                // refs, or an HttpConn -- unreachable here in practice, no
+                // Transport pyobj exists for HTTP conns) goes to
+                // graveyard_protos, which is drained after the cell.
                 let old = std::mem::replace(&mut entry.proto, ProtoKind::Py(refs));
                 // A new protocol starts unpaused: pause_writing and
                 // resume_writing come in pairs per protocol, and handing
@@ -5367,27 +5486,12 @@ impl Transport {
                 // still queued for the old protocol is owed to nobody now.
                 entry.proto_paused = false;
                 entry.resume_pending = false;
-                match old {
-                    ProtoKind::Py(old) => {
-                        net.graveyard_py.push(old.protocol);
-                        net.graveyard_py.push(old.connection_lost);
-                        net.graveyard_py.push(old.eof_received);
-                        net.graveyard_py.push(old.pause_writing);
-                        net.graveyard_py.push(old.resume_writing);
-                        if let Some(m) = old.data_received {
-                            net.graveyard_py.push(m);
-                        }
-                        if let Some(m) = old.get_buffer {
-                            net.graveyard_py.push(m);
-                        }
-                        if let Some(m) = old.buffer_updated {
-                            net.graveyard_py.push(m);
-                        }
-                    }
-                    old @ ProtoKind::Http(_) => net.graveyard_protos.push(old),
-                }
+                net.graveyard_protos.push(old);
             } else {
-                net.graveyard_py.push(refs.protocol);
+                // All of it, not only the protocol: the cached methods
+                // dropped here were decrefs inside the state cell, and
+                // one whose last reference that was could run Python.
+                net.graveyard_protos.push(ProtoKind::Py(refs));
             }
         })?;
         core.drain_graveyards(py)

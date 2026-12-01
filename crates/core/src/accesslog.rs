@@ -263,7 +263,8 @@ impl LineLog {
                 drop_note(self.format, self.dropped, &mut note);
                 let size = note.len();
                 writer.queued.fetch_add(size, Ordering::Relaxed);
-                let sent = writer.tx.as_ref().is_some_and(|tx| tx.send(Chunk { bytes: note, records: 0 }).is_ok());
+                let sent =
+                    writer.tx.as_ref().is_some_and(|tx| tx.send(Chunk { bytes: note, records: 0 }).is_ok());
                 if sent {
                     self.dropped = 0;
                 } else {
