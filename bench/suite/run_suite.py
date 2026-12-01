@@ -328,7 +328,10 @@ def run_load(server: Server, args, duration, warmup, extra_meta):
     return rec
 
 
-def with_server(label, args, pkg, kind, probe, tls, fn):
+def with_server(label, args, pkg, kind, probe, tls, fn, meta=None):
+    """`meta` (suite, rep, workloads) goes into the error row of a server
+    that failed, so the report counts the runs it never made as failed
+    instead of not counting them at all."""
     s = Server(label, args, pkg, kind=kind, probe=probe, tls=tls)
     try:
         s.wait_ready()
@@ -337,7 +340,7 @@ def with_server(label, args, pkg, kind, probe, tls, fn):
     except Exception as e:
         print(f"  !! {label}: {e}", flush=True)
         with open(os.path.join(OUT, "runs.jsonl"), "a") as f:
-            f.write(json.dumps({"server": label, "error": str(e), "args": args}) + "\n")
+            f.write(json.dumps({**(meta or {}), "server": label, "error": str(e), "args": args}) + "\n")
     finally:
         code = s.stop()
         if code is not None:
@@ -356,13 +359,19 @@ def run_matrix(suite, cons, workloads, reps, dur, warm, *, mode, kind="http", pr
         order = cons[rep % len(cons):] + cons[:rep % len(cons)]
         print(f"[{suite} rep {rep}]", flush=True)
         for label, args, pkg in order:
-            def body(s, mem0, rep=rep):
+            def body(s, mem0, rep=rep, label=label):
                 for name, la in workloads:
                     if not s.alive():
-                        break
+                        # Recorded, not skipped: the report counts it as a
+                        # failed run of this cell.
+                        with open(os.path.join(OUT, "runs.jsonl"), "a") as f:
+                            f.write(json.dumps({"suite": suite, "workload": name, "rep": rep, "server": label,
+                                                "result": None, "error": "server died earlier"}) + "\n")
+                        continue
                     run_load(s, ["-mode", mode, *la], dur, warm,
                              {"suite": suite, "workload": name, "rep": rep, "mem_idle": mem0})
-            with_server(label, args, pkg, kind, probe, tls, body)
+            with_server(label, args, pkg, kind, probe, tls, body,
+                        {"suite": suite, "rep": rep, "workloads": [name for name, _ in workloads]})
 
 
 def suite_http(pkgs, reps, dur, warm, workloads=None):
@@ -485,10 +494,17 @@ def suite_idle(pkgs, counts):
                 p = subprocess.Popen([LOADGEN, "-mode", "hold", "-port", str(s.port), "-c", str(n), "-d", "6",
                                       "-hold-request", "-timeout", "20", *LOADGEN_ARGS],
                                      stdout=subprocess.PIPE, text=True)
-                line = p.stdout.readline().strip()  # HOLDING n
-                time.sleep(2)
-                held = s.sampler.sample()
-                out = p.communicate(timeout=60)[0]
+                try:
+                    line = p.stdout.readline().strip()  # HOLDING n
+                    time.sleep(2)
+                    held = s.sampler.sample()
+                    out = p.communicate(timeout=60)[0]
+                finally:
+                    # A timeout or a failed sample left the load generator
+                    # running, holding its n connections into the next run.
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait()
                 res = json.loads(out.split("RESULT ", 1)[1]) if "RESULT " in out else None
                 time.sleep(2)
                 after = s.sampler.sample()

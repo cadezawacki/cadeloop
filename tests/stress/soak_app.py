@@ -168,5 +168,6 @@ async def soak():
         "gc": watch.snapshot() if watch is not None else None,
         "loop": {k: stats.get(k) for k in (
             "connections", "access_log_records", "access_log_dropped", "dns_lookups", "dns_coalesced",
-            "dns_cache_hits", "buffers_in_use", "buffer_bytes_held", "stale_buffer_ids", "unreaped_ops")},
+            "dns_cache_hits", "buffers_in_use", "buffer_bytes_held", "stale_buffer_ids", "unreaped_ops",
+            "ops_by_target")},
     }))

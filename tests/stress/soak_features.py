@@ -341,6 +341,20 @@ def main() -> int:
     for key in ("stale_buffer_ids", "unreaped_ops"):
         if stats.get(key):
             problems.append(f"loop.stats()[{key!r}] is {stats[key]}; it must be 0")
+    # What the connections still open own, and nothing more. unreaped_ops
+    # counts reap guards only: an operation holding a receive slot in its
+    # own target (what a close once left behind) shows up here instead.
+    ops = stats.get("ops_by_target") or {}
+    held = stats["connections"]
+    lines.append(f"at rest: {held} connection(s), {stats['buffers_in_use']} buffer(s) in use, "
+                 f"operations {ops}")
+    if stats["buffers_in_use"] > held:
+        problems.append(f"{stats['buffers_in_use']} receive buffers in use for {held} connection(s)")
+    for kind in ("recv", "send"):
+        if ops.get(kind, 0) > held:
+            problems.append(f"{ops[kind]} {kind} operations outstanding for {held} connection(s)")
+    if ops.get("connect"):
+        problems.append(f"{ops['connect']} connect operations outstanding with nothing connecting")
     if code not in (0, -15):
         problems.append(f"the server exited with {code!r}")
     print("\n".join(lines))

@@ -166,7 +166,9 @@ jobs:
         # benchmark the first time this job ever ran). The local baseline
         # stays as-is for the README/docs comparisons it was made for.
         # Until this file is seeded from a green run's uploaded artifact,
-        # check_regression.py passes with a notice, per its own contract.
+        # check_regression.py compares nothing and says so; it still fails
+        # the job if any benchmark crashed or produced an unusable rate.
+        # Once seeded, add --require-baseline so losing it fails too.
         run: python bench/harness/check_regression.py bench-results.json bench/baselines/windows-sched-ci.json --threshold 0.05
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
