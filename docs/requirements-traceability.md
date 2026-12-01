@@ -35,7 +35,7 @@ Status: ✅ implemented · 🔶 partial · 📅 planned (milestone) · 📝 docu
 | R-056 | Eager task fast path, zero-Task completions | ✅ `PyIter_Send` stepping; non-suspending requests allocate no Task/Future; AppTask registers via `_enter_task` (anyio-compatible); `eager_tasks=False` stdlib path | http.rs (pyshim), config.py |
 | R-057 | add_reader/add_writer emulation | ✅ Linux (native LT interest); IOCP `IOCTL_AFD_POLL` readiness (ADR-30), compile-verified pending Windows CI | epoll.rs, iocp.rs, iocp_util.rs, coreloop.rs |
 | R-058 | UDP endpoints | 📅 M4 | loop.py (gated) |
-| R-059 | Native TLS (memory BIOs), SSLContext compat | 🔶 sslproto MemoryBIO fallback ✅ (spec-sanctioned, tested); native engine 📅 M4 | tcp.py |
+| R-059 | Native TLS (memory BIOs), SSLContext compat | ✅ loop transports: Rust port of sslproto over SSLObject/MemoryBIO, default (ADR-38; `native_tls=False` keeps stdlib's); `serve()`: rustls from certificate files (ADR-51), OpenSSL from an `SSLContext` | tls.rs, rustls_tls.rs, http.rs (pyshim); server.py |
 | R-060 | Spin-then-park + latency_mode presets | ✅ | reactor.rs, config.py |
 | R-061 | monotonic clock = `time.monotonic()`'s (CLOCK_MONOTONIC on Linux; QPC aligned at creation on Windows); per-tick reading for expiry, fresh for `loop.time()`/`call_later` | ✅ | time.rs |
 | R-070 | mimalloc global allocator | ✅ | pyshim/src/lib.rs |
