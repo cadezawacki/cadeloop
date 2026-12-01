@@ -9,7 +9,7 @@ finding on the `cross-audit-improvements` branch.
 by hunk against the source. Every A14–A52 finding was split into its
 concrete claims, and each claim was checked against the code and against
 the decisions and known limitations already recorded in this repository
-(`decisions.md`, `risks.md`, `compatibility.md`, the hardening log). Where
+(`decisions.md`, `risks.md`, `compatibility.md`, and the git history). Where
 a claim could be run, it was reproduced against the unmodified v1.1.5
 build. Each claim got one of four verdicts:
 

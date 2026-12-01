@@ -50,10 +50,11 @@ finite default (16 MiB): it bounds the memory one request can take.
 
 ## TLS
 
-TLS goes through Python's `ssl` module using memory buffers, so you pass the
-same `ssl.SSLContext` you would anywhere else. The encryption itself is
-OpenSSL, through Python's binding to it; parsing and everything else stays in
-Rust.
+Given certificate files (`--ssl-certfile`, `--ssl-keyfile`), the server
+terminates TLS with rustls, entirely in Rust: bytes from the socket are
+decrypted and parsed without a call into Python. Given an `ssl.SSLContext`
+of your own, it uses that through Python's `ssl` module and memory buffers,
+so the encryption is OpenSSL's; parsing and everything else stays in Rust.
 
 ## Workers
 
