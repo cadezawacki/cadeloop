@@ -1626,3 +1626,44 @@ Tested on Windows CPython 3.12 under Wine 10, which has no wait completion
 packets: there the overlapped path falls back to the worker thread, as it
 would on any system without them. `CADELOOP_PIPE_WATCH_THREADS=1` forces
 that fallback, so the tests run both paths where packets exist.
+
+## ADR-53: mimalloc v2, not v3
+
+The `mimalloc` crate builds mimalloc v3 unless told otherwise, and every
+1.1.x release shipped it. v3 ties process-wide state to the thread that
+first allocates through it -- in an extension module, the thread that
+imports cadeloop. Once that thread has exited, the next new thread to
+allocate crashed with SIGSEGV in `mi_thread_init`
+(`mi_heap_main` -> `_mi_subproc`, reading through a stale thread-local
+heap pointer). From Python that is: cadeloop imported on a worker thread
+that ends, then a loop created on another worker thread, or
+`call_soon_threadsafe` called from a fresh thread. A library that imports
+cadeloop lazily on a writer thread crashed as soon as a second thread used
+it. Reported with a gdb trace; reproduced 5/5 on 3.11, 3.12 and 3.13.
+
+| build (Linux, 3.12) | crashes |
+|---|---|
+| mimalloc v3 (shipped) | 5/5 |
+| v3 with `local_dynamic_tls` | 5/5 |
+| v2 | 0/5 |
+| v2 with `local_dynamic_tls` | 0/5 |
+
+The TLS model is not the cause, so the fix is the version:
+`features = ["v2"]` on the dependency. The v3 bundled by the newest crate
+(mimalloc 3.3.2) still does it, so there was nothing newer to move to.
+Under Wine the v3 build did not crash on Windows, but every platform ships
+v2 now.
+
+What v2 costs, measured on the Linux VM through the bench suite's server
+(64 connections, 5 s, three alternating runs each, medians):
+
+| | v3 | v2 |
+|---|---:|---:|
+| plaintext | 149.4 K req/s | 153.5 K req/s |
+| 16 KiB upload | 72.9 K req/s | 75.0 K req/s |
+| 64 KiB response | 48.7 K req/s | 46.4 K req/s |
+
+Plaintext and uploads are within the runs' spread; the 64 KiB response is
+about 5% slower, every v2 run below every v3 run. `test_import_thread.py`
+runs each case in a fresh interpreter, since which thread imports first is
+decided once per process.

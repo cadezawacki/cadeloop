@@ -38,7 +38,7 @@ Status: ✅ implemented · 🔶 partial · 📅 planned (milestone) · 📝 docu
 | R-059 | Native TLS (memory BIOs), SSLContext compat | ✅ loop transports: Rust port of sslproto over SSLObject/MemoryBIO, default (ADR-38; `native_tls=False` keeps stdlib's); `serve()`: rustls from certificate files (ADR-51), OpenSSL from an `SSLContext` | tls.rs, rustls_tls.rs, http.rs (pyshim); server.py |
 | R-060 | Spin-then-park + latency_mode presets | ✅ | reactor.rs, config.py |
 | R-061 | monotonic clock = `time.monotonic()`'s (CLOCK_MONOTONIC on Linux; QPC aligned at creation on Windows); per-tick reading for expiry, fresh for `loop.time()`/`call_later` | ✅ | time.rs |
-| R-070 | mimalloc global allocator | ✅ | pyshim/src/lib.rs |
+| R-070 | mimalloc global allocator | ✅ v2 (ADR-53: v3 crashed new threads once the importing thread exited) | pyshim/src/lib.rs, pyshim/Cargo.toml |
 | R-071 | Slabs {4K,16K,64K}, VirtualAlloc, large pages, thread-affine | ✅ | buffers.rs |
 | R-072 | Zero-copy memoryview via BufferedProtocol | 🔶 BufferedProtocol supported (single copy into app buffer); recv-into-app-buffer zero-copy 📅 | net.rs |
 | R-073 | Slot lifetime refcounts + poison | ✅ (proptested; kernel ops hold slot refs released at completion reap) | buffers.rs, net.rs |

@@ -90,8 +90,9 @@ routed to a *graveyard* vector and dropped after the critical section ends.
 
 ## Memory (R-070..R-075)
 
-* mimalloc is the extension's global allocator (Python's allocator
-  untouched).
+* mimalloc v2 is the extension's global allocator (Python's allocator
+  untouched; v3 crashed new threads once the importing thread exited,
+  ADR-53).
 * Buffer slabs: 2 MiB regions (VirtualAlloc, large pages attempted,
   silent fallback), size classes {4K, 16K, 64K}, per-class freelists,
   thread-affine (no locks), refcounted slots (kernel op + each exported
