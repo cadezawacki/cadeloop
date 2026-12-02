@@ -28,7 +28,12 @@ rustls = ["dep:rustls"]
 cadeloop-core = { path = "../core" }
 # R-012: PyO3 >= 0.21. Pinned minor for reproducible builds.
 pyo3 = { version = "0.29", features = ["extension-module", "generate-import-lib"] }
-mimalloc = { version = "0.1", default-features = false, optional = true }
+# mimalloc v2, not the crate's default v3 (ADR-53): v3 ties its process
+# state to the thread that first allocates -- the one that imports cadeloop
+# -- and once that thread has exited, the next new thread to allocate
+# crashed in mi_thread_init (a loop made, or a callback scheduled, on a
+# worker thread). v2 does not; local_dynamic_tls did not help v3.
+mimalloc = { version = "0.1", default-features = false, features = ["v2"], optional = true }
 # FxHash for the loop's internal maps: keys are sequential ids, slab
 # indices and descriptor numbers -- never attacker-chosen -- so SipHash's
 # DoS resistance buys nothing and costs a hash per lookup on every op.
