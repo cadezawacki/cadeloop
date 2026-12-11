@@ -587,7 +587,12 @@ mod tests {
         assert_eq!(log.dropped, 0);
     }
 
+    // Not under Miri: this escapes 13 MiB a byte at a time through safe
+    // code, which the interpreter takes close to two hours over (it was
+    // nine tenths of the slow workflow's Miri job) and has nothing to check
+    // in. The bound it tests is tested natively.
     #[test]
+    #[cfg_attr(miri, ignore = "13 MiB of safe byte-by-byte escaping: hours under Miri")]
     fn an_oversized_tick_keeps_what_fits() {
         let mut log = LineLog::open(None, Format::Text).unwrap();
         let (tx, rx) = mpsc::channel::<Chunk>();

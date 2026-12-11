@@ -8,26 +8,83 @@
 # Here they queue instead: at most one run in flight and one pending per
 # ref, so the soak and the regression gate always complete for a recent
 # commit even while commits keep landing.
+#
+# When it runs:
+#   - on a pull request that touches what these jobs exercise (the paths
+#     below), at the short lengths. Not on the push to main that merging
+#     it makes: that ran the same tree a second time.
+#   - weekly, at full length, and only if main has moved since the last
+#     full run that passed (the `gate` job). It was nightly, and spent
+#     most nights repeating a result it already had.
+#   - by hand (workflow_dispatch), at full length unless told otherwise.
 name: slow
 
 on:
-  push:
-    branches: ["main"]
   pull_request:
+    paths:
+      - "crates/**"
+      - "python/**"
+      - "vendor/**"
+      - "tests/**"
+      - "bench/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "pyproject.toml"
+      - ".github/workflows/slow.yml"
   schedule:
-    - cron: "0 4 * * *" # nightly: full soak + benchmark regression
+    - cron: "17 4 * * 1" # Mondays: full soak + benchmark regression
   workflow_dispatch:
+    inputs:
+      full:
+        description: "Full length (the weekly run's), not the pull-request length"
+        type: boolean
+        default: true
 
 concurrency:
   group: slow-${{ github.ref }}
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
+  # 'true' for the full-length run, 'false' for the pull-request one.
+  FULL: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.full) }}
 
 jobs:
+  gate:
+    # A scheduled run of a commit whose full run already passed has
+    # nothing to find: every other job waits on this one and is skipped.
+    # If the question cannot be asked, the answer is to run.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=true
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            for event in schedule workflow_dispatch; do
+              passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/slow.yml/runs?event=$event&status=success&head_sha=$GITHUB_SHA&per_page=1" --jq .total_count || echo 0)
+              if [ "${passed:-0}" -gt 0 ]; then
+                echo "$GITHUB_SHA already passed a $event run: nothing to do"
+                run=false
+              fi
+            done
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
   stress:
-    # R-113/R-122: soak. Short on PRs; the nightly schedule runs the full
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    timeout-minutes: 30
+    # R-113/R-122: soak. Short on PRs; the weekly schedule runs the full
     # 10-minute soak with RSS-growth assertion (<5%).
     runs-on: windows-2022
     steps:
@@ -41,11 +98,14 @@ jobs:
           maturin build --release --out dist
           pip install --no-index --find-links dist cadeloop
       - name: soak
-        run: python tests/stress/soak_timers.py --seconds ${{ github.event_name == 'schedule' && '600' || '30' }}
+        run: python tests/stress/soak_timers.py --seconds ${{ env.FULL == 'true' && '600' || '30' }}
 
   differential:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    timeout-minutes: 75
     # tests/unit/test_differential.py over many more seeds than the unit
-    # suite runs: a few hundred on a pull request, a few thousand nightly.
+    # suite runs: a few hundred on a pull request, a few thousand weekly.
     # Against each interpreter's own asyncio: they are not the same loop.
     strategy:
       fail-fast: false
@@ -64,10 +124,13 @@ jobs:
           pip install pytest pytest-timeout trustme
       - name: generated scenarios
         env:
-          CADELOOP_DIFF_SEEDS: ${{ github.event_name == 'schedule' && '3000' || '600' }}
+          CADELOOP_DIFF_SEEDS: ${{ env.FULL == 'true' && '3000' || '600' }}
         run: PYTHONPATH=python python -m pytest tests/unit/test_differential.py -q --timeout=120
 
   soak-features:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    timeout-minutes: 40
     # tests/stress/soak_features.py: the server features a long-running
     # service would have switched on, switched on together -- TLS in the
     # engine, the access log and its Python tap, file sending, WebSocket
@@ -92,8 +155,22 @@ jobs:
           cp target/release/lib_core.so python/cadeloop/_core.so
           pip install fastapi aiohttp websockets trustme
       - name: soak
-        run: PYTHONPATH=python python tests/stress/soak_features.py --seconds ${{ github.event_name == 'schedule' && '600' || '60' }}
+        run: |
+          PYTHONPATH=python python tests/stress/soak_features.py --out soak-samples.json \
+            --seconds ${{ env.FULL == 'true' && '600' || '60' }}
+      - name: keep the soak's samples
+        # Every sample the verdict was drawn from: a failure names a
+        # figure, and this is the curve it came off.
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: soak-samples-${{ matrix.python }}
+          path: soak-samples.json
+          if-no-files-found: ignore
       - name: protocol contract under random traffic
+        # Whether or not the soak passed: they test different things, and
+        # a failed soak used to hide this step's result as well.
+        if: ${{ !cancelled() }}
         # tests/stress/contract_stress.py: a protocol that misbehaves on
         # purpose against clients that stall, flood and reset, checked
         # against what every loop owes a protocol (pause and resume in
@@ -102,10 +179,13 @@ jobs:
         run: |
           for tls in off stdlib native; do
             PYTHONPATH=python python tests/stress/contract_stress.py --tls $tls \
-              --seconds ${{ github.event_name == 'schedule' && '120' || '20' }}
+              --seconds ${{ env.FULL == 'true' && '120' || '20' }}
           done
 
   properties:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    timeout-minutes: 30
     # The core crate's property tests (the HTTP and WebSocket parsers, the
     # compression codec, the access log's escaping) run a few hundred
     # generated cases each with the unit tests; here they get far more.
@@ -115,10 +195,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable branch
       - name: generated cases
         env:
-          PROPTEST_CASES: ${{ github.event_name == 'schedule' && '50000' || '5000' }}
+          PROPTEST_CASES: ${{ env.FULL == 'true' && '50000' || '5000' }}
         run: cargo test -p cadeloop-core --lib props
 
   miri:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    timeout-minutes: 60
     # The core crate's tests under Miri, which checks every unsafe
     # operation they reach for undefined behavior: the buffer slab and the
     # operation slab hand out raw pointers, and the ready queue is shared
@@ -140,6 +223,9 @@ jobs:
             buffers:: opslab:: timer:: time:: ready:: spin_gate:: accesslog:: reactor:: netsys::
 
   benchmark-regression:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    timeout-minutes: 30
     # R-113: fail on >5% regression vs stored baseline JSON. Until a
     # Windows baseline is recorded under bench/baselines/, the check
     # records results as artifacts and passes.

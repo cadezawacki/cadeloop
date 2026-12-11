@@ -12,7 +12,8 @@ and connections dropped without warning.
     python tests/stress/soak_features.py --seconds 600
 
 It fails if, between the end of warm-up and the end of the run, either
-process's memory grew by more than --max-growth (and --slack-bytes), if
+process's memory (the median of a window of samples at each end) grew by
+more than --max-growth (and --slack-bytes), if
 the server ends with more descriptors than it had when it was warm, with
 more threads outside its pools (or more native ones), or with a pool over
 its limit, if any request failed, if the access log or the tap lost a
@@ -30,6 +31,7 @@ import os
 import random
 import socket
 import ssl
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -267,9 +269,20 @@ def main() -> int:
         warm = samples or [final]
     first, last = warm[0], warm[-1]
 
-    def grew(name, before, after):
+    # Memory is judged on the median of a window of samples at each end,
+    # not on one sample: resident size moves by a few MiB from one sample
+    # to the next as the collector and the allocator give pages back, and
+    # two single readings measured where in that cycle they fell. The
+    # level half way is printed with them, so a failure shows whether the
+    # growth was still going (a leak) or had stopped (warm-up running long).
+    window = max(1, min(len(warm) // 4, round(20 / args.sample_every)))
+    stages = [warm[:window], warm[(len(warm) - window) // 2:][:window], warm[-window:]]
+
+    def grew(name, key):
+        before, half_way, after = (statistics.median(s[key] for s in stage) for stage in stages)
         allowed = max(args.max_growth * before, args.slack_bytes)
-        note = f"{name}: {before / 2**20:.1f} -> {after / 2**20:.1f} MiB ({(after - before) / 2**20:+.1f})"
+        note = (f"{name}: {before / 2**20:.1f} -> {half_way / 2**20:.1f} -> {after / 2**20:.1f} MiB "
+                f"({(after - before) / 2**20:+.1f})")
         if after - before > allowed:
             problems.append(f"{note}, more than the {allowed / 2**20:.1f} MiB allowed")
         return note
@@ -277,8 +290,8 @@ def main() -> int:
     lines = [
         f"{counts['requests']} requests, {counts['ws_messages']} WebSocket messages, "
         f"{counts['aborted']} connections dropped mid-flight, in {args.seconds:.0f} s",
-        grew("server memory after warm-up", first["rss"], last["rss"]),
-        grew("client memory after warm-up", first["client_rss"], last["client_rss"]),
+        grew("server memory after warm-up", "rss"),
+        grew("client memory after warm-up", "client_rss"),
     ]
     if first.get("fds") is not None:
         # At rest again: one client connection (the one asking) and whatever
