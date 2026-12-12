@@ -267,7 +267,7 @@ def main() -> int:
     if len(warm) < 3:
         problems.append("too few samples after warm-up to judge anything")
         warm = samples or [final]
-    first, last = warm[0], warm[-1]
+    first = warm[0]
 
     # Memory is judged on the median of a window of samples at each end,
     # not on one sample: resident size moves by a few MiB from one sample
