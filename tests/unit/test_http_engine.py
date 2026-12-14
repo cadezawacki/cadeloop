@@ -3613,11 +3613,14 @@ def test_receive_after_the_response_answers_http_disconnect(loop):
 
 @pytest.mark.parametrize("variant", ["response-close", "client-half-close"])
 def test_requests_pipelined_behind_a_close_are_not_run(loop, variant):
-    """Once the connection closes after a response -- the response said
-    `connection: close`, or the client half-closed -- no request pipelined
-    behind it is processed (RFC 7230 6.6). The pump dispatched them anyway:
-    the application ran, side effects included, for responses the closing
-    connection then discarded."""
+    """Once the connection closes after a response that said `connection:
+    close`, no request pipelined behind it is processed (RFC 7230 6.6). The
+    pump dispatched them anyway: the application ran, side effects
+    included, for responses the closing connection then discarded.
+
+    A client half-close is not that: its FIN says it will send nothing
+    more, and every request it finished sending before it is answered
+    (v1.1.9 audit H5; test_v119_http)."""
     calls = []
     release = asyncio.Event()
 
@@ -3651,6 +3654,10 @@ def test_requests_pipelined_behind_a_close_are_not_run(loop, variant):
 
     data = loop.run_until_complete(main())
     loop._core.listener_close(lid)
+    if variant == "client-half-close":
+        assert calls == ["/first", "/charge"], calls
+        assert data.count(b"HTTP/1.1 200") == 2, data
+        return
     assert calls == ["/first"], calls
     assert data.count(b"HTTP/1.1 200") == 1, data
 

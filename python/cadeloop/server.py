@@ -650,6 +650,8 @@ def _listen_all(loop, host, port, app, lifespan, config: Config, *, reuse_port, 
                     tls=ssl_ctx,
                     flowinfo=flowinfo,
                     scope_id=scope_id,
+                    ws_ping_interval=config.ws_ping_interval,
+                    ws_ping_timeout=config.ws_ping_timeout,
                 )
             except OSError as exc:
                 code = _os_errno(exc)
@@ -1732,7 +1734,16 @@ def _arm_timeout_sweep(loop, config: Config):
     timeout sweep. Interval adapts so short (test-sized) timeouts still
     fire promptly; 0 disables the corresponding window, not housekeeping
     for lingering closes and disconnected request drivers."""
-    windows = [t for t in (config.request_line_timeout, config.keepalive_idle) if t and t > 0]
+    windows = [
+        t
+        for t in (
+            config.request_line_timeout,
+            config.keepalive_idle,
+            config.ws_ping_interval,
+            config.ws_ping_timeout,
+        )
+        if t and t > 0
+    ]
     interval = max(0.05, min(1.0, min(windows) / 4)) if windows else 1.0
 
     def sweep():
@@ -1776,6 +1787,8 @@ def _make_adopter(loop, app, config: Config, lifespan, ssl_ctx):
                 request_line_timeout=config.request_line_timeout,
                 keepalive_idle=config.keepalive_idle,
                 tls=ssl_ctx,
+                ws_ping_interval=config.ws_ping_interval,
+                ws_ping_timeout=config.ws_ping_timeout,
             )
             adopted = True
         except Exception:  # noqa: BLE001 — one bad handoff must not kill the worker

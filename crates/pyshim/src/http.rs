@@ -35,6 +35,7 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
+use pyo3::{PyTraverseError, PyVisit};
 
 use crate::coreloop::CoreLoop;
 use crate::net::{self, NetState};
@@ -160,6 +161,11 @@ pub(crate) struct HttpConn {
     // --- R-080 idle/head timeouts (0 = disabled), driven by http_sweep --
     pub(crate) head_timeout_ns: u64,
     pub(crate) idle_timeout_ns: u64,
+    /// WebSocket keepalive: a Ping after this long without an inbound
+    /// frame, and the connection failed (1011) when nothing at all arrives
+    /// within the timeout after it. 0 disables either.
+    pub(crate) ws_ping_interval_ns: u64,
+    pub(crate) ws_ping_timeout_ns: u64,
     /// Bumped when a request COMPLETES (finish_request); the sweep
     /// re-anchors an Idle connection whose activity moved between sweeps,
     /// so a fast request served wholly between two sweeps does not look
@@ -174,6 +180,10 @@ pub(crate) struct HttpConn {
     pub(crate) sweep_phase: u8,
     pub(crate) sweep_seen: u32,
     pub(crate) sweep_anchor_ns: u64,
+    /// The parser's `body_received` when the upload phase was last
+    /// anchored: how much of the body arrived since is the progress the
+    /// sweep holds against `BODY_MIN_RATE`.
+    pub(crate) sweep_body_mark: u64,
     /// Any byte at all has arrived on this connection.
     ///
     /// Before the first one the parser reports `in_head() == false`
@@ -282,6 +292,16 @@ pub(crate) struct WsConn {
     /// permessage-deflate is in effect: outbound messages may be sent
     /// compressed, inbound ones may arrive so.
     pub(crate) deflate: bool,
+    /// Bumped by every read on the accepted session: what the keepalive
+    /// sweep takes as a sign of life from the peer (frames, a Pong among
+    /// them, arrive in reads).
+    pub(crate) rx_reads: u32,
+    /// Keepalive bookkeeping (`http_sweep`): `rx_reads` as last seen, when
+    /// that last changed, and when the outstanding Ping went out (0: none
+    /// is outstanding).
+    pub(crate) ping_seen: u32,
+    pub(crate) ping_anchor_ns: u64,
+    pub(crate) ping_sent_ns: u64,
 }
 
 /// Outbound WebSocket messages shorter than this are not compressed: the
@@ -371,8 +391,7 @@ impl HttpConn {
         state: Py<PyAny>,
         limits: Limits,
         eager: bool,
-        head_timeout_ns: u64,
-        idle_timeout_ns: u64,
+        tuning: net::HttpTuning,
     ) -> Self {
         HttpConn {
             app,
@@ -407,12 +426,15 @@ impl HttpConn {
             driver: None,
             task: None,
             eager,
-            head_timeout_ns,
-            idle_timeout_ns,
+            head_timeout_ns: tuning.head_timeout_ns,
+            idle_timeout_ns: tuning.idle_timeout_ns,
+            ws_ping_interval_ns: tuning.ws_ping_interval_ns,
+            ws_ping_timeout_ns: tuning.ws_ping_timeout_ns,
             activity: 0,
             sweep_phase: 0,
             sweep_seen: 0,
             sweep_anchor_ns: 0,
+            sweep_body_mark: 0,
             saw_bytes: false,
             log_method: "",
             log_target: Vec::new(),
@@ -644,6 +666,7 @@ fn status_text(code: u16) -> &'static str {
         414 => "URI Too Long",
         415 => "Unsupported Media Type",
         422 => "Unprocessable Entity",
+        426 => "Upgrade Required",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
@@ -651,6 +674,7 @@ fn status_text(code: u16) -> &'static str {
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
+        505 => "HTTP Version Not Supported",
         _ => "",
     }
 }
@@ -827,6 +851,14 @@ fn build_scope<'py>(
     // strip scheme://authority first — otherwise `path` becomes
     // "http://host/x" and every route misses.
     let (authority, target) = absolute_form_parts(&req.url);
+    // A fragment is no part of a request target (RFC 9112 3.2) and is the
+    // client's alone, but llhttp passes one through: it ended up in
+    // `path` (or in `query_string`), so "/a#x" missed the route "/a".
+    // uvicorn's httptools protocol drops it, as here.
+    let target = match target.iter().position(|&b| b == b'#') {
+        Some(i) => &target[..i],
+        None => target,
+    };
     let q = target.iter().position(|&b| b == b'?');
     let (raw_path, query) = match q {
         Some(i) => (&target[..i], &target[i + 1..]),
@@ -1927,7 +1959,14 @@ fn process_send(py: Python<'_>, core: &CoreLoop, tid: u64, message: &Bound<'_, P
                             "ASGI application sent conflicting content-length headers",
                         ));
                     }
-                    declared_length = Some(n);
+                    // An identical repeat (middleware adding the header the
+                    // app already set) goes out once: two Content-Length
+                    // fields are what strict clients and proxies refuse as
+                    // a smuggling vector (RFC 9112 6.3), even when they
+                    // agree.
+                    if declared_length.replace(n).is_some() {
+                        continue;
+                    }
                 }
                 if name.eq_ignore_ascii_case(b"transfer-encoding") {
                     // Framing is the server's job (R-084). Passing an
@@ -3278,6 +3317,7 @@ pub(crate) fn ws_ingest(
         conn.ws_trailing.extend_from_slice(data);
         return;
     }
+    wsc.rx_reads = wsc.rx_reads.wrapping_add(1);
     let mut evs = Vec::new();
     wsc.rx.push(data, &mut evs);
     wsc.held.extend(evs);
@@ -3474,13 +3514,16 @@ fn ws_app_done(py: Python<'_>, core: &CoreLoop, tid: u64) -> PyResult<()> {
 enum WsVerdict {
     NotWs,
     Ok(Vec<u8>),
-    Bad,
+    /// Refused, with the status to answer it with.
+    Bad(u16),
 }
 
 /// RFC 6455 §4.2.1 server-side handshake validation.
 fn ws_validate(req: &Request) -> WsVerdict {
     let mut upgrade_ws = false;
-    let mut version_13 = false;
+    // None: absent (a malformed handshake); Some(false): a version this
+    // server does not speak.
+    let mut version = None;
     let mut key: Option<Vec<u8>> = None;
     for (name, value) in &req.headers {
         match name.as_slice() {
@@ -3498,14 +3541,21 @@ fn ws_validate(req: &Request) -> WsVerdict {
                         t[start..end].eq_ignore_ascii_case(b"websocket")
                     });
             }
-            b"sec-websocket-version" => version_13 = value == b"13",
+            b"sec-websocket-version" => {
+                version = Some(value == b"13");
+            }
             b"sec-websocket-key" => key = Some(value.clone()),
             _ => {}
         }
     }
-    match (upgrade_ws, version_13, key, req.method) {
-        (true, true, Some(k), "GET") if is_ws_key(&k) => WsVerdict::Ok(k),
-        _ => WsVerdict::Bad,
+    match (upgrade_ws, version, key, req.method) {
+        (true, Some(true), Some(k), "GET") if is_ws_key(&k) => WsVerdict::Ok(k),
+        // RFC 6455 4.2.2: a well-formed handshake for a version this server
+        // does not understand is answered 426 Upgrade Required, naming the
+        // version it does, so the client can retry with it -- a bare 400
+        // gave it nothing to go on.
+        (true, Some(false), Some(k), "GET") if is_ws_key(&k) => WsVerdict::Bad(426),
+        _ => WsVerdict::Bad(400),
     }
 }
 
@@ -3554,6 +3604,8 @@ pub(crate) fn pump_requests(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64)
             let logging = net.access_sink.is_some() || net.access.is_some();
             let ws_compression = net.ws_compression;
             let now_ns = reactor.time_cached();
+            let native_log = net.access.is_some();
+            let socket = if native_log { net.transports.get(&tid).map(|e| e.socket) } else { None };
             let conn = net.http_conn_mut(tid)?;
             if conn.active {
                 return None;
@@ -3582,6 +3634,13 @@ pub(crate) fn pump_requests(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64)
                     conn.log_target = req.url.clone();
                     conn.log_status = 0;
                     conn.log_start_ns = now_ns;
+                    // The native log's client text, once per connection, and
+                    // now: a request whose connection is reset before it is
+                    // logged must still say who it came from, and a reset
+                    // socket no longer has a peer to ask.
+                    if native_log && conn.log_client.is_empty() {
+                        conn.log_client = peer_text(socket);
+                    }
                 }
                 // R-087: a valid WebSocket upgrade flips the connection
                 // into WS mode BEFORE dispatch (the scope/receive/send
@@ -3616,12 +3675,19 @@ pub(crate) fn pump_requests(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64)
                                 None
                             },
                             deflate: false,
+                            rx_reads: 0,
+                            ping_seen: 0,
+                            ping_anchor_ns: 0,
+                            ping_sent_ns: 0,
                         }));
                     }
-                    WsVerdict::Bad => {}
+                    WsVerdict::Bad(_) => {}
                     WsVerdict::NotWs => {}
                 }
-                let bad_upgrade = matches!(ws_verdict, WsVerdict::Bad);
+                let bad_upgrade = match ws_verdict {
+                    WsVerdict::Bad(status) => Some(status),
+                    _ => None,
+                };
                 conn.req_body = Some(std::mem::take(&mut req.body));
                 (
                     req,
@@ -3639,21 +3705,32 @@ pub(crate) fn pump_requests(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64)
         let Some((req, app, state, pyloop, eager, is_ws, is_tls, bad_upgrade, epoch)) = next else {
             return Ok(());
         };
-        if bad_upgrade {
+        if let Some(status) = bad_upgrade {
             // R-087: malformed upgrade — answered in-cell, connection closed.
-            core.with_net(|net, reactor| {
+            // It is a request like any other for the access log, which
+            // never heard of it: finish_request does not run for it.
+            let log = core.with_net(|net, reactor| {
+                let now_ns = reactor.time_cached();
                 let backend = reactor.backend_mut();
                 if let Some(c) = net.http_conn_mut(tid) {
                     c.active = false;
                     c.keep_alive = false;
+                    c.log_status = status;
                 }
-                let body = error_response(
-                    ParseError { status: 400, reason: "bad websocket upgrade" },
-                    req.http_minor,
-                );
+                let log = take_access_record(py, net, tid, now_ns);
+                let reason =
+                    if status == 426 { "unsupported websocket version" } else { "bad websocket upgrade" };
+                let mut body = error_response(ParseError { status, reason }, req.http_minor);
+                if status == 426 {
+                    // After the status line.
+                    let at = body.windows(2).position(|w| w == b"\r\n").map_or(0, |i| i + 2);
+                    body.splice(at..at, b"sec-websocket-version: 13\r\n".iter().copied());
+                }
                 net::http_enqueue(py, net, backend, tid, body);
                 net::http_close_after_write(py, net, backend, tid);
+                log
             })?;
+            emit_access_record(py, core, log);
             return Ok(());
         }
 
@@ -4010,10 +4087,12 @@ type AccessRecord = (Py<PyAny>, Option<Py<PyAny>>, &'static str, Vec<u8>, u16, f
 /// What a finished request leaves to do outside the cell: the logging
 /// path's sink to call with its record, and -- when this request opened
 /// a batch for the native log's tap -- the method that delivers it, to
-/// schedule.
-struct Logged {
+/// schedule. `held`: the peer reference the record was taken with, when no
+/// sink took it, dropped out there too (no decref inside the cell).
+pub(crate) struct Logged {
     python: Option<AccessRecord>,
     tap_flush: Option<Py<PyAny>>,
+    held: Option<Py<PyAny>>,
 }
 
 fn take_access_record(
@@ -4022,53 +4101,99 @@ fn take_access_record(
     tid: u64,
     now_ns: u64,
 ) -> Option<Logged> {
+    let parts = take_access_parts(py, net, tid)?;
+    let (logged, client) = record_access_parts(py, net, parts, now_ns);
+    // Kept for the connection's next request.
+    if let Some(conn) = net.http_conn_mut(tid) {
+        conn.log_client = client;
+    }
+    Some(logged)
+}
+
+/// A request's access record taken off its connection, not yet written:
+/// everything the record needs that only the connection knows. The
+/// connection may be gone by the time it is written (`record_access_parts`).
+pub(crate) struct AccessParts {
+    client: Box<str>,
+    peer: Option<Py<PyAny>>,
+    method: &'static str,
+    target: Vec<u8>,
+    status: u16,
+    start_ns: u64,
+}
+
+/// The first half of `take_access_record`: take the in-progress request's
+/// record off its connection (once -- `log_method` is cleared, so no
+/// second record can be made for it). None while logging is off, or when
+/// no request is in progress.
+pub(crate) fn take_access_parts(
+    py: Python<'_>,
+    net: &mut crate::net::NetState,
+    tid: u64,
+) -> Option<AccessParts> {
     if net.access_sink.is_none() && net.access.is_none() {
         return None;
     }
-    let socket = net.transports.get(&tid).map(|e| e.socket);
-    let conn = net.http_conn_mut(tid)?;
+    let native = net.access.is_some();
+    let entry = net.transports.get_mut(&tid)?;
+    let socket = entry.socket;
+    let crate::net::ProtoKind::Http(conn) = &mut entry.proto else { return None };
     if conn.log_method.is_empty() {
         return None;
     }
-    let method = conn.log_method;
-    conn.log_method = "";
+    let peer = entry.peername.as_ref().map(|p| p.clone_ref(py));
+    let crate::net::ProtoKind::Http(conn) = &mut entry.proto else { return None };
+    let method = std::mem::take(&mut conn.log_method);
     let target = std::mem::take(&mut conn.log_target);
     let status = conn.log_status;
-    let dur_ms = now_ns.saturating_sub(conn.log_start_ns) as f64 / 1e6;
-    let mut tap_flush = None;
-    if net.access.is_some() {
-        // The native log: formatted here, no Python object made or freed.
-        let mut client =
-            net.http_conn_mut(tid).map(|c| std::mem::take(&mut c.log_client)).unwrap_or_default();
-        if client.is_empty() {
-            let addr = socket.and_then(|s| match cadeloop_core::netsys::peername_any(s) {
-                Ok(cadeloop_core::netsys::Addr::Inet(a)) => Some(a),
-                _ => None,
-            });
-            client = crate::accesslog::client_text(addr);
+    let start_ns = conn.log_start_ns;
+    let mut client: Box<str> = "".into();
+    if native {
+        // The native log's client text, worked out once per connection.
+        if conn.log_client.is_empty() {
+            conn.log_client = peer_text(Some(socket));
         }
-        let peer = net.transports.get(&tid).and_then(|e| e.peername.as_ref());
-        if let Some(access) = net.access.as_mut() {
-            tap_flush = access.record(py, &client, peer, method, &target, status, dur_ms);
-        }
-        if let Some(conn) = net.http_conn_mut(tid) {
-            conn.log_client = client;
-        }
+        client = std::mem::take(&mut conn.log_client);
     }
-    let python = match net.access_sink.as_ref() {
-        Some(sink) => {
-            let sink = sink.clone_ref(py);
-            let (peer, _local) = net.peer_local(py, tid);
-            Some((sink, peer, method, target, status, dur_ms))
-        }
-        None => None,
+    Some(AccessParts { client, peer, method, target, status, start_ns })
+}
+
+/// The peer of `socket` as the native access log prints it.
+fn peer_text(socket: Option<cadeloop_core::backend::RawSocket>) -> Box<str> {
+    let addr = socket.and_then(|s| match cadeloop_core::netsys::peername_any(s) {
+        Ok(cadeloop_core::netsys::Addr::Inet(a)) => Some(a),
+        _ => None,
+    });
+    crate::accesslog::client_text(addr)
+}
+
+/// The second half: write the record (the native log, in the cell) and
+/// return what is left to do outside it (`emit_access_record`), and the
+/// client text, for the connection to keep if it is still there.
+pub(crate) fn record_access_parts(
+    py: Python<'_>,
+    net: &mut crate::net::NetState,
+    parts: AccessParts,
+    now_ns: u64,
+) -> (Logged, Box<str>) {
+    let AccessParts { client, peer, method, target, status, start_ns } = parts;
+    let dur_ms = now_ns.saturating_sub(start_ns) as f64 / 1e6;
+    let mut tap_flush = None;
+    if let Some(access) = net.access.as_mut() {
+        // The native log: formatted here, no Python object made or freed.
+        tap_flush = access.record(py, &client, peer.as_ref(), method, &target, status, dur_ms);
+    }
+    let (python, held) = match net.access_sink.as_ref() {
+        Some(sink) => (Some((sink.clone_ref(py), peer, method, target, status, dur_ms)), None),
+        None => (None, peer),
     };
-    Some(Logged { python, tap_flush })
+    (Logged { python, tap_flush, held }, client)
 }
 
 /// Emit outside the state cell: the sink is arbitrary Python (R-140).
-fn emit_access_record(py: Python<'_>, core: &CoreLoop, logged: Option<Logged>) {
-    let Some(Logged { python, tap_flush }) = logged else { return };
+pub(crate) fn emit_access_record(py: Python<'_>, core: &CoreLoop, logged: Option<Logged>) {
+    let Some(Logged { python, tap_flush, held }) = logged else { return };
+    drop(held);
     if let Some((sink, peer, method, target, status, dur_ms)) = python {
         let target = pyo3::types::PyBytes::new(py, &target);
         if let Err(e) = sink.call1(py, (peer, method, target, status, dur_ms)) {
@@ -4104,7 +4229,15 @@ pub(crate) fn finish_request(py: Python<'_>, core: &CoreLoop, tid: u64) -> PyRes
             // A parse error parked by conn_parse_failed goes out only
             // once everything ahead of it in the pipeline is answered.
             let parked_error = if conn.pending.is_empty() { conn.deferred_error.take() } else { None };
-            let close = !conn.keep_alive || conn.disconnected;
+            // A peer that half-closed after pipelining is still owed an
+            // answer to every request it finished sending: the EOF says
+            // it will send no more, not that it stopped reading. The
+            // connection closes after the last of them. (Closing as soon
+            // as the EOF had been seen answered whichever happened to be
+            // dispatched before it was read -- 33 of 40, at the pump's
+            // quantum.) A reset, rather than a FIN, still ends it at once:
+            // the write path sees it.
+            let close = !conn.keep_alive || (conn.disconnected && conn.pending.is_empty());
             if close {
                 // Requests pipelined behind it are never dispatched. The
                 // pump ran them anyway -- the application and its side
@@ -4255,16 +4388,28 @@ fn task_hook<'py>(
 /// cancel(msg)/cancelling/uncancel, get_loop/get_name); it is still not a
 /// full `asyncio.Task` — switch `eager_tasks` off (§16) for libraries that
 /// need complete Task semantics (e.g. task introspection).
+///
+/// Tracked by the cycle collector. A request's context routinely leads back
+/// to its task (a contextvar holding request state that keeps
+/// `asyncio.current_task()`, a coroutine frame with the task in a local),
+/// and asyncio.Task reports all of that; untracked, every such cycle was
+/// unreachable garbage the collector could not see, and each request leaked
+/// its task, coroutine, context and whatever they held. While the request
+/// runs, its connection (or the detached list) holds the task through a
+/// reference the collector is never shown, so a live task is never judged
+/// garbage; only a task nothing outside its own cycle refers to is cleared.
+/// The Python references are therefore Options: `__clear__` takes them all,
+/// and every method treats a cleared task as finished rather than panic.
 #[pyclass(weakref, module = "cadeloop._core")]
 pub struct AppTask {
-    core: Py<CoreLoop>,
+    core: Option<Py<CoreLoop>>,
     tid: u64,
     /// The connection's `req_epoch` for the request this drives: once the
     /// request has been released or superseded, its completion must leave
     /// the connection alone (`owns`).
     epoch: u64,
-    coro: Py<PyAny>,
-    pyloop: Py<PyAny>,
+    coro: Option<Py<PyAny>>,
+    pyloop: Option<Py<PyAny>>,
     finished: bool,
     cancelled: bool,
     must_cancel: bool,
@@ -4290,7 +4435,7 @@ pub struct AppTask {
     /// requests on the same worker (handles.rs::run_handle already
     /// applies this discipline to plain callbacks; AppTask's raw
     /// PyIter_Send stepping never did).
-    context: Py<PyAny>,
+    context: Option<Py<PyAny>>,
     /// Future/Task done-callback protocol. anyio's asyncio backend
     /// resolves the "root task" for a thread-offload
     /// (anyio.to_thread.run_sync, which FastAPI's plain `def` routes and
@@ -4351,9 +4496,13 @@ impl AppTask {
         // latches the request, message and all, for the next step to
         // deliver -- mirror that so request timeouts and anyio cancel
         // scopes still fire, and still know their own cancellation.
+        // The message it replaces is dropped after the borrow: a decref
+        // can run a finalizer that comes back into this task.
         let mut this = slf.borrow_mut();
         this.must_cancel = true;
-        this.cancel_msg = msg.map(Bound::unbind);
+        let replaced = std::mem::replace(&mut this.cancel_msg, msg.map(Bound::unbind));
+        drop(this);
+        drop(replaced);
         Ok(true)
     }
 
@@ -4407,20 +4556,20 @@ impl AppTask {
         self.waiting_on.as_ref().map(|f| f.clone_ref(py))
     }
 
-    fn get_loop(&self, py: Python<'_>) -> Py<PyAny> {
-        self.pyloop.clone_ref(py)
+    fn get_loop(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+        self.pyloop.as_ref().map(|l| l.clone_ref(py))
     }
 
     /// Read directly (not called) by anyio's `WorkerThread.__init__`
     /// (`root_task._loop`) when resolving the loop to hand a
     /// thread-offloaded call back to.
     #[getter(_loop)]
-    fn loop_attr(&self, py: Python<'_>) -> Py<PyAny> {
-        self.pyloop.clone_ref(py)
+    fn loop_attr(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+        self.pyloop.as_ref().map(|l| l.clone_ref(py))
     }
 
-    fn get_coro(&self, py: Python<'_>) -> Py<PyAny> {
-        self.coro.clone_ref(py)
+    fn get_coro(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+        self.coro.as_ref().map(|c| c.clone_ref(py))
     }
 
     fn get_name(&self) -> &'static str {
@@ -4453,26 +4602,77 @@ impl AppTask {
     /// Mirrors asyncio.Future.remove_done_callback: drops every
     /// registered entry equal (by `==`, e.g. anyio compares bound
     /// methods) to `fn_`, returns the count removed.
-    fn remove_done_callback(&mut self, py: Python<'_>, fn_: Py<PyAny>) -> PyResult<usize> {
+    ///
+    /// The comparisons run with no borrow held (`==` is the callback's own
+    /// code), and the removed entries are dropped after the borrow.
+    fn remove_done_callback(slf: &Bound<'_, Self>, py: Python<'_>, fn_: Py<PyAny>) -> PyResult<usize> {
         let target = fn_.bind(py);
-        let before = self.callbacks.len();
-        let mut err = None;
-        self.callbacks.retain(|(cb, _)| match cb.bind(py).eq(target) {
-            Ok(same) => !same,
-            Err(e) => {
-                err.get_or_insert(e);
-                true
+        let registered: Vec<Py<PyAny>> =
+            slf.borrow().callbacks.iter().map(|(cb, _)| cb.clone_ref(py)).collect();
+        let mut matching = Vec::new();
+        for cb in &registered {
+            if cb.bind(py).eq(target)? {
+                matching.push(cb.as_ptr());
             }
-        });
-        if let Some(e) = err {
-            return Err(e);
         }
-        Ok(before - self.callbacks.len())
+        let removed: Vec<(Py<PyAny>, Py<PyAny>)> = {
+            let mut this = slf.borrow_mut();
+            let (removed, kept) = std::mem::take(&mut this.callbacks)
+                .into_iter()
+                .partition(|(cb, _)| matching.contains(&cb.as_ptr()));
+            this.callbacks = kept;
+            removed
+        };
+        let count = removed.len();
+        drop(removed);
+        drop(registered);
+        Ok(count)
     }
 
     fn __repr__(&self) -> String {
         format!("<cadeloop.AppTask tid={} done={}>", self.tid, self.finished)
     }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.core)?;
+        visit.call(&self.coro)?;
+        visit.call(&self.pyloop)?;
+        visit.call(&self.context)?;
+        visit.call(&self.cancel_msg)?;
+        visit.call(&self.waiting_on)?;
+        for (cb, ctx) in &self.callbacks {
+            visit.call(cb)?;
+            visit.call(ctx)?;
+        }
+        Ok(())
+    }
+
+    /// The collector found this task garbage: give up every reference.
+    /// They are taken out under the borrow and dropped after it, since a
+    /// decref can run a finalizer that comes back into this task. A task
+    /// borrowed right now is in use, not garbage, and is left alone.
+    fn __clear__(slf: &Bound<'_, Self>) {
+        let Ok(mut this) = slf.try_borrow_mut() else { return };
+        let taken = (
+            this.core.take(),
+            this.coro.take(),
+            this.pyloop.take(),
+            this.context.take(),
+            this.cancel_msg.take(),
+            this.waiting_on.take(),
+            std::mem::take(&mut this.callbacks),
+        );
+        // Whatever reaches it from now on finds a finished task.
+        this.finished = true;
+        drop(this);
+        drop(taken);
+    }
+}
+
+/// What a task cleared by the collector answers when something still
+/// steps it (only possible from the same collection's other finalizers).
+fn cleared_task() -> PyErr {
+    PyRuntimeError::new_err("AppTask was cleared by the garbage collector")
 }
 
 /// `_asyncio.Future` and `_asyncio.Task`, the C types (see `future_loop`).
@@ -4519,18 +4719,18 @@ impl AppTask {
         Py::new(
             py,
             AppTask {
-                core: slf.clone().unbind(),
+                core: Some(slf.clone().unbind()),
                 tid,
                 epoch,
-                coro,
-                pyloop,
+                coro: Some(coro),
+                pyloop: Some(pyloop),
                 finished: false,
                 cancelled: false,
                 must_cancel: false,
                 cancel_msg: None,
                 cancels_requested: 0,
                 waiting_on: None,
-                context,
+                context: Some(context),
                 callbacks: Vec::new(),
             },
         )
@@ -4545,7 +4745,7 @@ impl AppTask {
         callback: Py<PyAny>,
         ctx: Py<PyAny>,
     ) -> PyResult<()> {
-        let core_py = slf.borrow().core.clone_ref(py);
+        let core_py = slf.borrow().core.as_ref().map(|c| c.clone_ref(py)).ok_or_else(cleared_task)?;
         let core_bound = core_py.bind(py);
         let core = core_bound.get();
         let self_arg = crate::handles::CallArgs::One(slf.clone().into_any().unbind());
@@ -4575,11 +4775,12 @@ impl AppTask {
     /// state cell. Never pumps — completion handling is the caller's job
     /// (keeps pipelined bursts iterative).
     pub(crate) fn step(slf: &Bound<'_, Self>, py: Python<'_>, throw: Option<PyErr>) -> PyResult<StepOutcome> {
-        let pyloop = {
+        let (pyloop, waited) = {
             let mut this = slf.borrow_mut();
-            this.waiting_on = None;
-            this.pyloop.clone_ref(py)
+            (this.pyloop.as_ref().map(|l| l.clone_ref(py)), this.waiting_on.take())
         };
+        drop(waited);
+        let pyloop = pyloop.ok_or_else(cleared_task)?;
         // Register as asyncio.current_task() for the duration of the step
         // (anyio/Starlette task groups weakref the current task).
         task_hook(py, &ENTER_TASK, "_enter_task")?.call1(py, (&pyloop, slf))?;
@@ -4604,7 +4805,7 @@ impl AppTask {
     /// handles.rs) so contextvars stay isolated per request, then
     /// delegates to step_body for the actual coroutine stepping.
     fn step_inner(slf: &Bound<'_, Self>, py: Python<'_>, throw: Option<PyErr>) -> PyResult<StepOutcome> {
-        let ctx = slf.borrow().context.clone_ref(py);
+        let ctx = slf.borrow().context.as_ref().map(|c| c.clone_ref(py)).ok_or_else(cleared_task)?;
         let ctx_ptr = ctx.as_ptr();
         if unsafe { ffi::PyContext_Enter(ctx_ptr) } != 0 {
             return Err(PyErr::fetch(py));
@@ -4620,7 +4821,7 @@ impl AppTask {
     }
 
     fn step_body(slf: &Bound<'_, Self>, py: Python<'_>, mut throw: Option<PyErr>) -> PyResult<StepOutcome> {
-        let (coro, core_py, tid, epoch, latched) = {
+        let (coro_core, tid, epoch, latched) = {
             let mut this = slf.borrow_mut();
             let latched = if this.must_cancel {
                 this.must_cancel = false;
@@ -4628,8 +4829,11 @@ impl AppTask {
             } else {
                 None
             };
-            (this.coro.clone_ref(py), this.core.clone_ref(py), this.tid, this.epoch, latched)
+            let refs =
+                this.coro.as_ref().zip(this.core.as_ref()).map(|(c, l)| (c.clone_ref(py), l.clone_ref(py)));
+            (refs, this.tid, this.epoch, latched)
         };
+        let (coro, core_py) = coro_core.ok_or_else(cleared_task)?;
         if let Some(msg) = latched {
             // Task.__step: a CancelledError already on its way in (the
             // awaited future's, carrying the message its cancel() was
@@ -4739,7 +4943,8 @@ impl AppTask {
                                 throw = Some(e);
                                 continue;
                             }
-                            slf.borrow_mut().waiting_on = Some(yielded.clone_ref(py));
+                            let replaced = slf.borrow_mut().waiting_on.replace(yielded.clone_ref(py));
+                            drop(replaced);
                             // A cancel() that arrived while this step ran
                             // could only latch must_cancel (nothing was
                             // awaited yet). Task.__step applies it to the
@@ -4758,9 +4963,13 @@ impl AppTask {
                                 .and_then(|v| v.extract())
                                 .unwrap_or(false);
                                 if cancelled {
-                                    let mut this = slf.borrow_mut();
-                                    this.must_cancel = false;
-                                    this.cancel_msg = None;
+                                    // Dropped after the borrow, as in cancel().
+                                    let delivered = {
+                                        let mut this = slf.borrow_mut();
+                                        this.must_cancel = false;
+                                        this.cancel_msg.take()
+                                    };
+                                    drop(delivered);
                                 }
                             }
                             return Ok(StepOutcome::Suspended);
@@ -4801,8 +5010,9 @@ impl AppTask {
     fn after_step(slf: &Bound<'_, Self>, py: Python<'_>, out: StepOutcome) -> PyResult<()> {
         let (core_py, tid, epoch) = {
             let this = slf.borrow();
-            (this.core.clone_ref(py), this.tid, this.epoch)
+            (this.core.as_ref().map(|c| c.clone_ref(py)), this.tid, this.epoch)
         };
+        let core_py = core_py.ok_or_else(cleared_task)?;
         let core_bound = core_py.bind(py);
         let core = core_bound.get();
         if matches!(out, StepOutcome::Suspended) {

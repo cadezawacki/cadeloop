@@ -868,6 +868,15 @@ fn start_watch(
 /// as asyncio's loops raise for unsupported operations; a pipe already
 /// watched is RuntimeError, as asyncio's guard for a descriptor a
 /// transport drives is; the rest as `net::io_error`.
+/// A listener's timeout option in nanoseconds; zero or less disables it.
+fn secs_to_ns(s: f64) -> u64 {
+    if s > 0.0 {
+        (s * 1e9) as u64
+    } else {
+        0
+    }
+}
+
 fn watch_error(e: std::io::Error) -> PyErr {
     if e.raw_os_error().is_none() {
         match e.kind() {
@@ -1365,7 +1374,8 @@ impl CoreLoop {
                         reuse_port=false, accept_pool=64, eager=true, max_header_bytes=65536,
                         max_headers=100, max_url=8192, max_body=None,
                         request_line_timeout=5.0, keepalive_idle=75.0, tls=None,
-                        flowinfo=0, scope_id=0))]
+                        flowinfo=0, scope_id=0, ws_ping_interval=Some(20.0),
+                        ws_ping_timeout=Some(20.0)))]
     #[allow(clippy::too_many_arguments)]
     fn http_listen(
         &self,
@@ -1389,6 +1399,8 @@ impl CoreLoop {
         tls: Option<Bound<'_, PyAny>>,
         flowinfo: u32,
         scope_id: u32,
+        ws_ping_interval: Option<f64>,
+        ws_ping_timeout: Option<f64>,
     ) -> PyResult<(u64, Py<PyAny>, u64)> {
         self.check_closed()?;
         if !app.is_callable() {
@@ -1398,7 +1410,6 @@ impl CoreLoop {
             Some(s) if !s.is_none() => s.unbind(),
             _ => PyDict::new(py).into_any().unbind(),
         };
-        let secs_to_ns = |s: f64| if s > 0.0 { (s * 1e9) as u64 } else { 0 };
         let spec = ListenSpec {
             backlog,
             reuse_addr,
@@ -1418,6 +1429,8 @@ impl CoreLoop {
             tuning: net::HttpTuning {
                 head_timeout_ns: secs_to_ns(request_line_timeout),
                 idle_timeout_ns: secs_to_ns(keepalive_idle),
+                ws_ping_interval_ns: secs_to_ns(ws_ping_interval.unwrap_or(0.0)),
+                ws_ping_timeout_ns: secs_to_ns(ws_ping_timeout.unwrap_or(0.0)),
             },
             tls: tls.filter(|t| !t.is_none()).map(|t| t.unbind()),
         };
@@ -1430,7 +1443,8 @@ impl CoreLoop {
     /// a pre-bound socket exists. The engine owns the socket from here.
     #[pyo3(signature = (fd, app, pyloop, state=None, accept_pool=64, eager=true,
                         max_header_bytes=65536, max_headers=100, max_url=8192, max_body=None,
-                        request_line_timeout=5.0, keepalive_idle=75.0, tls=None))]
+                        request_line_timeout=5.0, keepalive_idle=75.0, tls=None,
+                        ws_ping_interval=Some(20.0), ws_ping_timeout=Some(20.0)))]
     #[allow(clippy::too_many_arguments)]
     fn http_listen_fd(
         &self,
@@ -1448,6 +1462,8 @@ impl CoreLoop {
         request_line_timeout: f64,
         keepalive_idle: f64,
         tls: Option<Bound<'_, PyAny>>,
+        ws_ping_interval: Option<f64>,
+        ws_ping_timeout: Option<f64>,
     ) -> PyResult<(u64, Py<PyAny>, u64)> {
         self.check_closed()?;
         if !app.is_callable() {
@@ -1457,7 +1473,6 @@ impl CoreLoop {
             Some(s) if !s.is_none() => s.unbind(),
             _ => PyDict::new(py).into_any().unbind(),
         };
-        let secs_to_ns = |s: f64| if s > 0.0 { (s * 1e9) as u64 } else { 0 };
         let kind = net::ListenerKind::Http {
             app: app.unbind(),
             pyloop: pyloop.unbind(),
@@ -1467,6 +1482,8 @@ impl CoreLoop {
             tuning: net::HttpTuning {
                 head_timeout_ns: secs_to_ns(request_line_timeout),
                 idle_timeout_ns: secs_to_ns(keepalive_idle),
+                ws_ping_interval_ns: secs_to_ns(ws_ping_interval.unwrap_or(0.0)),
+                ws_ping_timeout_ns: secs_to_ns(ws_ping_timeout.unwrap_or(0.0)),
             },
             tls: tls.filter(|t| !t.is_none()).map(|t| t.unbind()),
         };
@@ -1484,7 +1501,8 @@ impl CoreLoop {
     /// blocking `accept()` on a listener it never registers with an IOCP.
     #[pyo3(signature = (fd, app, pyloop, state=None, eager=true,
                         max_header_bytes=65536, max_headers=100, max_url=8192, max_body=None,
-                        request_line_timeout=5.0, keepalive_idle=75.0, tls=None))]
+                        request_line_timeout=5.0, keepalive_idle=75.0, tls=None,
+                        ws_ping_interval=Some(20.0), ws_ping_timeout=Some(20.0)))]
     #[allow(clippy::too_many_arguments)]
     fn http_adopt(
         slf: &Bound<'_, Self>,
@@ -1501,6 +1519,8 @@ impl CoreLoop {
         request_line_timeout: f64,
         keepalive_idle: f64,
         tls: Option<Bound<'_, PyAny>>,
+        ws_ping_interval: Option<f64>,
+        ws_ping_timeout: Option<f64>,
     ) -> PyResult<()> {
         slf.get().check_closed()?;
         if !app.is_callable() {
@@ -1510,7 +1530,6 @@ impl CoreLoop {
             Some(s) if !s.is_none() => s.unbind(),
             _ => PyDict::new(py).into_any().unbind(),
         };
-        let secs_to_ns = |s: f64| if s > 0.0 { (s * 1e9) as u64 } else { 0 };
         net::wire_http(
             py,
             slf,
@@ -1523,6 +1542,8 @@ impl CoreLoop {
             net::HttpTuning {
                 head_timeout_ns: secs_to_ns(request_line_timeout),
                 idle_timeout_ns: secs_to_ns(keepalive_idle),
+                ws_ping_interval_ns: secs_to_ns(ws_ping_interval.unwrap_or(0.0)),
+                ws_ping_timeout_ns: secs_to_ns(ws_ping_timeout.unwrap_or(0.0)),
             },
             tls.filter(|t| !t.is_none()).map(|t| t.unbind()),
         )

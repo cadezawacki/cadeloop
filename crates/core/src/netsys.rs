@@ -240,6 +240,33 @@ mod imp {
         any_name_of(sock, libc::getpeername)
     }
 
+    /// POLLRDHUP reports the peer's FIN even with unread data ahead of it,
+    /// which is the point: the caller is not reading that data.
+    pub fn peer_state(sock: RawSocket) -> PeerState {
+        let mut pfd = libc::pollfd { fd: sock as i32, events: libc::POLLRDHUP, revents: 0 };
+        if unsafe { libc::poll(&mut pfd, 1, 0) } <= 0 {
+            return PeerState::Open;
+        }
+        if pfd.revents & libc::POLLERR != 0 {
+            let mut err: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    sock as i32,
+                    libc::SOL_SOCKET,
+                    libc::SO_ERROR,
+                    (&mut err as *mut libc::c_int).cast(),
+                    &mut len,
+                )
+            };
+            return PeerState::Failed(if rc == 0 && err != 0 { err as u32 } else { libc::ECONNRESET as u32 });
+        }
+        if pfd.revents & (libc::POLLRDHUP | libc::POLLHUP) != 0 {
+            return PeerState::Finished;
+        }
+        PeerState::Open
+    }
+
     pub fn sockname_any(sock: RawSocket) -> io::Result<Addr> {
         any_name_of(sock, libc::getsockname)
     }
@@ -258,9 +285,10 @@ mod imp {
     use super::*;
     use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
     use windows_sys::Win32::Networking::WinSock::{
-        bind as ws_bind, closesocket, getpeername, getsockname, listen as ws_listen, setsockopt, shutdown,
-        WSAGetLastError, WSAIoctl, WSASocketW, IPPROTO_TCP, SD_SEND, SOCKADDR, SOCKET_ERROR, SOL_SOCKET,
-        SO_KEEPALIVE, TCP_NODELAY, WSAEINVAL, WSA_FLAG_OVERLAPPED,
+        bind as ws_bind, closesocket, getpeername, getsockname, listen as ws_listen, recv, setsockopt,
+        shutdown, WSAGetLastError, WSAIoctl, WSAPoll, WSASocketW, IPPROTO_TCP, MSG_PEEK, POLLERR, POLLHUP,
+        POLLRDNORM, SD_SEND, SOCKADDR, SOCKET_ERROR, SOL_SOCKET, SO_KEEPALIVE, TCP_NODELAY, WSAECONNRESET,
+        WSAEINVAL, WSAPOLLFD, WSA_FLAG_OVERLAPPED,
     };
 
     fn wsa_err() -> io::Error {
@@ -439,6 +467,32 @@ mod imp {
         unsafe { closesocket(sock) };
     }
 
+    /// WSAPoll first, so the peek below can never block (an IOCP socket
+    /// is in blocking mode). Winsock has no POLLRDHUP: a FIN behind unread
+    /// data shows only as readable, and is seen once that data has been.
+    pub fn peer_state(sock: RawSocket) -> PeerState {
+        let mut pfd = WSAPOLLFD { fd: sock, events: POLLRDNORM, revents: 0 };
+        if unsafe { WSAPoll(&mut pfd, 1, 0) } <= 0 {
+            return PeerState::Open;
+        }
+        let revents = pfd.revents;
+        if revents & POLLERR != 0 {
+            return PeerState::Failed(WSAECONNRESET as u32);
+        }
+        if revents & POLLHUP != 0 {
+            return PeerState::Finished;
+        }
+        if revents & POLLRDNORM == 0 {
+            return PeerState::Open;
+        }
+        let mut byte = 0u8;
+        match unsafe { recv(sock, &mut byte, 1, MSG_PEEK) } {
+            0 => PeerState::Finished,
+            n if n > 0 => PeerState::Open,
+            _ => PeerState::Failed(unsafe { WSAGetLastError() } as u32),
+        }
+    }
+
     /// AF_UNIX transports are POSIX-only here (R-057), so on Windows the
     /// "any" forms are just the Internet ones.
     pub fn peername_any(sock: RawSocket) -> io::Result<Addr> {
@@ -472,8 +526,21 @@ mod imp {
     }
 }
 
+/// What a socket's peer has done, as far as can be told without reading
+/// (`peer_state`): for a connection whose reading is paused, which would
+/// otherwise never learn that its peer has gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerState {
+    /// Nothing seen: still connected, or not knowable yet.
+    Open,
+    /// The peer has finished sending (its FIN).
+    Finished,
+    /// The connection failed (a reset); the OS error code.
+    Failed(u32),
+}
+
 pub use imp::{
-    bind, close, create_tcp, listen, peername, peername_any, set_fastopen, set_keepalive,
+    bind, close, create_tcp, listen, peer_state, peername, peername_any, set_fastopen, set_keepalive,
     set_loopback_fast_path, set_nodelay, set_reuse_addr, set_reuse_port, set_v6only, shutdown_send, sockname,
     sockname_any,
 };

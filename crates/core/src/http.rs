@@ -84,6 +84,9 @@ const HTTP_REQUEST: c_int = 1;
 /// llhttp's number for CONNECT (`llhttp_method_t`), whose upgrade is the
 /// method itself, not an offer in a header.
 const HTTP_CONNECT: u8 = 5;
+/// llhttp's `llhttp_flags` bits read at headers-complete.
+const F_CHUNKED: u16 = 0x8;
+const F_CONTENT_LENGTH: u16 = 0x20;
 const HPE_OK: c_int = 0;
 const HPE_PAUSED_UPGRADE: c_int = 22;
 /// Our limit violations (callbacks return -1 == HPE_USER... actually
@@ -172,8 +175,7 @@ struct Acc {
     /// A request head (request line + headers) is mid-receipt — drives
     /// the R-080 request-line/header timeout, which anchors at head
     /// start so drip-fed bytes (slowloris) cannot extend it. Body
-    /// receipt is NOT head time (a slow upload falls under keep-alive
-    /// idle policy instead).
+    /// receipt is NOT head time (it has a phase of its own, `in_body`).
     in_head: bool,
     /// The head just parsed carried `Expect: 100-continue` and the caller
     /// still owes the client an interim response (RFC 7231 5.1.1).
@@ -184,6 +186,15 @@ struct Acc {
     /// then), and one written after the final response would be read as
     /// the NEXT request's.
     expecting_body: bool,
+    /// A request body is mid-receipt: the head is complete and declared a
+    /// body (a positive Content-Length, or chunked), and the message has
+    /// not completed. Drives its own sweep phase (the upload phase), which
+    /// is neither head time nor keep-alive idle time.
+    in_body: bool,
+    /// Body bytes received on this connection, over every request: what
+    /// the sweep measures an upload's progress by. Decoded bytes (a chunked
+    /// body's framing is not counted), monotonic, never reset.
+    body_received: u64,
 }
 
 impl Acc {
@@ -310,6 +321,13 @@ unsafe extern "C" fn on_headers_complete(p: *mut Llhttp) -> c_int {
     let a = unsafe { acc(p) };
     a.commit_header();
     a.in_head = false;
+    // llhttp takes HTTP/0.9 and HTTP/2.0 request lines as well as 1.x, and
+    // the request was then served as HTTP/1.0 (or 1.1): an HTTP/2 client
+    // that sent a prior-knowledge request line got a 1.x answer it cannot
+    // read. Only HTTP/1 is spoken here (RFC 9110 15.6.6).
+    if major != 1 {
+        return a.fail(505, "HTTP version not supported");
+    }
     // RFC 9112 6.1. Transfer codings belong to HTTP/1.1: a message of any
     // other version that carries Transfer-Encoding has faulty framing --
     // whoever relayed it as 1.0 need not have understood the coding, and
@@ -375,6 +393,11 @@ unsafe extern "C" fn on_headers_complete(p: *mut Llhttp) -> c_int {
         a.owes_continue = true;
         a.expecting_body = true;
     }
+    // A bodyless message completes within this same execute, so the flag
+    // is never seen set for one; set by the declaration, it also stays
+    // clear for an upgrade, whose bytes past the head are not a body.
+    let (flags, remaining) = unsafe { ((*p).flags, (*p).content_length) };
+    a.in_body = flags & F_CHUNKED != 0 || (flags & F_CONTENT_LENGTH != 0 && remaining > 0);
     0
 }
 
@@ -386,6 +409,7 @@ unsafe extern "C" fn on_body(p: *mut Llhttp, at: *const c_char, len: usize) -> c
         }
     }
     a.body.extend_from_slice(unsafe { std::slice::from_raw_parts(at.cast::<u8>(), len) });
+    a.body_received += len as u64;
     0
 }
 
@@ -398,6 +422,7 @@ unsafe extern "C" fn on_message_complete(p: *mut Llhttp) -> c_int {
     // The body arrived with (or before) any interim response could matter.
     a.owes_continue = false;
     a.expecting_body = false;
+    a.in_body = false;
     a.last_headers = a.headers.len();
     a.completed.push_back(Request {
         method: method_name,
@@ -495,6 +520,8 @@ impl HttpParser {
             in_head: false,
             owes_continue: false,
             expecting_body: false,
+            in_body: false,
+            body_received: 0,
         });
         unsafe {
             llhttp_init(&mut *raw, HTTP_REQUEST, &SETTINGS);
@@ -530,6 +557,8 @@ impl HttpParser {
             return Ok(Some(consumed));
         }
         if rc != HPE_OK {
+            // The parser is dead: no body is coming any more.
+            self.acc.in_body = false;
             if let Some(err) = self.acc.error {
                 return Err(err);
             }
@@ -564,6 +593,17 @@ impl HttpParser {
         self.acc.in_head
     }
 
+    /// A request body is mid-receipt (see `Acc::in_body`).
+    pub fn in_body(&self) -> bool {
+        self.acc.in_body
+    }
+
+    /// Body bytes received on this connection so far, over every request
+    /// (see `Acc::body_received`).
+    pub fn body_received(&self) -> u64 {
+        self.acc.body_received
+    }
+
     /// True once, per head that carried `Expect: 100-continue`.
     ///
     /// The caller owns the write queue, so it is the caller that writes
@@ -583,9 +623,85 @@ impl HttpParser {
     }
 }
 
+/// Unix wall seconds for the `Date` header, from the loop's monotonic
+/// clock and an offset to the wall clock.
+///
+/// The offset is re-read whenever the monotonic second changes -- at most
+/// one wall-clock read a second, and none on the second's other requests.
+/// It used to be read once, at the first response, and kept: a clock
+/// stepped by NTP, or time the machine spent suspended (which the
+/// monotonic clock does not count), never reached the header, which then
+/// disagreed with the access log (wall time, read fresh) for good.
+#[derive(Debug, Default)]
+pub struct WallClock {
+    /// The monotonic second the offset was last read in (+1, so that zero
+    /// is "never read").
+    mono_secs: u64,
+    /// Wall nanoseconds minus monotonic nanoseconds, as last read.
+    offset_ns: i128,
+}
+
+impl WallClock {
+    /// Unix seconds at monotonic `now_ns`; `wall_ns` reads the wall clock
+    /// (nanoseconds since the epoch), and is called only when the
+    /// monotonic second has changed since the last call.
+    pub fn unix_secs(&mut self, now_ns: u64, wall_ns: impl FnOnce() -> i128) -> u64 {
+        let sec = now_ns / 1_000_000_000 + 1;
+        if sec != self.mono_secs {
+            self.mono_secs = sec;
+            self.offset_ns = wall_ns() - i128::from(now_ns);
+        }
+        let unix_ns = i128::from(now_ns) + self.offset_ns;
+        u64::try_from(unix_ns.max(0) / 1_000_000_000).unwrap_or(u64::MAX)
+    }
+}
+
+/// The system wall clock in nanoseconds since the Unix epoch (0 if it is
+/// set before it).
+pub fn wall_now_ns() -> i128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i128)
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wall_clock_follows_a_step_within_a_second() {
+        let mut c = WallClock::default();
+        let reads = std::cell::Cell::new(0);
+        let wall = std::cell::Cell::new(1_700_000_000_000_000_000i128);
+        let at = |c: &mut WallClock, mono: u64| {
+            c.unix_secs(mono, || {
+                reads.set(reads.get() + 1);
+                wall.get() + i128::from(mono)
+            })
+        };
+        assert_eq!(at(&mut c, 5_000_000_000), 1_700_000_005);
+        // The same monotonic second: no read, the same answer.
+        assert_eq!(at(&mut c, 5_900_000_000), 1_700_000_005);
+        // The wall clock is stepped an hour forward (NTP, a resume from
+        // suspend): picked up at the next monotonic second.
+        wall.set(wall.get() + 3_600_000_000_000);
+        assert_eq!(at(&mut c, 5_950_000_000), 1_700_000_005);
+        assert_eq!(at(&mut c, 6_000_000_000), 1_700_003_606);
+        assert_eq!(reads.get(), 2);
+    }
+
+    #[test]
+    fn wall_clock_keeps_sub_second_phase() {
+        // The wall clock is half a second ahead of a whole monotonic
+        // second: the answer turns over with the wall clock, not with the
+        // monotonic one.
+        let mut c = WallClock::default();
+        let wall = |mono: u64| 1_000_500_000_000i128 + i128::from(mono);
+        assert_eq!(c.unix_secs(10_000_000_000, || wall(10_000_000_000)), 1010);
+        assert_eq!(c.unix_secs(10_499_000_000, || wall(10_499_000_000)), 1010);
+        assert_eq!(c.unix_secs(10_500_000_000, || wall(10_500_000_000)), 1011);
+    }
 
     fn parse_one(input: &[u8]) -> Request {
         let mut p = HttpParser::new(Limits::default());
@@ -626,6 +742,49 @@ mod tests {
                 [..].as_ref(),
         );
         assert_eq!(r.body, b"hello world!"[..].to_vec());
+    }
+
+    #[test]
+    fn versions_other_than_http_1_are_refused() {
+        for line in [&b"GET / HTTP/2.0\r\nHost: h\r\n\r\n"[..], b"GET / HTTP/0.9\r\nHost: h\r\n\r\n"] {
+            let mut p = HttpParser::new(Limits::default());
+            assert_eq!(p.feed(line).unwrap_err().status, 505);
+        }
+        let mut p = HttpParser::new(Limits::default());
+        p.feed(b"GET / HTTP/1.0\r\n\r\n").unwrap();
+        assert!(p.next_request().is_some());
+    }
+
+    #[test]
+    fn in_body_spans_exactly_the_body() {
+        let mut p = HttpParser::new(Limits::default());
+        p.feed(b"POST /a HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhe").unwrap();
+        assert!(!p.in_head());
+        assert!(p.in_body());
+        assert_eq!(p.body_received(), 2);
+        p.feed(b"llo").unwrap();
+        assert!(!p.in_body());
+        assert_eq!(p.body_received(), 5);
+        // Bodyless and zero-length messages never report a body.
+        p.feed(b"GET /b HTTP/1.1\r\nHost: h\r\n\r\nPOST /c HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+        assert!(!p.in_body());
+        // Chunked: in the body until the terminating chunk.
+        p.feed(b"POST /d HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n").unwrap();
+        assert!(p.in_body());
+        assert_eq!(p.body_received(), 8);
+        p.feed(b"0\r\n\r\n").unwrap();
+        assert!(!p.in_body());
+        assert_eq!(p.next_request().unwrap().body, b"hello");
+    }
+
+    #[test]
+    fn in_body_clears_when_the_parse_fails() {
+        let mut p = HttpParser::new(Limits { max_body: Some(4), ..Limits::default() });
+        p.feed(b"POST /a HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        assert!(p.in_body());
+        assert!(p.feed(b"5\r\nhello\r\n").is_err());
+        assert!(!p.in_body());
     }
 
     #[test]

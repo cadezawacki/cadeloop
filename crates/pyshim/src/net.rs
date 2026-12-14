@@ -426,6 +426,9 @@ pub(crate) struct TransportEntry {
 pub(crate) struct HttpTuning {
     pub head_timeout_ns: u64,
     pub idle_timeout_ns: u64,
+    /// WebSocket keepalive (see `HttpConn::ws_ping_interval_ns`).
+    pub ws_ping_interval_ns: u64,
+    pub ws_ping_timeout_ns: u64,
 }
 
 pub(crate) enum ListenerKind {
@@ -581,8 +584,7 @@ const ENOBUFS: u32 = 105; // ENOBUFS on Linux
 /// cancels it, as it does a request still on its connection
 /// (`http_request_drivers`), and `close()` cancels it. Dropped with its
 /// entry, as it used to be, an eager driver was never cancelled or
-/// finalized at all: AppTask is opaque to the cycle collector, and the
-/// awaited future kept it alive.
+/// finalized at all: the awaited future kept it alive.
 pub(crate) struct Detached {
     pub(crate) run: DetachedRun,
     /// 0: left to run to completion. Otherwise the abandoned request is
@@ -770,8 +772,8 @@ pub(crate) struct NetState {
     /// HTTP `Date:` header cache (R-084): rebuilt when the unix second ticks.
     pub http_date_secs: u64,
     pub http_date_line: Vec<u8>,
-    /// unix wall time = monotonic seconds + this offset (captured once).
-    unix_offset_secs: i64,
+    /// unix wall time from the monotonic clock (see `WallClock`).
+    wall_clock: cadeloop_core::http::WallClock,
 }
 
 // SAFETY: thread-affine by the gil_boundary protocol — only the owner
@@ -803,19 +805,10 @@ impl NetState {
         !(self.graveyard_sockets.is_empty() && self.graveyard_handles.is_empty())
     }
 
-    /// Unix wall seconds derived from the reactor's cached monotonic clock.
-    /// The wall/monotonic offset is captured once — Date headers tolerate
-    /// the (sub-second, non-cumulative) drift.
+    /// Unix wall seconds derived from the reactor's cached monotonic clock,
+    /// its offset to the wall clock re-read once a second (`WallClock`).
     pub(crate) fn unix_now_secs(&mut self, now_ns: u64) -> u64 {
-        let mono = (now_ns / 1_000_000_000) as i64;
-        if self.unix_offset_secs == 0 {
-            let unix = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0) as i64;
-            self.unix_offset_secs = unix - mono;
-        }
-        (mono + self.unix_offset_secs).max(0) as u64
+        self.wall_clock.unix_secs(now_ns, cadeloop_core::http::wall_now_ns)
     }
 
     /// The native HTTP connection behind `tid`, if that transport is one.
@@ -1034,6 +1027,10 @@ pub(crate) enum NetEvent {
         tid: u64,
         epoch: u64,
     },
+    /// Native HTTP: the access record of a request whose connection was
+    /// torn down while it was in progress, written from here (the sink is
+    /// Python).
+    AccessRecord(Box<crate::http::AccessParts>),
     /// Native HTTP: resolve a pending `receive()` waiter with
     /// `http.disconnect`, or for a WebSocket `websocket.disconnect` with
     /// this close code (1006 when the peer sent no close frame).
@@ -1419,6 +1416,17 @@ fn teardown_lost(
     err: LostReason,
     immediate: bool,
 ) {
+    // A request in progress loses its connection here: an aborted
+    // response, a client gone mid-stream, an application that raised
+    // after starting its response, a dead peer reclaimed. Its access
+    // record is taken now, while the connection can still say what it
+    // was, and written outside the cell; finish_request, which writes
+    // every other record, finds the connection gone and writes none, so
+    // the request still gets exactly one. (It used to get none at all:
+    // exactly the requests an operator most needs to see were missing.)
+    if let Some(parts) = crate::http::take_access_parts(py, net, tid) {
+        net.events.push(NetEvent::AccessRecord(Box::new(parts)));
+    }
     let Some(mut entry) = net.transports.remove(&tid) else {
         if let LostReason::Exc(exc) = err {
             net.graveyard_py.push(exc);
@@ -2395,12 +2403,15 @@ fn udp_teardown(
 }
 
 /// R-080 connection-timeout sweep. Called periodically (the facade arms a
-/// coarse repeating timer); walks HTTP connections and enforces the two
+/// coarse repeating timer); walks HTTP connections and enforces the
 /// windows: request-head receipt (anchored at head START, so drip-fed
-/// bytes cannot extend it — slowloris) and keep-alive idle (re-anchored
-/// whenever activity moved between sweeps). Busy connections (app
-/// running, queued pipeline, response streaming) are never timed out
-/// here. Returns (head_timeouts, idle_closes).
+/// bytes cannot extend it — slowloris), request-body receipt (re-anchored
+/// only by progress at `BODY_MIN_RATE` or better) and keep-alive idle
+/// (re-anchored whenever activity moved between sweeps). Busy connections
+/// (app running, queued pipeline, response streaming) are never timed out
+/// here; an accepted WebSocket is instead kept honest by its keepalive
+/// Ping. Returns (request_timeouts, idle_closes): a head or a body that
+/// timed out is a 408 either way.
 /// Work that a shutdown or an idle sweep must not interrupt.
 ///
 /// ONE definition, deliberately. `http_begin_shutdown` used to carry its
@@ -2442,6 +2453,65 @@ const PHASE_IDLE: u8 = 0;
 const PHASE_HEAD: u8 = 1;
 const PHASE_BUSY: u8 = 2;
 const PHASE_DEAD: u8 = 3;
+/// A request body is being received (and the connection is not busy: a
+/// body arriving behind a running request, or while reading is paused for
+/// the pipeline budget, is the application's time, not the client's).
+///
+/// Neither of the other two client phases fits an upload. Head time is
+/// anchored once and never extended, which would cut off every upload
+/// longer than `request_line_timeout`; keep-alive idle is re-anchored only
+/// by a finished request, which cut off every upload longer than
+/// `keepalive_idle` -- silently, mid-body: at the defaults, anything under
+/// about 1.8 Mbit/s for 16 MiB. uvicorn applies neither to a body. This
+/// phase has the idle window as its deadline and is re-anchored by
+/// progress, as long as that progress averages at least `BODY_MIN_RATE`
+/// since the last anchor, so a steady upload of any useful speed never
+/// expires while a byte drip (the slowloris of bodies) still does.
+const PHASE_BODY: u8 = 4;
+
+/// The slowest upload the body phase still counts as progress, in bytes
+/// per second. 1 KiB/s is far below any real client link (a 2G modem
+/// manages several times it), and far above a drip: a peer has to keep
+/// sending the equivalent of a full request head every few seconds to
+/// hold its connection, which is the cost the head timeout imposes on a
+/// head too (the default 64 KiB head in the default 5 s is ~13 KiB/s).
+pub(crate) const BODY_MIN_RATE: u64 = 1024;
+
+/// What the keepalive sweep owes an accepted WebSocket.
+enum WsKeepalive {
+    Nothing,
+    Ping,
+    Expired,
+}
+
+/// WebSocket keepalive, one sweep's worth, for a session that is accepted
+/// and not closing. Any read clears an outstanding Ping (a Pong is a
+/// frame, and so is anything else the peer sends); a session whose reading
+/// is paused (the application is behind on `receive()`, or the peer on
+/// what it is sent) cannot see the peer's frames, so it is not judged
+/// while paused and is judged afresh once reading resumes.
+fn ws_keepalive(
+    wsc: &mut crate::http::WsConn,
+    now_ns: u64,
+    interval_ns: u64,
+    timeout_ns: u64,
+) -> WsKeepalive {
+    if wsc.rx_reads != wsc.ping_seen || wsc.inbox_paused || wsc.ping_anchor_ns == 0 {
+        wsc.ping_seen = wsc.rx_reads;
+        wsc.ping_anchor_ns = now_ns;
+        wsc.ping_sent_ns = 0;
+        return WsKeepalive::Nothing;
+    }
+    if wsc.ping_sent_ns == 0 {
+        if now_ns.saturating_sub(wsc.ping_anchor_ns) >= interval_ns {
+            wsc.ping_sent_ns = now_ns;
+            return WsKeepalive::Ping;
+        }
+    } else if timeout_ns > 0 && now_ns.saturating_sub(wsc.ping_sent_ns) >= timeout_ns {
+        return WsKeepalive::Expired;
+    }
+    WsKeepalive::Nothing
+}
 
 pub(crate) fn http_sweep(
     py: Python<'_>,
@@ -2453,6 +2523,9 @@ pub(crate) fn http_sweep(
     let mut expire_idle: Vec<u64> = Vec::new();
     let mut expire_dead: Vec<u64> = Vec::new();
     let mut expire_linger: Vec<u64> = Vec::new();
+    let mut ws_ping: Vec<u64> = Vec::new();
+    let mut ws_expired: Vec<u64> = Vec::new();
+    let mut paused_peer_gone: Vec<(u64, netsys::PeerState)> = Vec::new();
     for (&tid, entry) in net.transports.iter_mut() {
         if entry.lingering
             && !entry.conn_lost
@@ -2478,6 +2551,37 @@ pub(crate) fn http_sweep(
             && entry.send_op.is_none()
             && !matches!(&entry.proto, ProtoKind::Http(c) if c.tls.as_ref().is_some_and(|t| !t.staged.is_empty()));
         let ProtoKind::Http(conn) = &mut entry.proto else { continue };
+        // Reading stopped for the pipeline budget: the peer's FIN or RST
+        // is never read, so a long-poll handler at the head of the
+        // pipeline -- waiting in receive() for exactly that -- never got
+        // http.disconnect, and the connection, busy for good, was never
+        // reclaimed. Asked of the socket here, once a sweep, without
+        // consuming anything. (Not a readiness watch: unread requests are
+        // pending, so the socket stays readable, and a level-triggered
+        // watch would fire on every poll.)
+        if conn.pipeline_paused && !conn.disconnected && !entry.lingering && entry.recv_op.is_none() {
+            let state = netsys::peer_state(entry.socket);
+            if state != netsys::PeerState::Open {
+                paused_peer_gone.push((tid, state));
+                continue;
+            }
+        }
+        // An accepted WebSocket is busy for as long as it is open, so the
+        // phases below never time it out; a peer that vanished without a
+        // FIN or RST (a dropped NAT mapping, a suspended laptop) held the
+        // descriptor and the application's task for good. Not during the
+        // opening handshake (nothing is accepted yet), nor once a close
+        // frame has gone either way (`closing`), nor once the peer is known
+        // gone (the dead-peer reclaim below has that).
+        if conn.ws_ping_interval_ns > 0 && !conn.disconnected {
+            if let Some(wsc) = conn.ws.as_mut().filter(|w| w.accepted && !w.closing) {
+                match ws_keepalive(wsc, now_ns, conn.ws_ping_interval_ns, conn.ws_ping_timeout_ns) {
+                    WsKeepalive::Nothing => {}
+                    WsKeepalive::Ping => ws_ping.push(tid),
+                    WsKeepalive::Expired => ws_expired.push(tid),
+                }
+            }
+        }
         // `!saw_bytes` is the head phase too: a connection that has sent
         // nothing at all reports `in_head() == false`, and calling that
         // keep-alive idle exempted it from the head deadline it has never
@@ -2495,23 +2599,35 @@ pub(crate) fn http_sweep(
             PHASE_BUSY
         } else if conn.parser.in_head() || !conn.saw_bytes {
             PHASE_HEAD
+        } else if conn.parser.in_body() {
+            PHASE_BODY
         } else {
             PHASE_IDLE
         };
         let moved = conn.activity != conn.sweep_seen;
         conn.sweep_seen = conn.activity;
+        let body_now = conn.parser.body_received();
+        // Enough of the body arrived since the anchor to average the floor
+        // rate over the time since: the upload is making progress.
+        let body_progressed = phase == PHASE_BODY && conn.sweep_phase == PHASE_BODY && {
+            let got = body_now.saturating_sub(conn.sweep_body_mark);
+            let elapsed = now_ns.saturating_sub(conn.sweep_anchor_ns);
+            got > 0 && u128::from(got) * 1_000_000_000 >= u128::from(BODY_MIN_RATE) * u128::from(elapsed)
+        };
         if phase != conn.sweep_phase
             || conn.sweep_anchor_ns == 0
             || phase == PHASE_BUSY
             || (phase == PHASE_IDLE && moved)
+            || body_progressed
         {
-            // New phase, first sighting, busy, or fresh idle activity:
-            // (re)anchor. A head in progress deliberately does NOT
-            // re-anchor on activity — that is the slowloris rule. PHASE_DEAD
-            // also does not re-anchor (the peer is gone; nothing it does
-            // can extend its grace).
+            // New phase, first sighting, busy, fresh idle activity, or an
+            // upload keeping up: (re)anchor. A head in progress
+            // deliberately does NOT re-anchor on activity — that is the
+            // slowloris rule. PHASE_DEAD also does not re-anchor (the peer
+            // is gone; nothing it does can extend its grace).
             conn.sweep_phase = phase;
             conn.sweep_anchor_ns = now_ns;
+            conn.sweep_body_mark = body_now;
             continue;
         }
         let elapsed = now_ns.saturating_sub(conn.sweep_anchor_ns);
@@ -2521,6 +2637,11 @@ pub(crate) fn http_sweep(
             }
             PHASE_IDLE if conn.idle_timeout_ns > 0 && elapsed >= conn.idle_timeout_ns => {
                 expire_idle.push(tid)
+            }
+            // Answered like a head that timed out: the client is owed a
+            // reason, where a silent close looks like a server crash.
+            PHASE_BODY if conn.idle_timeout_ns > 0 && elapsed >= conn.idle_timeout_ns => {
+                expire_head.push(tid)
             }
             PHASE_DEAD => {
                 let deadline = if conn.idle_timeout_ns > 0 {
@@ -2539,10 +2660,9 @@ pub(crate) fn http_sweep(
     // down (frees the fd and the transport entry) and hand its driver back
     // to the caller to cancel OUTSIDE the state cell. Cancelling unwinds
     // the coroutine (CancelledError into its awaited future), which both
-    // reclaims the AppTask + frame -- a plain `Py<AppTask>` is opaque to
-    // the cycle collector, so dropping `conn.driver` alone would not, the
-    // awaited future's `_wake` still references it -- and gives the app its
-    // `finally`/cancel-scope cleanup.
+    // reclaims the AppTask + frame -- dropping `conn.driver` alone would
+    // not, while the awaited future's `_wake` still references it -- and
+    // gives the app its `finally`/cancel-scope cleanup.
     for &tid in &expire_linger {
         teardown_with(py, net, backend, tid, None);
     }
@@ -2575,7 +2695,8 @@ pub(crate) fn http_sweep(
             teardown_with(py, net, backend, tid, None);
             continue;
         }
-        // 408 then close: the head never completed inside the window.
+        // 408 then close: the head (or the body) never completed inside
+        // the window.
         let minor = net.http_conn_mut(tid).and_then(|c| c.parser.http_version()).map(|(_, m)| m).unwrap_or(1);
         let resp = crate::http::error_response(ParseError { status: 408, reason: "Request Timeout" }, minor);
         http_enqueue(py, net, backend, tid, resp);
@@ -2583,6 +2704,35 @@ pub(crate) fn http_sweep(
     }
     for &tid in &expire_idle {
         // Idle keep-alive expiry closes silently (uvicorn-compatible).
+        teardown_with(py, net, backend, tid, None);
+    }
+    for &(tid, state) in &paused_peer_gone {
+        match state {
+            // As a read of the EOF would have: parked receives learn of
+            // it now, the requests already received are still answered,
+            // and the connection closes after the last (finish_request).
+            netsys::PeerState::Finished => http_peer_finished(py, net, backend, tid),
+            netsys::PeerState::Failed(code) => teardown_with(py, net, backend, tid, Some(code)),
+            netsys::PeerState::Open => {}
+        }
+    }
+    for &tid in &ws_ping {
+        // A control frame, never compressed, and accounted like any other
+        // queued write: a peer that is not reading has reading paused for
+        // it (ws_sync_read_pause), which in turn holds the clock above.
+        http_enqueue(py, net, backend, tid, cadeloop_core::ws::frame(cadeloop_core::ws::OP_PING, b""));
+        crate::http::ws_sync_read_pause(py, net, backend, tid);
+    }
+    for &tid in &ws_expired {
+        // Nothing at all from the peer for the interval and then the
+        // timeout: it is gone. 1011 is what the application's
+        // websocket.disconnect reports -- the teardown delivers it to a
+        // parked receive(), or keeps it for the next one (`ws_orphans`),
+        // once either way. No close frame: no one is reading it.
+        if let Some(wsc) = net.http_conn_mut(tid).and_then(|c| c.ws.as_mut()) {
+            wsc.closing = true;
+            wsc.close_code = Some(1011);
+        }
         teardown_with(py, net, backend, tid, None);
     }
     // Requests running off their connection: drop the finished, and
@@ -2610,8 +2760,9 @@ pub(crate) fn http_sweep(
             cancel_drivers.push(d.into_any());
         }
     }
-    // Disconnect reclaims count as idle closes for the facade's stats.
-    let idle = (expire_idle.len() + expire_dead.len()) as u32;
+    // Disconnect reclaims and dead WebSocket peers count as idle closes
+    // for the facade's stats.
+    let idle = (expire_idle.len() + expire_dead.len() + ws_expired.len()) as u32;
     (expire_head.len() as u32, idle, cancel_drivers)
 }
 
@@ -2722,9 +2873,10 @@ pub(crate) fn http_request_drivers(py: Python<'_>, net: &NetState) -> Vec<Py<PyA
 /// driver, its receive()/send() waiters, and waiters already taken into
 /// events that will now never be dispatched -- for `CoreLoop::close` to
 /// cancel before the teardown drops it. Dropped pending, a driver and the
-/// future it awaited kept each other alive through a cycle the collector
-/// cannot see (AppTask is opaque to it), so the handler's coroutine was
-/// never finalized. In-cell; clones only.
+/// future it awaited kept each other alive (a cycle the collector could
+/// not see, before AppTask was tracked), and the handler's coroutine was
+/// never finalized: a collected one is still not unwound the way a
+/// cancelled one is. In-cell; clones only.
 pub(crate) fn http_parked(py: Python<'_>, net: &NetState) -> Vec<Py<PyAny>> {
     let mut parked = http_request_drivers(py, net);
     for e in net.transports.values() {
@@ -4290,6 +4442,12 @@ fn dispatch_one_event(py: Python<'_>, slf: &Bound<'_, CoreLoop>, event: NetEvent
             NetEvent::HttpRelease { tid, epoch } => {
                 crate::http::release_request(py, slf, tid, epoch)?;
             }
+            NetEvent::AccessRecord(parts) => {
+                let logged = core.with_net(|net, reactor| {
+                    crate::http::record_access_parts(py, net, *parts, reactor.time_cached()).0
+                })?;
+                crate::http::emit_access_record(py, core, Some(logged));
+            }
             NetEvent::HttpDisconnect { fut, ws } => {
                 let fut = fut.bind(py);
                 let done: bool =
@@ -4928,8 +5086,7 @@ pub(crate) fn wire_http(
     }
     core.with_net(|net, reactor| {
         let tid = net.next_id();
-        let mut conn =
-            HttpConn::new(app, pyloop, state, limits, eager, tuning.head_timeout_ns, tuning.idle_timeout_ns);
+        let mut conn = HttpConn::new(app, pyloop, state, limits, eager, tuning);
         conn.tls = tls_state;
         net.transports.insert(
             tid,

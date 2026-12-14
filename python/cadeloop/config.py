@@ -74,6 +74,8 @@ _OPTIONAL_INT_FIELDS = {
     "gc_threshold": (1, 2**31 - 1),
 }
 _FLOAT_FIELDS = ("request_line_timeout", "keepalive_idle", "grace", "dns_cache_ttl")
+# Seconds, where None (or 0) turns the feature off.
+_OPTIONAL_FLOAT_FIELDS = ("ws_ping_interval", "ws_ping_timeout")
 
 
 def _checked_int(name, value):
@@ -165,6 +167,15 @@ class Config:
     # message of 1 KiB to 1 MiB, in exchange for bandwidth. It is negotiated
     # without context takeover, so it costs no memory per connection.
     ws_compression: bool = False
+    # WebSocket keepalive, uvicorn's names and defaults: a Ping after this
+    # many seconds without a frame from the peer, and the connection failed
+    # (1011, which the application's websocket.disconnect reports) when
+    # nothing arrives within ws_ping_timeout after it. Without it a peer
+    # that vanished without closing (a dropped NAT mapping, a suspended
+    # laptop) held its socket and the application's task for good. None
+    # or 0 disables either: no Pings at all, or Pings that never fail.
+    ws_ping_interval: float | None = 20.0
+    ws_ping_timeout: float | None = 20.0
     # --- transports ---------------------------------------------------------
     write_high_water: int = 64 * 1024  # R-122 backpressure defaults
     write_low_water: int = 16 * 1024
@@ -311,6 +322,16 @@ class Config:
                 raise ValueError(f"{field} must be a finite number, got {value!r}")
             if value < 0:
                 raise ValueError(f"{field} must be >= 0")
+            setattr(self, field, value)
+        for field in _OPTIONAL_FLOAT_FIELDS:
+            value = getattr(self, field)
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, numbers.Real):
+                raise TypeError(f"{field} must be a number or None, got {type(value).__name__}")
+            value = float(value)
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{field} must be None or a finite number >= 0, got {value!r}")
             setattr(self, field, value)
         # (Non-negative watermarks are checked above, BEFORE this ordering:
         # `write_low_water=-1, write_high_water=0` is ordered, and the

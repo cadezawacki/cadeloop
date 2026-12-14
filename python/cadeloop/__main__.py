@@ -36,6 +36,17 @@ def _optional_int(text: str):
         raise argparse.ArgumentTypeError(f"expected an integer or 'none', got {text!r}") from None
 
 
+def _optional_float(text: str):
+    """A float-or-None CLI value (`--ws-ping-interval none`, as for
+    `_optional_int`)."""
+    if text.strip().lower() in ("none", "null", ""):
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a number or 'none', got {text!r}") from None
+
+
 def _port(text: str) -> int:
     try:
         port = int(text)
@@ -76,6 +87,8 @@ def _add_config_args(parser: argparse.ArgumentParser) -> list[str]:
             # Sentinel, not None: None is a meaningful *value* for these,
             # so "unset" has to be distinguishable from "set to none".
             parser.add_argument(flag, dest=f.name, type=_optional_int, default=_UNSET)
+        elif optional and hint is float:
+            parser.add_argument(flag, dest=f.name, type=_optional_float, default=_UNSET)
         else:
             parser.add_argument(flag, dest=f.name, type=hint, default=None, choices=_CHOICES.get(f.name))
         handled.append(f.name)
