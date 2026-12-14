@@ -483,9 +483,14 @@ def test_a_connected_endpoint_is_told_its_peer_port_is_closed(loop):
     assert [type(e) for e in errors] == [ConnectionRefusedError, ConnectionRefusedError]
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows: the report is an empty datagram from no address, as asyncio's proactor returns it",
+)
 def test_sock_recvfrom_on_an_unconnected_socket_waits_past_a_closed_port_report(loop):
-    """On Windows the report was returned as an empty datagram from no
-    address, (b"", None), which Linux never produces."""
+    """Linux reports no ICMP error to an unconnected socket. (On Windows
+    the report comes back as (b"", None), which CPython's own
+    test_datagram_send_to_non_listening_address_recvfrom waits for.)"""
 
     async def main():
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

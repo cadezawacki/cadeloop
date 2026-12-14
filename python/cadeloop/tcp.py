@@ -182,14 +182,14 @@ def _port_unreachable(sock, exc):
 
 
 def _port_unreachable_error(sock):
-    """What the receive that got a port-unreachable report on Windows
-    raises on Linux, where asyncio's selector loop makes it: for a
-    connected socket ConnectionRefusedError, and for an unconnected one
-    nothing -- Linux reports no ICMP error to an unconnected socket, so the
-    receive waits on for a datagram (None). asyncio's proactor returns an
-    empty datagram from no address for both, which a caller cannot tell
-    from a real empty datagram, and on a connected socket hides the
-    refusal Linux raises."""
+    """What a sock_recvfrom() that got a port-unreachable report on Windows
+    raises: ConnectionRefusedError for a connected socket, as Linux raises
+    there, and nothing (None) for an unconnected one. That one gets what
+    asyncio's proactor returns, an empty datagram from no address:
+    CPython's own test_datagram_send_to_non_listening_address_recvfrom
+    waits for exactly that, so waiting on for a real datagram, as Linux
+    does (it reports no ICMP error to an unconnected socket), hangs code
+    written for asyncio on Windows."""
     try:
         sock.getpeername()
     except OSError:
@@ -1483,6 +1483,7 @@ class TcpSurface:
             refused = _port_unreachable_error(sock)
             if refused is not None:
                 raise refused from None
+            return b"", None
         fut = self.create_future()
         fd = sock.fileno()
 
@@ -1500,7 +1501,8 @@ class TcpSurface:
                     fut.set_exception(exc)
                 elif (refused := _port_unreachable_error(sock)) is not None:
                     fut.set_exception(refused)
-                # else: a report the socket is not owed; wait on.
+                else:
+                    fut.set_result((b"", None))
             else:
                 fut.set_result(result)
 
@@ -1524,6 +1526,7 @@ class TcpSurface:
             refused = _port_unreachable_error(sock)
             if refused is not None:
                 raise refused from None
+            return 0, None
         fut = self.create_future()
         fd = sock.fileno()
 
@@ -1541,7 +1544,8 @@ class TcpSurface:
                     fut.set_exception(exc)
                 elif (refused := _port_unreachable_error(sock)) is not None:
                     fut.set_exception(refused)
-                # else: a report the socket is not owed; wait on.
+                else:
+                    fut.set_result((0, None))
             else:
                 fut.set_result(result)
 
