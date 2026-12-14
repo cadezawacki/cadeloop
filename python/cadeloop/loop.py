@@ -5,9 +5,9 @@ call_soon_threadsafe) are implemented natively in ``cadeloop._core`` and
 bound directly onto the instance in ``__init__``, so calls bypass Python-level
 wrapper frames entirely. This module supplies the rest of the surface:
 futures/tasks integration, executors, DNS (R-055), exception-handler
-machinery, and asyncgen shutdown — plus explicit, milestone-annotated
-``NotImplementedError``s for the I/O surface that arrives with the Windows
-transport milestones (M1/M2/M4; see docs/roadmap.md).
+machinery, signals and console control events, sendfile, pipes and
+subprocesses, and asyncgen shutdown. The socket and transport surface is
+``TcpSurface`` (tcp.py).
 """
 
 from __future__ import annotations
@@ -70,38 +70,120 @@ def _native_tls_from_env() -> bool:
 async def _write_buffer_at_most(transport, limit):
     """Wait until ``transport`` has at most ``limit`` bytes queued.
 
-    Polled, as there is no event for "the queue fell below N" to wait on --
-    but backing off, 1 ms doubling to 20 ms: a 1 ms poll was a thousand
-    wakeups a second for every transfer to a slow reader. The doubling
-    never sleeps past twice the time the queue took to drain to the
-    limit, and the ``limit`` bytes still queued cover that for the 16 KiB
-    blocks the fallback writes, so the connection is not left idle.
+    Polled, as there is no event for "the queue fell below N" to wait on.
+    The first wait is one pass of the loop: writes are corked until the
+    tick's flush phase, so what a handler wrote just before sendfile()
+    has usually left by the next pass, and a first wait of 1 ms made every
+    write-then-sendfile response at least 1.2 ms (twenty times asyncio's)
+    for bytes that were already gone. After that the poll backs off, 1 ms
+    doubling to 20 ms: a 1 ms poll was a thousand wakeups a second for
+    every transfer to a slow reader, and a zero-delay one would spin. The
+    doubling never sleeps past twice the time the queue took to drain to
+    the limit, and the ``limit`` bytes still queued cover that for the 16
+    KiB blocks the fallback writes, so the connection is not left idle.
     """
-    delay = 0.001
+    delay = 0.0
     while transport.get_write_buffer_size() > limit:
         if transport.is_closing():
             raise ConnectionResetError("transport closed while sending file")
         await tasks.sleep(delay)
-        delay = min(delay * 2, 0.02)
+        delay = min(max(delay * 2, 0.001), 0.02)
 
 _DNS_CACHE_MAX = 1024
 
-_MILESTONES = {
-    "tcp": "TCP transports arrive with the IOCP backend in milestone M1",
-    "http": "the native HTTP/ASGI engine arrives in milestone M2",
-    "udp": "UDP endpoints arrive in milestone M4 (R-058)",
-    "tls": "the native TLS engine arrives in milestone M4 (R-059)",
-    "readiness": "add_reader/add_writer readiness emulation arrives in "
-    "milestone M1 and is hardened in M4 (R-057)",
-    "sendfile": "loop.sendfile (TransmitFile, R-036) arrives in milestone M1",
-}
+# Console control events (wincon.h).
+_CTRL_C_EVENT = 0
+_CTRL_BREAK_EVENT = 1
+_CTRL_CLOSE_EVENT = 2
+_CTRL_LOGOFF_EVENT = 5
+_CTRL_SHUTDOWN_EVENT = 6
+
+# The events after which Windows ends the process as soon as the handler
+# returns, and how long a handler may hold that off: Windows waits 5
+# seconds for a handler of CTRL_CLOSE_EVENT and 20 for CTRL_LOGOFF_EVENT
+# or CTRL_SHUTDOWN_EVENT before it ends the process regardless (the
+# HandlerRoutine documentation). A little less, so it is the handler that
+# lets go, not the system that gives up on it.
+_CTRL_END_WAIT = {_CTRL_CLOSE_EVENT: 4.5, _CTRL_LOGOFF_EVENT: 19.0, _CTRL_SHUTDOWN_EVENT: 19.0}
 
 
-def _not_yet(feature: str, key: str):
-    raise NotImplementedError(
-        f"cadeloop: {feature} is not implemented yet — {_MILESTONES[key]}. "
-        "See docs/roadmap.md for the milestone plan."
-    )
+def _ctrl_event_signals(ctrl_type):
+    """The stop signals a console control event stands for, in the order
+    a registered handler is looked for: Ctrl+Break is SIGBREAK first, as
+    Ctrl+C is SIGINT, so the handler a server registers for each sees
+    which one the person pressed -- and a second Ctrl+Break escalates
+    the way a second Ctrl+C does. An event that ends the process is a
+    SIGTERM. None for CTRL_C_EVENT: Python's own SIGINT machinery (the C
+    runtime's console handler, then the signal module) delivers it.
+
+    Read at the call, not at import: SIGBREAK exists on Windows only."""
+    sigbreak = getattr(signal_module, "SIGBREAK", None)
+    if ctrl_type == _CTRL_BREAK_EVENT:
+        order = (sigbreak, signal_module.SIGINT, signal_module.SIGTERM)
+    elif ctrl_type in _CTRL_END_WAIT:
+        order = (signal_module.SIGTERM, signal_module.SIGINT, sigbreak)
+    else:
+        return None
+    return tuple(s for s in order if s is not None)
+
+
+# Callbacks that were unregistered while a call into them was still in
+# progress (see _ConsoleCtrlHandler.remove), kept for the rest of the
+# process.
+_CONSOLE_CTRL_IN_USE = []
+
+
+class _ConsoleCtrlHandler:
+    """One SetConsoleCtrlHandler registration (win32), of ``fn(ctrl_type)
+    -> int``: nonzero when it handled the event, 0 to pass it on to the
+    next handler (the C runtime's, which turns Ctrl+C and Ctrl+Break into
+    signals; last, Windows' default, which ends the process).
+
+    Windows calls it on a thread it starts for each event, never on a
+    thread of the process's own."""
+
+    __slots__ = ("_ref", "_calls")
+
+    def __init__(self, fn):
+        import ctypes
+
+        routine = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_uint)
+        calls = self._calls = []
+
+        def call(ctrl_type):
+            calls.append(None)  # (list operations are atomic: no lock)
+            try:
+                return fn(ctrl_type)
+            finally:
+                calls.pop()
+
+        self._ref = routine(call)
+        kernel32 = ctypes.windll.kernel32
+        kernel32.SetConsoleCtrlHandler.argtypes = [routine, ctypes.c_int]
+        kernel32.SetConsoleCtrlHandler.restype = ctypes.c_int
+        if not kernel32.SetConsoleCtrlHandler(self._ref, 1):
+            self._ref = None
+            raise OSError("SetConsoleCtrlHandler registration failed")
+
+    def remove(self):
+        ref, self._ref = self._ref, None
+        if ref is None:
+            return
+        try:
+            import ctypes
+
+            ctypes.windll.kernel32.SetConsoleCtrlHandler(ref, 0)
+        except (AttributeError, OSError):
+            pass  # not Windows, or the console is already gone
+        if self._calls:
+            # A call is still running -- one holding Windows' termination
+            # of the process until the loop closes, typically, which is
+            # what is removing it. Freed now, the callback's machine code
+            # would be gone under that thread when it returned into it:
+            # a crash, instead of the clean end it was waiting to allow.
+            # Kept for the rest of the process instead -- which, after the
+            # events a call waits through, Windows ends once it returns.
+            _CONSOLE_CTRL_IN_USE.append(ref)
 
 
 # asyncio's own, not a copy of it: anyio recognizes the task
@@ -205,6 +287,12 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
         self._signal_handlers = {}
         self._signal_wakeup_pair = None  # R-052, made on first main-thread run
         self._console_ctrl_handler_ref = None  # R-052: keeps the ctypes callback alive
+        # Set by close(): what a console close/logoff/shutdown handler waits
+        # for before it lets Windows end the process. Made with the handler
+        # (_install_console_ctrl_handler), so a loop that never installs one
+        # never pays for it.
+        self._console_ctrl_closed = None
+        self._running_thread = None  # the thread inside run_forever(), if any
         core.set_error_hook(self._on_callback_error)
         core.set_net_error_hook(self._on_net_error)
         core.set_slow_callback_hook(self._on_slow_callback)
@@ -316,14 +404,24 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
                 firstiter=self._asyncgen_firstiter_hook,
                 finalizer=self._asyncgen_finalizer_hook,
             )
+            self._running_thread = threading.get_ident()
             events._set_running_loop(self)
             wakeup = self._install_signal_wakeup()
             self._core.run_forever()
         finally:
             self._remove_signal_wakeup(wakeup)
             events._set_running_loop(None)
+            self._running_thread = None
             sys.set_asyncgen_hooks(*old_agen_hooks)
             self._set_coroutine_origin_tracking(False)
+
+    @property
+    def _thread_id(self):
+        """asyncio's private attribute, which libraries read to tell
+        whether they are on the loop's thread: the identifier
+        (threading.get_ident()) of the thread running the loop, None while
+        it is not running. Read-only; it is the loop's to keep."""
+        return self._running_thread
 
     def _set_coroutine_origin_tracking(self, enabled):
         """R-142: sys.set_coroutine_origin_tracking_depth ports directly
@@ -477,6 +575,11 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
         self._dns_inflight.clear()
         self._dns_cache.clear()
         self._core.close()
+        closed = self._console_ctrl_closed
+        if closed is not None:
+            # A console close/logoff/shutdown handler is holding Windows'
+            # termination of the process until now.
+            closed.set()
 
     def _check_closed(self):
         if self._core.is_closed():
@@ -625,8 +728,14 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
 
     def run_in_executor(self, executor, func, *args):
         self._check_closed()
-        if asyncio.iscoroutine(func) or asyncio.iscoroutinefunction(func):
-            raise TypeError("coroutines cannot be used with run_in_executor()")
+        if self.get_debug():
+            # asyncio checks in debug mode only, and code that runs under
+            # asyncio must run here: outside debug mode it calls whatever
+            # it is given in the executor -- an object that merely looks
+            # like a coroutine function to the check (a mock, a callable
+            # class flagged with asyncio's marker) included. Its own check,
+            # so the refusals are worded as each version words them.
+            base_events.BaseEventLoop._check_callback(self, func, "run_in_executor")
         if executor is None:
             executor = self._default_executor
             if self._executor_shutdown_called:
@@ -675,24 +784,39 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
                 shared = self._start_lookup(key)
             else:
                 self._dns_coalesced += 1
-            # shield: a caller that is cancelled leaves the lookup to the
-            # others waiting for it. Each gets a list of its own -- and, if
-            # the lookup failed, an exception of its own: one object raised
-            # in every waiting task would carry whichever task raised it
-            # last in its traceback, and keep that task's frames alive for
-            # as long as any of the others held on to the error.
-            failure = None
+            # Each caller waits on a future of its own that the lookup's
+            # outcome is relayed to, so one that is cancelled leaves the
+            # lookup to the others waiting for it. Each gets a list of its
+            # own -- and, if the lookup failed, an exception of its own,
+            # carrying the traceback of where the lookup raised it, as an
+            # uncoalesced failure does. The lookup's own exception is
+            # raised in no task: raised in each in turn, as when every
+            # caller awaited the lookup through shield(), each prepended
+            # its frames to that one traceback, which grew by a frame per
+            # caller, kept every one of their frames alive and handed the
+            # next caller's copy all of the earlier callers' frames.
+            waiter = self.create_future()
+
+            def relay(lookup):
+                if waiter.done():
+                    return  # the caller was cancelled
+                if lookup.cancelled():
+                    waiter.cancel()
+                elif lookup.exception() is not None:
+                    waiter.set_exception(_exception_of_its_own(lookup.exception()))
+                else:
+                    waiter.set_result(lookup.result())
+
+            shared.add_done_callback(relay)
             try:
-                result = await asyncio.shield(shared)
-            except Exception as exc:
-                if not shared.done() or shared.cancelled() or shared.exception() is not exc:
-                    raise
-                failure = _exception_of_its_own(exc)
-            if failure is not None:
-                try:
-                    raise failure
-                finally:
-                    failure = None  # not left in this frame, which its traceback references
+                result = await waiter
+            finally:
+                shared.remove_done_callback(relay)
+                # A failure is in `waiter`, its traceback holds this frame,
+                # and the frame holds `waiter` (through relay's cell too):
+                # a reference cycle per failed lookup, left to the
+                # collector.
+                waiter = shared = None
             # (`type` is this function's own parameter.)
             return list(result) if isinstance(result, list) else result
         self._dns_lookups += 1
@@ -1386,13 +1510,43 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
         *can* be caught is ``GenerateConsoleCtrlEvent`` (CTRL_BREAK_EVENT
         et al.), which arrives through ``SetConsoleCtrlHandler``, not
         Python's ``signal`` module — so this installs that handler
-        (idempotently, once per loop) and routes CTRL_BREAK/CLOSE/LOGOFF/
-        SHUTDOWN events into whichever of SIGTERM/SIGINT/SIGBREAK is
+        (idempotently, once per loop) and routes each event to a callback
         registered here, giving external supervisors a real graceful-
         shutdown path if they send CTRL_BREAK_EVENT instead of a blind
-        kill. cadeloop's own multi-worker supervisor already gets this for
-        its spawned children via CREATE_NEW_PROCESS_GROUP + a control
-        pipe (server.py); this covers the top-level process an external
+        kill:
+
+        * CTRL_BREAK_EVENT: the SIGBREAK callback, else SIGINT's, else
+          SIGTERM's.
+        * CTRL_CLOSE_EVENT (the console window closed), CTRL_LOGOFF_EVENT,
+          CTRL_SHUTDOWN_EVENT: the SIGTERM callback, else SIGINT's, else
+          SIGBREAK's.
+        * CTRL_C_EVENT is left to Python's own SIGINT handling, which
+          reaches the SIGINT callback.
+
+        With no callback for any of them registered the event passes on,
+        and Windows' default ends the process.
+
+        After CLOSE, LOGOFF and SHUTDOWN Windows ends the process as soon
+        as the handler returns, so the handler holds it off until this
+        loop is closed: serve() closes it after the connection drain, the
+        lifespan shutdown and the access log's close. What is guaranteed
+        is only that much, and only within Windows' own limit -- about 5
+        seconds after CLOSE, 20 after LOGOFF or SHUTDOWN; the handler lets
+        go a little before (Windows ends the process at the limit either
+        way). Not guaranteed: anything after close() -- the rest of
+        serve()'s caller, atexit handlers, the flush of buffered standard
+        output at interpreter exit -- and a stop that takes longer than
+        the limit (keep serve()'s ``grace`` under it for a console that
+        may be closed). A loop whose callback does not lead to close()
+        holds the process for the whole limit. LOGOFF and SHUTDOWN reach
+        only console processes that have not loaded user32.dll or
+        gdi32.dll (a GUI toolkit, for one, loads them); Windows does not
+        deliver them to the others at all. And LOGOFF, which a service
+        receives when any user logs off, stops this loop as SHUTDOWN does.
+
+        cadeloop's own multi-worker supervisor already gets this for its
+        spawned children via CREATE_NEW_PROCESS_GROUP + a control pipe
+        (server.py); this covers the top-level process an external
         manager controls, which that mechanism does not reach."""
         import signal as signal_module
 
@@ -1471,67 +1625,54 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
         elif sig not in signal_module.valid_signals():
             raise ValueError(f"invalid signal number {sig}")
 
-    # Console control events SetConsoleCtrlHandler treats as a stop
-    # request; CTRL_C_EVENT (0) is deliberately excluded — Python's own
-    # SIGINT plumbing already owns that one.
-    _CTRL_BREAK_EVENT = 1
-    _CTRL_CLOSE_EVENT = 2
-    _CTRL_LOGOFF_EVENT = 5
-    _CTRL_SHUTDOWN_EVENT = 6
-    _STOP_CTRL_EVENTS = frozenset(
-        (_CTRL_BREAK_EVENT, _CTRL_CLOSE_EVENT, _CTRL_LOGOFF_EVENT, _CTRL_SHUTDOWN_EVENT)
-    )
-
     def _remove_console_ctrl_handler(self):
         """R-052 (win32 only): unregister the console-control callback so a
         closed loop stops intercepting CTRL_BREAK/CLOSE/LOGOFF/SHUTDOWN."""
-        if self._console_ctrl_handler_ref is None:
-            return
-        try:
-            import ctypes
-
-            ctypes.windll.kernel32.SetConsoleCtrlHandler(self._console_ctrl_handler_ref, False)
-        except (AttributeError, OSError):
-            pass  # not Windows, or the console is already gone
-        finally:
-            self._console_ctrl_handler_ref = None
+        handler, self._console_ctrl_handler_ref = self._console_ctrl_handler_ref, None
+        if handler is not None:
+            handler.remove()
 
     def _install_console_ctrl_handler(self):
         """R-052 (win32 only, idempotent). See add_signal_handler's
-        docstring for why this exists alongside the signal-module path."""
+        docstring for why this exists alongside the signal-module path,
+        and for what it guarantees."""
         if self._console_ctrl_handler_ref is not None:
             return
-        import ctypes
-        import signal as signal_module
-
-        handler_routine = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_uint)
+        if self._console_ctrl_closed is None:
+            self._console_ctrl_closed = threading.Event()
+        closed = self._console_ctrl_closed
 
         def handler(ctrl_type):
-            # Runs on a dedicated OS thread Windows spawns to deliver the
-            # event — never this loop's own thread (R-022 discipline).
-            if ctrl_type not in self._STOP_CTRL_EVENTS:
-                return 0  # not ours: let the next handler (or Python's
-                # own SIGINT/SIGBREAK plumbing, for CTRL_C/CTRL_BREAK) act
-            for candidate in (
-                signal_module.SIGTERM,
-                signal_module.SIGINT,
-                getattr(signal_module, "SIGBREAK", None),
-            ):
-                entry = self._signal_handlers.get(candidate) if candidate is not None else None
-                if entry is not None:
-                    cb, cb_args, ctx = entry
-                    try:
-                        self.call_soon_threadsafe(cb, *cb_args, context=ctx)
-                    except RuntimeError:
-                        pass  # loop already closing/closed
-                    return 1
+            # Runs on a thread Windows starts to deliver the event, never
+            # this loop's own (R-022 discipline).
+            order = _ctrl_event_signals(ctrl_type)
+            if order is None:
+                return 0  # CTRL_C_EVENT: Python's own SIGINT plumbing acts
+            for sig in order:
+                entry = self._signal_handlers.get(sig)
+                if entry is None:
+                    continue
+                cb, cb_args, ctx = entry
+                try:
+                    self.call_soon_threadsafe(cb, *cb_args, context=ctx)
+                except RuntimeError:
+                    return 1  # closed already: there is nothing to wait for
+                wait = _CTRL_END_WAIT.get(ctrl_type)
+                if wait is not None and threading.get_ident() != self._running_thread:
+                    # Windows ends the process the moment this returns:
+                    # returning at once, as this did, meant the stop just
+                    # scheduled never ran. Held until the loop is closed
+                    # -- serve() closes it after the drain and the
+                    # lifespan shutdown -- or for as long as Windows
+                    # allows. (Never on the loop's own thread, which would
+                    # then wait for itself.)
+                    closed.wait(wait)
+                return 1
             return 0  # nothing registered: let Windows apply the default
 
-        self._console_ctrl_handler_ref = handler_routine(handler)
-        kernel32 = ctypes.windll.kernel32
-        kernel32.SetConsoleCtrlHandler.argtypes = [handler_routine, ctypes.c_int]
-        kernel32.SetConsoleCtrlHandler.restype = ctypes.c_int
-        if not kernel32.SetConsoleCtrlHandler(self._console_ctrl_handler_ref, 1):
+        try:
+            self._console_ctrl_handler_ref = _ConsoleCtrlHandler(handler)
+        except OSError:
             warnings.warn(
                 "cadeloop: SetConsoleCtrlHandler registration failed — "
                 "CTRL_CLOSE/LOGOFF/SHUTDOWN events won't trigger graceful "

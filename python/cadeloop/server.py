@@ -34,7 +34,7 @@ import warnings
 
 from . import _core
 from .config import Config
-from .loop import Loop, _run_until_complete_cb
+from .loop import _CTRL_END_WAIT, Loop, _ConsoleCtrlHandler, _run_until_complete_cb
 
 __all__ = ["serve", "load_app"]
 
@@ -828,6 +828,7 @@ def _serve_single(
     # What the collector looked like before we touched it, so the finally
     # can put it back exactly -- and only what WE changed.
     gc_was_enabled = gc.isenabled()
+    gc_thresholds = None  # what gc_threshold replaced, once it has
     gc_froze = False
     gc_watch = None
     try:
@@ -892,6 +893,9 @@ def _serve_single(
                 stats_lid, _ = _start_stats_endpoint(loop, config.stats_endpoint, worker_id)
             _arm_timeout_sweep(loop, config)
             gc_froze = _gc_after_startup(config, inherited=gc_inherited)
+            if config.gc_threshold is not None:
+                gc_thresholds = gc.get_threshold()
+                gc.set_threshold(config.gc_threshold, *gc_thresholds[1:])
             gc_watch = _GcWatch(loop, refreeze=gc_froze and config.gc_mode == "refreeze")
             loop._gc_watch = gc_watch
             if gc_froze and config.warmup > 0:
@@ -980,6 +984,8 @@ def _serve_single(
                 gc_watch.close()
             if gc_froze:
                 gc.unfreeze()
+            if gc_thresholds is not None:
+                gc.set_threshold(*gc_thresholds)
             if gc_was_enabled and not gc.isenabled():
                 gc.enable()
             elif not gc_was_enabled and gc.isenabled():
@@ -1142,6 +1148,18 @@ class _GcWatch:
         if self._refreeze:
             # Everything that survived it is live: out of the collector's
             # way, so the next full collection does not walk it again.
+            # This runs a loop callback or more after that collection,
+            # though, and gc.freeze() takes every generation as it is by
+            # then: whatever was made since, reference cycles that are
+            # already garbage among it, was kept for good (80 dead
+            # request objects after 139 refreezes, measured; 9 with this).
+            # So the young generations are collected first, as
+            # _freeze_warm_heap collects first -- generation 1, which
+            # walks only what was made since, and which _on_gc does not
+            # take for a slow full collection. (What the 9 were: objects
+            # of the request the full collection interrupted, alive then,
+            # garbage a moment later: the price every freeze has.)
+            gc.collect(1)
             gc.freeze()
             self.refreezes += 1
             return
@@ -1162,6 +1180,9 @@ class _GcWatch:
             "pause_ms_longest": [round(s * 1e3, 3) for s in self.longest],
             "refreezes": self.refreezes,
             "frozen_objects": gc.get_freeze_count(),
+            # What the counts above are relative to: gc_threshold raises
+            # the first, and with it how rarely generation 0 is collected.
+            "thresholds": list(gc.get_threshold()),
         }
 
 
@@ -2135,8 +2156,14 @@ def _stop_children(children, grace, hurry) -> None:
             time.sleep(0.05)
             continue
         _close_ready_fd(children.pop(pid, None))
+    forced = hurry()
     for pid in list(children):
-        logger.warning("worker pid %d exceeded grace=%ss — SIGKILL", pid, grace)
+        if forced:
+            # A repeated interrupt cut the drain short: the worker did not
+            # run out of grace, it was not given the rest of it.
+            logger.warning("worker pid %d still draining when the stop was forced — SIGKILL", pid)
+        else:
+            logger.warning("worker pid %d exceeded grace=%ss — SIGKILL", pid, grace)
         try:
             os.kill(pid, _signal.SIGKILL)
             os.waitpid(pid, 0)
@@ -2696,6 +2723,41 @@ def _serve_multi_spawn(spec: str, host, port, config: Config, n: int):
     stop_event = threading.Event()
     accept_failure: list = []
     exit_code = 0
+    # A stop asked for by a signal or a console event, and whether a
+    # repeated interrupt asked to stop waiting for the drain. Plain flags:
+    # a signal handler runs on the main thread between any two bytecodes
+    # -- inside `workers_lock`, say -- so it may not take a lock or stop
+    # anything itself; the supervision loop acts on them. A console event
+    # sets them from a thread of Windows'.
+    asked = False
+    force = False
+    # Set once every worker has stopped: what a console close, logoff or
+    # shutdown handler holds Windows' termination of this process until.
+    ended = threading.Event()
+
+    def _on_stop(signum, _frame=None):
+        # The fork supervisor's _forward: a repeated Ctrl+C -- or
+        # Ctrl+Break, its twin -- stops waiting for the drain.
+        nonlocal asked, force
+        if asked and signum in _INTERRUPT_SIGNALS:
+            force = True
+        asked = True
+
+    def _on_console_event(ctrl_type):
+        # CTRL_C/CTRL_BREAK pass on to the C runtime, which turns them into
+        # SIGINT/SIGBREAK for _on_stop. Without this, CLOSE/LOGOFF/SHUTDOWN
+        # ended the supervisor outright -- with the workers, in their own
+        # process groups, left to drain with nobody enforcing `grace` --
+        # and Windows ends the process the moment this returns: held until
+        # the workers have stopped, or for as long as Windows allows.
+        wait = _CTRL_END_WAIT.get(ctrl_type)
+        if wait is None:
+            return 0
+        _on_stop(_signal.SIGTERM)
+        ended.wait(wait)
+        return 1
+
+    prior = _install_supervisor_stop(_on_stop, _on_console_event)
 
     def _live_workers():
         with workers_lock:
@@ -2703,6 +2765,8 @@ def _serve_multi_spawn(spec: str, host, port, config: Config, n: int):
 
     try:
         for idx in range(n):
+            if asked:
+                break
             w = _spawn_shared_worker(spec, config, idx, cpus)
             with workers_lock:
                 workers.append(w)
@@ -2723,6 +2787,8 @@ def _serve_multi_spawn(spec: str, host, port, config: Config, n: int):
                 w.proc.wait()
             w.close()
         _close_listeners(listeners)
+        ended.set()
+        _restore_supervisor_stop(prior)
         raise
 
     def _stop_all():
@@ -2819,7 +2885,7 @@ def _serve_multi_spawn(spec: str, host, port, config: Config, n: int):
     streaks: dict[int, int] = {}
     try:
         while _live_workers():
-            if stopping:
+            if stopping or asked:
                 # Same reason as the fork supervisor: once shutdown starts,
                 # the bounded drain in `finally` owns the deadline. Spinning
                 # here waiting for a wedged worker to exit meant grace was
@@ -2881,15 +2947,31 @@ def _serve_multi_spawn(spec: str, host, port, config: Config, n: int):
         deadline = time.monotonic() + config.grace
         try:
             for w in _live_workers():
-                budget = max(0.0, deadline - time.monotonic())
-                try:
-                    w.proc.wait(timeout=budget)
-                except subprocess.TimeoutExpired:
-                    logger.warning("worker %d exceeded grace=%ss — killing", w.idx, config.grace)
+                # In short waits, so a repeated interrupt (`force`) is seen
+                # while the workers drain: Popen.wait() is not interrupted
+                # by a signal handler that returns.
+                while not force:
+                    budget = deadline - time.monotonic()
+                    if budget <= 0:
+                        break
+                    try:
+                        w.proc.wait(timeout=min(budget, 0.05))
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+                if w.proc.poll() is None:
+                    if force:
+                        logger.warning(
+                            "worker %d still draining when the stop was forced — killing", w.idx
+                        )
+                    else:
+                        logger.warning("worker %d exceeded grace=%ss — killing", w.idx, config.grace)
                     w.proc.kill()
                     w.proc.wait()
         except KeyboardInterrupt:
-            # A second Ctrl-C: stop waiting for the drain (uvicorn's force quit).
+            # A second Ctrl-C where no handler of ours could be installed
+            # (serve() off the main thread): stop waiting for the drain
+            # (uvicorn's force quit).
             for w in _live_workers():
                 w.proc.kill()
                 w.proc.wait()
@@ -2897,8 +2979,53 @@ def _serve_multi_spawn(spec: str, host, port, config: Config, n: int):
             for w in _live_workers():
                 w.close()
             _close_listeners(listeners)
+            ended.set()
+            _restore_supervisor_stop(prior)
     if exit_code:
         raise SystemExit(exit_code)
+
+
+def _install_supervisor_stop(on_signal, on_console_event):
+    """The spawn supervisor's stop handling: ``on_signal`` for SIGINT,
+    SIGTERM and SIGBREAK, and on Windows ``on_console_event`` for the
+    console's control events, as the fork supervisor installs _forward.
+    Returns what _restore_supervisor_stop puts back.
+
+    It had none: Ctrl+C reached it as KeyboardInterrupt, but SIGTERM and
+    Ctrl+Break (SIG_DFL) and closing the console ended it on the spot,
+    while its workers -- each in a process group of its own, which the
+    Ctrl+Break never reached -- drained with nobody enforcing `grace`.
+    Off the main thread no signal handler is installed (CPython's rule
+    for signal.signal), and Ctrl+C stays a KeyboardInterrupt; the console
+    handler, which Windows calls on a thread of its own, is installed
+    either way.
+    """
+    prior = {}
+    if threading.current_thread() is threading.main_thread():
+        for sig in _STOP_SIGNALS:
+            try:
+                prior[sig] = _signal.signal(sig, on_signal)
+            except (OSError, ValueError):
+                continue
+    console = None
+    if _WIN:
+        try:
+            console = _ConsoleCtrlHandler(on_console_event)
+        except (AttributeError, OSError):
+            console = None  # no console API: CLOSE stays Windows' default
+    prior[None] = console
+    return prior
+
+
+def _restore_supervisor_stop(prior) -> None:
+    console = prior.pop(None, None)
+    if console is not None:
+        console.remove()
+    for sig, previous in prior.items():
+        # (None: a handler installed from C, which Python cannot put back.)
+        with contextlib.suppress(OSError, ValueError, TypeError):
+            _signal.signal(sig, _signal.SIG_DFL if previous is None else previous)
+    prior.clear()
 
 
 def _spawn_listeners(host, port) -> list:

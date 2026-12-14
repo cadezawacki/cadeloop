@@ -659,6 +659,13 @@ class TcpSurface:
                 raise
             # base_events' wording, so the address that refused is named.
             raise OSError(exc.errno, f"Connect call failed {address}") from None
+        finally:
+            # `fut` holds the failure, whose traceback holds this frame,
+            # which holds `fut`: a reference cycle per refused connect,
+            # left to the collector. (The OSError raised above carries
+            # this frame as well; with `fut` cleared it no longer reaches
+            # back to it.)
+            fut = None
 
     async def _wrap_outgoing(
         self,
@@ -1388,10 +1395,11 @@ class TcpSurface:
                 return
             if e == 0:
                 if sys.platform == "win32":
-                    # IOCP writable watches are zero-byte-send probes, which
-                    # can fire while the connect is still in flight (SO_ERROR
-                    # is 0 until the handshake resolves). Only resolve once
-                    # actually connected; the level-triggered watch re-fires.
+                    # IOCP writable watches are AFD polls (R-057). SO_ERROR
+                    # reads 0 until the handshake resolves, so a watch that
+                    # reports before then must not read as connected: only
+                    # resolve once getpeername() says so; the
+                    # level-triggered watch re-fires.
                     try:
                         sock.getpeername()
                     except OSError:
@@ -1405,6 +1413,11 @@ class TcpSurface:
             await fut
         finally:
             self._watch_done(handle, self._core.remove_writer, fd)
+            # As asyncio's sock_connect does: a failed connect's exception
+            # is in `fut`, its traceback holds this frame, and the frame
+            # holds `fut` (here, through on_writable's cell as well) -- a
+            # reference cycle per refused connect, left to the collector.
+            fut = None
 
     async def sock_accept(self, sock):
         self._check_sock(sock)

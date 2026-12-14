@@ -66,7 +66,13 @@ _INT_FIELDS = {
     "write_low_water": (0, _USIZE_MAX),
     "ssl_cert_reqs": (0, 2),
 }
-_OPTIONAL_INT_FIELDS = {"max_body": (0, _USIZE_MAX), "stats_endpoint": (1, 65535)}
+# gc_threshold: gc.set_threshold() takes a C int, and 0 would turn
+# automatic collection off -- which is gc_mode="disable", said plainly.
+_OPTIONAL_INT_FIELDS = {
+    "max_body": (0, _USIZE_MAX),
+    "stats_endpoint": (1, 65535),
+    "gc_threshold": (1, 2**31 - 1),
+}
 _FLOAT_FIELDS = ("request_line_timeout", "keepalive_idle", "grace", "dns_cache_ttl")
 
 
@@ -130,6 +136,19 @@ class Config:
     # gc.freeze() takes in what the first requests built lazily (route and
     # template caches, compiled statements); 0 freezes at startup only.
     warmup: int = 1000
+    # R-075: generation 0's collection threshold once startup is done --
+    # gc.set_threshold()'s first value, in every worker; the other two
+    # stay as they are, and all three are put back when serve() returns.
+    # None leaves the interpreter's (700 on CPython 3.11-3.13). Raising it
+    # suits handlers that build thousands of objects per request and drop
+    # them by reference counting: the young collections such a request
+    # triggers find almost nothing to free, and each promotes what is
+    # still being built towards the next full collection. On ADR-43's
+    # workload (5,000 records built per request, 400,000 objects built
+    # after startup) with gc_mode="freeze", 10_000 took the time in the
+    # collector from 50% to 0% and the p99 from 33 ms to 1.1 ms. The
+    # price: cyclic garbage waits for more allocations to be collected.
+    gc_threshold: int | None = None
     # --- HTTP engine (R-080) ----------------------------------------------
     max_header_bytes: int = 64 * 1024
     max_headers: int = 100
