@@ -76,8 +76,11 @@ pub enum Addr {
 
 /// AF_UNIX sockaddr -> path bytes. `sun_path` starts at offset 2 and is
 /// NUL-terminated for a filesystem socket; in Linux's abstract namespace
-/// the FIRST byte is NUL and the rest is significant, so it cannot simply
-/// be truncated at the first NUL.
+/// the FIRST byte is NUL and every byte after it up to the address length
+/// is part of the name -- trailing NULs included, so `b"\0name\0\0"` and
+/// `b"\0name"` are two different sockets. The name is therefore returned
+/// exactly as long as `buf`, as CPython's `makesockaddr` does: callers
+/// pass the exact length the kernel reported, never a padded buffer.
 pub fn parse_unix_sockaddr(buf: &[u8]) -> Option<Vec<u8>> {
     const AF_UNIX_FAMILY: i32 = 1;
     if buf.len() < 2 || u16::from_ne_bytes([buf[0], buf[1]]) as i32 != AF_UNIX_FAMILY {
@@ -85,8 +88,7 @@ pub fn parse_unix_sockaddr(buf: &[u8]) -> Option<Vec<u8>> {
     }
     let path = &buf[2..];
     if path.first() == Some(&0) {
-        let end = path.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-        return Some(path[..end].to_vec());
+        return Some(path.to_vec());
     }
     let end = path.iter().position(|&b| b == 0).unwrap_or(path.len());
     Some(path[..end].to_vec())
@@ -578,6 +580,39 @@ mod tests {
         assert_eq!(sa.buf[24..28], 7u32.to_ne_bytes());
         let back = parse_sockaddr(&sa.buf[..sa.len]).unwrap();
         assert_eq!(back, addr, "round trip keeps the tuple's flowinfo");
+    }
+
+    fn unix_sockaddr(path: &[u8]) -> Vec<u8> {
+        let mut buf = 1u16.to_ne_bytes().to_vec(); // AF_UNIX
+        buf.extend_from_slice(path);
+        buf
+    }
+
+    /// Every byte of an abstract name up to the address length is part of
+    /// it, trailing NULs included; a filesystem path still ends at its NUL.
+    #[test]
+    fn abstract_unix_names_keep_their_trailing_nuls() {
+        let name = b"\0name\0\0";
+        assert_eq!(parse_unix_sockaddr(&unix_sockaddr(name)), Some(name.to_vec()));
+        assert_eq!(parse_unix_sockaddr(&unix_sockaddr(b"\0")), Some(b"\0".to_vec()), "autobind's empty name");
+        assert_eq!(parse_unix_sockaddr(&unix_sockaddr(b"/tmp/s\0")), Some(b"/tmp/s".to_vec()));
+        assert_eq!(parse_unix_sockaddr(&unix_sockaddr(b"")), Some(Vec::new()), "unnamed");
+    }
+
+    /// The same through the kernel: `getsockname` reports the exact length,
+    /// and the name comes back as bound.
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore = "Miri models AF_INET and AF_INET6 sockets only")]
+    #[test]
+    fn abstract_unix_sockname_round_trips() {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::io::AsRawFd;
+        let name = format!("cadeloop-netsys-{}\0\0", std::process::id()).into_bytes();
+        let addr = std::os::unix::net::SocketAddr::from_abstract_name(&name).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind_addr(&addr).unwrap();
+        let mut want = vec![0u8];
+        want.extend_from_slice(&name);
+        assert_eq!(sockname_any(listener.as_raw_fd() as RawSocket).unwrap(), Addr::Unix(want));
     }
 
     #[test]

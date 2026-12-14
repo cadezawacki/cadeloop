@@ -299,9 +299,30 @@ pub const RESIDENT_FREE_SLOTS: usize = 256;
 /// (`Region::pageable`).
 const PAGES_OUT: bool = cfg!(any(target_os = "linux", windows));
 
-/// Hand a free slot's pages back to the OS. On Linux they read as zero
-/// when next touched; on Windows they are decommitted and `page_in` must
-/// recommit them before the slot is used again. Returns whether it did.
+/// The OS page size: what `page_out` and `page_in` work in.
+///
+/// Linux asks: aarch64 kernels run with 4, 16 or 64 KiB base pages, so
+/// a 4 KiB (or 16 KiB) slot can be part of a page. Windows pages are
+/// 4 KiB on every architecture it runs on (its 64 KiB is the allocation
+/// granularity, not the page). Miri models no pages and does as 4 KiB
+/// ones would.
+fn os_page_size() -> usize {
+    #[cfg(all(target_os = "linux", not(miri)))]
+    {
+        static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *PAGE_SIZE.get_or_init(|| usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(0))
+    }
+    #[cfg(not(all(target_os = "linux", not(miri))))]
+    {
+        4096
+    }
+}
+
+/// Hand whole free pages back to the OS -- one slot's, or the run of free
+/// slots sharing one page (`ClassPool::page_run`). On Linux they read as
+/// zero when next touched; on Windows they are decommitted and `page_in`
+/// must recommit them before a slot in them is used again. Returns
+/// whether it did.
 fn page_out(ptr: *mut u8, len: usize) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -311,12 +332,12 @@ fn page_out(ptr: *mut u8, len: usize) -> bool {
         #[cfg(not(miri))]
         unsafe {
             // A size class is not necessarily a whole OS page on Linux
-            // systems with 16/64 KiB base pages. madvise works in pages;
-            // decline partial-page reclamation instead of affecting a
-            // neighbouring slot that may still be live.
-            static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            let page =
-                *PAGE_SIZE.get_or_init(|| usize::try_from(libc::sysconf(libc::_SC_PAGESIZE)).unwrap_or(0));
+            // systems with 16/64 KiB base pages, and madvise works in
+            // pages: it rounds a 4 KiB length up to the page and zeroes
+            // the live neighbors sharing it. Callers pass whole pages
+            // (`ClassPool::page_run`); anything else is declined here
+            // rather than trusted.
+            let page = os_page_size();
             if page == 0 || !(ptr as usize).is_multiple_of(page) || !len.is_multiple_of(page) {
                 return false;
             }
@@ -383,6 +404,10 @@ struct ClassPool {
     in_use: usize,
     /// Commit new regions whole (`BufferPool::set_commit_regions`).
     commit_regions: bool,
+    /// The OS page size (`os_page_size`), which decides how many slots
+    /// share a page (`page_run`). A field so tests can give a 4 KiB-page
+    /// machine the geometry of a 16 or 64 KiB-page one.
+    page_size: usize,
 }
 
 impl ClassPool {
@@ -398,6 +423,7 @@ impl ClassPool {
             stale_rejections: 0,
             in_use: 0,
             commit_regions: false,
+            page_size: os_page_size(),
         }
     }
 
@@ -443,6 +469,81 @@ impl ClassPool {
         let region = &self.regions[index as usize / per];
         let offset = (index as usize % per) * self.class.size();
         unsafe { region.ptr.add(offset) }
+    }
+
+    /// The slots that share OS pages with slot `index`, as `(first,
+    /// count)`: the slot alone when it is whole pages, else every slot of
+    /// its page -- a page is paged out or in as one, so that is the unit.
+    /// None when the geometry fits neither (no page size, or one that is
+    /// not a multiple of the slot size or does not divide a region).
+    ///
+    /// A region starts on a page boundary (an anonymous mapping, or on
+    /// Windows a 64 KiB-aligned reservation), and the slots of one page
+    /// never straddle two regions (a page divides `REGION_SIZE`).
+    fn page_run(&self, index: u32) -> Option<(u32, usize)> {
+        let (size, page) = (self.class.size(), self.page_size);
+        if page == 0 {
+            return None;
+        }
+        if size >= page {
+            return size.is_multiple_of(page).then_some((index, 1));
+        }
+        if !page.is_multiple_of(size) || !REGION_SIZE.is_multiple_of(page) {
+            return None;
+        }
+        let k = page / size;
+        Some((index - index % k as u32, k))
+    }
+
+    /// Page out the free slot `index` (refcount zero, not yet back on the
+    /// freelist), together with the rest of its page when it shares one.
+    /// Returns whether `index` was paged out; the others of its page are
+    /// then marked and taken off the resident count here.
+    ///
+    /// A page is given back only when every other slot on it is free and
+    /// still resident. One in use holds live bytes there -- zeroing them
+    /// is the hazard `page_out` once had (A13) -- and that slot's own
+    /// release pages the lot out later. (A slot already paged out cannot
+    /// share a page with a resident one: a page goes out whole, and comes
+    /// back whole in `acquire`.) Without this, on 16 KiB pages every 4 KiB
+    /// slot stayed resident for good and RESIDENT_FREE_SLOTS bounded
+    /// nothing.
+    fn page_out_run(&mut self, index: u32) -> bool {
+        let Some((first, k)) = self.page_run(index) else { return false };
+        let run = first..first + k as u32;
+        let busy = |j: u32| self.refcounts[j as usize] != 0 || self.paged_out[j as usize];
+        if run.clone().any(|j| j != index && busy(j)) {
+            return false;
+        }
+        if !page_out(self.slot_ptr(first), k * self.class.size()) {
+            return false;
+        }
+        for j in run.filter(|&j| j != index) {
+            // Free and resident (checked above): it leaves the warm count
+            // where it stands in the freelist.
+            self.paged_out[j as usize] = true;
+            self.resident_free -= 1;
+        }
+        true
+    }
+
+    /// Make the paged-out slot `index` usable again, and with it the rest
+    /// of its page: using any slot of a page faults the whole page back
+    /// in, so its free neighbors are resident from then on and counted so
+    /// (`bytes_held` stays an upper bound, and the warm budget sees them).
+    fn page_in_run(&mut self, index: u32) {
+        match self.page_run(index) {
+            Some((first, k)) if k > 1 => {
+                page_in(self.slot_ptr(first), k * self.class.size());
+                for j in (first..first + k as u32).filter(|&j| j != index) {
+                    if std::mem::take(&mut self.paged_out[j as usize]) {
+                        debug_assert_eq!(self.refcounts[j as usize], 0, "paged-out slot in use");
+                        self.resident_free += 1;
+                    }
+                }
+            }
+            _ => page_in(self.slot_ptr(index), self.class.size()),
+        }
     }
 }
 
@@ -494,7 +595,7 @@ impl BufferPool {
         let index = pool.freelist.pop_back().expect("freelist refilled by grow");
         debug_assert_eq!(pool.refcounts[index as usize], 0, "acquired slot has live refs");
         if std::mem::take(&mut pool.paged_out[index as usize]) {
-            page_in(pool.slot_ptr(index), class.size());
+            pool.page_in_run(index);
         } else {
             pool.resident_free -= 1;
         }
@@ -547,7 +648,7 @@ impl BufferPool {
         if PAGES_OUT
             && pool.resident_free >= RESIDENT_FREE_SLOTS
             && pool.pageable(id.index)
-            && page_out(pool.slot_ptr(id.index), size)
+            && pool.page_out_run(id.index)
         {
             pool.paged_out[id.index as usize] = true;
             pool.freelist.push_front(id.index);
@@ -850,6 +951,143 @@ mod tests {
         assert_eq!(p.in_use(), 0);
     }
 
+    /// A pool with the page geometry of a machine with `page`-byte pages.
+    /// Real pages here are 4 KiB, so what `page_out` is handed -- whole
+    /// runs of the simulated page -- is still whole real pages, and the
+    /// zeroing it causes is real (or Miri's, which zeroes the same way).
+    fn pool_with_page_size(page: usize) -> BufferPool {
+        let mut p = BufferPool::new();
+        for c in &mut p.classes {
+            c.page_size = page;
+        }
+        p
+    }
+
+    fn fill(p: &BufferPool, id: SlotId, byte: u8) {
+        unsafe { std::ptr::write_bytes(p.slot_ptr(id), byte, id.class.size()) };
+    }
+
+    fn all(p: &BufferPool, id: SlotId, byte: u8) -> bool {
+        unsafe { std::slice::from_raw_parts(p.slot_ptr(id), id.class.size()) }.iter().all(|&b| b == byte)
+    }
+
+    /// A cheap [`fill`] for many slots: a slot's first and last byte.
+    /// Paging out zeroes whole pages, so a zeroed live slot loses both.
+    fn stamp(p: &BufferPool, id: SlotId, byte: u8) {
+        let ptr = p.slot_ptr(id);
+        unsafe {
+            *ptr = byte;
+            *ptr.add(id.class.size() - 1) = byte;
+        }
+    }
+
+    fn stamped(p: &BufferPool, id: SlotId, byte: u8) -> bool {
+        let ptr = p.slot_ptr(id);
+        unsafe { *ptr == byte && *ptr.add(id.class.size() - 1) == byte }
+    }
+
+    /// Slots that share an OS page are paged out together, once all of
+    /// them are free -- never while one of them holds live bytes (A13) --
+    /// and paged back in together.
+    fn slots_sharing_a_page_page_out_together(page: usize, class: SizeClass) {
+        let size = class.size();
+        let k = page / size;
+        assert!(k > 1);
+        let mut p = pool_with_page_size(page);
+        // Two pages' worth of live slots, behind a full warm set.
+        let n = RESIDENT_FREE_SLOTS + 2 * k;
+        let ids: Vec<SlotId> = (0..n).map(|_| p.acquire(class)).collect();
+        assert!(ids.iter().enumerate().all(|(i, id)| id.index as usize == i));
+        assert_eq!(p.class(class).resident_free, 0);
+        for &id in &ids[2 * k..] {
+            assert!(p.release(id));
+        }
+        assert_eq!(p.class(class).resident_free, RESIDENT_FREE_SLOTS);
+        for &id in &ids[..2 * k] {
+            fill(&p, id, 0xAB);
+        }
+        let held = p.bytes_held();
+
+        // Past the budget, but a neighbor on the page is live: nothing
+        // goes out, and the live slot's bytes are untouched.
+        for &id in &ids[..k - 1] {
+            assert!(p.release(id));
+            assert!(all(&p, ids[k - 1], 0xAB), "a live neighbor was zeroed");
+        }
+        assert!((0..k).all(|i| !p.class(class).paged_out[i]));
+        assert_eq!(p.bytes_held(), held);
+        assert_free_accounting(&p, class);
+
+        // The page's last slot freed: the whole page goes, and only it.
+        assert!(p.release(ids[k - 1]));
+        if PAGES_OUT {
+            assert!((0..k).all(|i| p.class(class).paged_out[i]));
+            assert_eq!(p.bytes_held(), held - page);
+            assert_eq!(p.class(class).resident_free, RESIDENT_FREE_SLOTS + k - 1 - (k - 1));
+        }
+        assert_free_accounting(&p, class);
+        for &id in &ids[k..2 * k] {
+            assert!(all(&p, id, 0xAB), "the next page was touched");
+        }
+
+        // Handed out again, one slot brings its page back: it reads as
+        // fresh memory, and its free neighbors count as resident again.
+        let again = p.acquire(class);
+        assert!((again.index as usize) < k, "the most recently freed slot comes first");
+        if PAGES_OUT {
+            assert!(all(&p, again, 0), "a paged-out slot reads as zero");
+            assert!((0..k).all(|i| !p.class(class).paged_out[i]));
+            assert_eq!(p.bytes_held(), held);
+        }
+        assert_free_accounting(&p, class);
+        fill(&p, again, 0xCD);
+
+        for id in ids[k..2 * k].iter().copied().chain([again]) {
+            assert!(p.release(id));
+        }
+        assert_free_accounting(&p, class);
+        assert_eq!(p.in_use(), 0);
+        // Everything free, the warm set full: only it is resident.
+        if PAGES_OUT {
+            assert!(p.class(class).resident_free <= RESIDENT_FREE_SLOTS + k);
+        }
+    }
+
+    #[test]
+    fn four_kib_slots_on_sixteen_kib_pages_page_out_together() {
+        slots_sharing_a_page_page_out_together(16 * 1024, SizeClass::S4K);
+    }
+
+    #[test]
+    fn four_kib_slots_on_sixty_four_kib_pages_page_out_together() {
+        slots_sharing_a_page_page_out_together(64 * 1024, SizeClass::S4K);
+    }
+
+    #[test]
+    fn sixteen_kib_slots_on_sixty_four_kib_pages_page_out_together() {
+        slots_sharing_a_page_page_out_together(64 * 1024, SizeClass::S16K);
+    }
+
+    /// A slot of whole pages still goes alone; a geometry that fits
+    /// neither way (a page bigger than a region) pages nothing out.
+    #[test]
+    fn page_runs_follow_the_page_size() {
+        let p = pool_with_page_size(64 * 1024);
+        assert_eq!(p.class(SizeClass::S64K).page_run(5), Some((5, 1)));
+        assert_eq!(p.class(SizeClass::S16K).page_run(5), Some((4, 4)));
+        assert_eq!(p.class(SizeClass::S4K).page_run(17), Some((16, 16)));
+        let p = pool_with_page_size(4096);
+        assert_eq!(p.class(SizeClass::S4K).page_run(17), Some((17, 1)));
+        let mut p = pool_with_page_size(4 * REGION_SIZE);
+        assert_eq!(p.class(SizeClass::S4K).page_run(17), None);
+        let ids: Vec<SlotId> = (0..RESIDENT_FREE_SLOTS + 4).map(|_| p.acquire(SizeClass::S4K)).collect();
+        for id in ids {
+            p.release(id);
+        }
+        assert!(p.class(SizeClass::S4K).paged_out.iter().take(RESIDENT_FREE_SLOTS + 4).all(|&o| !o));
+        assert_free_accounting(&p, SizeClass::S4K);
+    }
+
     #[test]
     fn slot_survives_while_referenced() {
         let mut p = BufferPool::new();
@@ -936,6 +1174,53 @@ mod tests {
     }
 
     proptest! {
+        /// On a machine whose pages hold several slots, any sequence of
+        /// acquires and releases keeps every live slot's bytes, the free
+        /// accounting exact, and each page paged out whole or not at all.
+        #[test]
+        fn shared_pages_never_lose_live_bytes(
+            page_shift in 0u32..3,
+            ops in proptest::collection::vec((0u8..100, 0usize..1024), 0..1500)
+        ) {
+            let page = 4096usize << (2 * page_shift); // 4, 16 or 64 KiB
+            let class = SizeClass::S4K;
+            let k = page / class.size();
+            let mut p = pool_with_page_size(page);
+            let mut live: Vec<(SlotId, u8)> = Vec::new();
+            let mut tag = 0u8;
+            // Waves: mostly acquires, then mostly releases, so the free
+            // slots outgrow the warm set and pages start going out.
+            for (i, (roll, pick)) in ops.into_iter().enumerate() {
+                let acquire = roll < if i % 750 < 400 { 85 } else { 15 };
+                if acquire || live.is_empty() {
+                    let id = p.acquire(class);
+                    tag = tag.wrapping_add(1).max(1);
+                    stamp(&p, id, tag);
+                    live.push((id, tag));
+                } else {
+                    let (id, t) = live.swap_remove(pick % live.len());
+                    prop_assert!(live.iter().all(|&(l, _)| l.index != id.index));
+                    prop_assert!(stamped(&p, id, t), "a live slot lost its bytes");
+                    prop_assert!(p.release(id));
+                }
+                // The whole-pool scans every op natively; under Miri, whose
+                // interpreter they would keep busy for most of an hour,
+                // every 64th (the per-slot checks above still run on each).
+                if cfg!(miri) && i % 64 != 0 {
+                    continue;
+                }
+                assert_free_accounting(&p, class);
+                let c = p.class(class);
+                for run in c.paged_out.chunks(k) {
+                    prop_assert!(run.iter().all(|&o| o) || run.iter().all(|&o| !o), "a page half out");
+                }
+            }
+            assert_free_accounting(&p, class);
+            for (id, t) in live {
+                prop_assert!(stamped(&p, id, t), "a live slot lost its bytes");
+            }
+        }
+
         #[test]
         fn slot_lifecycle_holds(ops in proptest::collection::vec(op_strategy(), 0..200)) {
             let mut p = BufferPool::new();

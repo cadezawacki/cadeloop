@@ -709,10 +709,11 @@ fn do_read_buffered(slf: Proto<'_, '_>) -> PyResult<()> {
     // BufferedProtocol that hands out a bytearray -- which the protocol
     // allows -- gets stale bytes in place of its data over TLS on CPython
     // 3.11-3.13. A view's slice is the buffer itself.
-    let buf = PyMemoryView::from(&buf)?;
+    let view = PyMemoryView::from(&buf)?;
+    drop(buf);
     let read = this.ssl_read.bind(py);
     let mut step = || -> PyResult<()> {
-        count = read.call1((wants, &buf))?.extract()?;
+        count = read.call1((wants, &view))?.extract()?;
         if count > 0 {
             offset = count;
             loop {
@@ -724,7 +725,7 @@ fn do_read_buffered(slf: Proto<'_, '_>) -> PyResult<()> {
                         .call_method1(intern!(py, "call_soon"), (slf.getattr(intern!(py, "_do_read"))?,))?;
                     break;
                 }
-                let rest = buf.get_item(PySlice::new(py, offset as isize, isize::MAX, 1))?;
+                let rest = view.get_item(PySlice::new(py, offset as isize, isize::MAX, 1))?;
                 count = read.call1((wants - offset, rest))?.extract()?;
                 if count > 0 {
                     offset += count;
@@ -735,11 +736,24 @@ fn do_read_buffered(slf: Proto<'_, '_>) -> PyResult<()> {
         }
         Ok(())
     };
-    match step() {
+    let stepped = step();
+    // Let go of the application's buffer before anything else of the
+    // application's runs: `buffer_updated` below, or on an error the
+    // fatal-error path's `connection_lost`. A live view is an export of
+    // it, and a protocol that trims or resizes its bytearray there -- as
+    // asyncio's sslproto lets it -- got "BufferError: Existing exports"
+    // and a force-closed connection. `release()` rather than relying on
+    // the drop: it ends the export even if something kept the view. (The
+    // slices taken above were dropped with each turn of the loop, and the
+    // export a read takes through one ends with that read.)
+    let released = view.call_method0(intern!(py, "release"));
+    drop(view);
+    match stepped {
         Ok(()) => {}
         Err(e) if is_again(py, &e)? => {}
         Err(e) => return Err(e),
     }
+    released?;
     if offset > 0 {
         buffer_updated.bind(py).call1((offset,))?;
     }

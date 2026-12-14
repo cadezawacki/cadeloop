@@ -977,12 +977,14 @@ def test_slow_callback_duration_is_a_real_knob(caplog):
     # Reported through the logger, which is where _on_slow_callback sends
     # it -- not the exception handler.
     assert any("took" in r.getMessage() for r in caplog.records), caplog.text
-    with pytest.raises(ValueError):
-        lp2 = cadeloop.new_event_loop()
-        try:
-            lp2.slow_callback_duration = 0
-        finally:
-            lp2.close()
+    # 0 is a threshold like any other, as in asyncio (report everything);
+    # test_v119_core covers the values around it.
+    lp2 = cadeloop.new_event_loop()
+    try:
+        lp2.slow_callback_duration = 0
+        assert lp2.slow_callback_duration == 0
+    finally:
+        lp2.close()
 
 
 def test_run_until_complete_rejects_before_scheduling_the_coroutine():

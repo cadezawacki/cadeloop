@@ -159,7 +159,10 @@ struct Refs {
     /// The scratch context a snapshot handle's callback ran in, kept only
     /// when the callback raised: `get_context()` then answers with it, so
     /// the exception handler sees what the callback had set before it
-    /// failed (3.12 runs the handler in the handle's context).
+    /// failed (3.12 runs the handler in the handle's context). Held from
+    /// the dispatch to the release that follows the report -- even when
+    /// the callback had already released the handle by cancelling it, so
+    /// `release` drops this before anything else, released or not.
     #[cfg(Py_3_12)]
     ran_in: Option<Py<PyAny>>,
 }
@@ -198,16 +201,20 @@ impl Refs {
         })
     }
 
-    /// The arguments as asyncio's `Handle._args` tuple (None once released).
-    fn args_tuple(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        if self.context.is_none() {
-            return Ok(None);
-        }
-        if self.is_many(py) {
-            return Ok(self.a0.as_ref().map(|t| t.clone_ref(py)));
-        }
-        let items: Vec<&Py<PyAny>> = [&self.a0, &self.a1].into_iter().flatten().collect();
-        Ok(Some(PyTuple::new(py, items)?.into_any().unbind()))
+    /// New references to the arguments, for [`ArgParts::into_tuple`] to
+    /// build asyncio's `Handle._args` from once the cell is left (None once
+    /// released). Only `clone_ref`s here: building the tuple allocates a
+    /// GC-tracked object, and on 3.11 that allocation can run a collection
+    /// -- and with it a `__del__` that cancels this very handle, releasing
+    /// `a0`/`a1` while they are borrowed and re-entering the cell.
+    fn arg_parts(&self, py: Python<'_>) -> Option<ArgParts> {
+        self.context.as_ref()?;
+        let own = |o: &Option<Py<PyAny>>| o.as_ref().map(|o| o.clone_ref(py));
+        Some(if self.is_many(py) {
+            ArgParts::Tuple(own(&self.a0))
+        } else {
+            ArgParts::Inline(own(&self.a0), own(&self.a1))
+        })
     }
 
     #[inline]
@@ -215,6 +222,27 @@ impl Refs {
         match (&self.a1, MANY_MARKER.get(py)) {
             (Some(a1), Some(m)) => a1.as_ptr() == m.as_ptr(),
             _ => false,
+        }
+    }
+}
+
+/// A handle's arguments taken out of its cell by [`Refs::arg_parts`].
+enum ArgParts {
+    /// `a0` is already the argument tuple.
+    Tuple(Option<Py<PyAny>>),
+    /// Zero, one or two inline arguments.
+    Inline(Option<Py<PyAny>>, Option<Py<PyAny>>),
+}
+
+impl ArgParts {
+    /// asyncio's `Handle._args`. Outside the cell: this allocates.
+    fn into_tuple(self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        match self {
+            ArgParts::Tuple(t) => Ok(t),
+            ArgParts::Inline(a0, a1) => {
+                let items: Vec<Py<PyAny>> = [a0, a1].into_iter().flatten().collect();
+                Ok(Some(PyTuple::new(py, items)?.into_any().unbind()))
+            }
         }
     }
 }
@@ -310,7 +338,7 @@ impl Handle {
         // In debug mode the callback's formatted source survives the
         // release (asyncio's debug cancel() saves `_repr` the same way).
         // Formatting is Python code, so it runs before the cell is entered.
-        let repr = if self.debug {
+        let mut repr = if self.debug {
             match self.callback_and_args(py) {
                 Ok(Some((cb, args))) => {
                     let text = format_callback_source(py, cb.bind(py), args.bind(py), true)
@@ -323,15 +351,24 @@ impl Handle {
             None
         };
         let taken = self.refs.with(py, |r| {
-            r.context.as_ref()?; // released already
-            let cb = std::mem::replace(&mut r.callback, repr);
+            // Before the released-already check: a callback that cancelled
+            // its own handle and then raised leaves its scratch context
+            // here AFTER that cancel released everything else, and this
+            // (the release after its dispatch) is the only one left to
+            // drop it. Kept, it was never freed -- nor whatever it held:
+            // handles are not GC-tracked, so object -> handle -> context ->
+            // variable -> object is a cycle no collection can see.
             #[cfg(Py_3_12)]
             let ran_in = r.ran_in.take();
             #[cfg(not(Py_3_12))]
             let ran_in: Option<Py<PyAny>> = None;
-            Some((cb, r.context.take(), r.a0.take(), r.a1.take(), ran_in))
+            if r.context.is_none() {
+                return (ran_in, None); // released already
+            }
+            let cb = std::mem::replace(&mut r.callback, repr.take());
+            (ran_in, Some((cb, r.context.take(), r.a0.take(), r.a1.take())))
         });
-        drop(taken);
+        drop((taken, repr));
     }
 
     /// Report what this handle references to the cycle collector, on
@@ -362,13 +399,12 @@ impl Handle {
 
     /// `(callback, args tuple)` while the handle still holds them.
     fn callback_and_args(&self, py: Python<'_>) -> PyResult<Option<(Py<PyAny>, Py<PyAny>)>> {
-        let (cb, args) = self.refs.with(py, |r| {
-            if r.context.is_none() {
-                return Ok::<_, PyErr>((None, None));
-            }
-            Ok((r.callback.as_ref().map(|c| c.clone_ref(py)), r.args_tuple(py)?))
-        })?;
-        Ok(cb.zip(args))
+        let parts = self.refs.with(py, |r| {
+            let args = r.arg_parts(py)?;
+            Some((r.callback.as_ref().map(|c| c.clone_ref(py))?, args))
+        });
+        let Some((cb, args)) = parts else { return Ok(None) };
+        Ok(args.into_tuple(py)?.map(|args| (cb, args)))
     }
 
     /// asyncio's `Handle._repr_info()`, joined: `Handle`/`TimerHandle`,
@@ -476,7 +512,11 @@ impl Handle {
         let (ran_in, context) = self.refs.with(py, |r| {
             (r.ran_in.as_ref().map(|c| c.clone_ref(py)), r.context.as_ref().map(|c| c.clone_ref(py)))
         });
-        if ran_in.is_some() && context.is_some() {
+        // Also once released: a callback that cancelled its own handle
+        // before raising still gets its report run in the context it ran
+        // in, as asyncio's (whose cancel() keeps `_context`) does. The
+        // release after the report drops it.
+        if ran_in.is_some() {
             return Ok(ran_in);
         }
         match context {
@@ -500,7 +540,10 @@ impl Handle {
 
     #[getter]
     fn _args(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        self.refs.with(py, |r| r.args_tuple(py))
+        match self.refs.with(py, |r| r.arg_parts(py)) {
+            Some(parts) => parts.into_tuple(py),
+            None => Ok(None),
+        }
     }
 
     #[getter]
@@ -781,10 +824,18 @@ pub fn run_handle(py: Python<'_>, handle: &Handle, scratch: &mut Scratch) -> PyR
             // A failed callback's scratch context goes to the handle
             // instead of back to the pool (see `Refs::ran_in`): the report
             // that follows runs the exception handler in it.
+            //
+            // Kept even when the callback cancelled its own handle first
+            // (released it): asyncio reports that failure in the context
+            // the callback ran in too. `release`, which the loop runs after
+            // the report whatever the handle's state, drops it; whatever
+            // it replaces (nothing, in practice) is dropped outside the
+            // cell, since freeing a context can run code.
             #[cfg(Py_3_12)]
             if res.is_err() {
                 let kept = Bound::from_owned_ptr(py, ctx).unbind();
-                handle.refs.with(py, |r| r.ran_in = Some(kept));
+                let old = handle.refs.with(py, |r| r.ran_in.replace(kept));
+                drop(old);
             } else {
                 scratch.give_back(py, ctx);
             }

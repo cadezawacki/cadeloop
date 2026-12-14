@@ -751,7 +751,11 @@ impl CoreLoop {
             }
             if let Some(started) = started {
                 let elapsed = started.elapsed();
-                if elapsed.as_nanos() as u64 > self.slow_callback_ns.load(Ordering::Relaxed) {
+                // `>=`, as asyncio compares: a threshold of 0 reports
+                // every callback. (u64::MAX, for NaN or infinity, is
+                // never reached.)
+                let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX - 1);
+                if ns >= self.slow_callback_ns.load(Ordering::Relaxed) {
                     if let Some(hook) = self.slow_callback_hook.get() {
                         if let Err(e) = hook.call1(py, (&token.0, elapsed.as_secs_f64())) {
                             e.write_unraisable(py, Some(token.0.bind(py).as_any()));
@@ -2425,12 +2429,23 @@ impl CoreLoop {
     }
 
     /// Seconds, matching asyncio's `loop.slow_callback_duration`.
-    fn set_slow_callback_duration(&self, seconds: f64) -> PyResult<()> {
-        if !seconds.is_finite() || seconds <= 0.0 {
-            return Err(PyValueError::new_err("slow_callback_duration must be a positive number"));
-        }
-        self.slow_callback_ns.store((seconds * 1e9) as u64, Ordering::Relaxed);
-        Ok(())
+    ///
+    /// asyncio keeps it as a plain attribute and reports a callback when
+    /// `dt >= slow_callback_duration`, so any real number is taken: 0 (or
+    /// less) reports every callback -- what tests and tracing set it to --
+    /// and NaN or infinity reports none, as those comparisons come out
+    /// there. Anything that is not a real number is refused here, with
+    /// the TypeError the extraction raises: asyncio takes it too, but then
+    /// fails the same comparison in the first callback of a debug-mode
+    /// run, inside `run_forever`.
+    fn set_slow_callback_duration(&self, seconds: f64) {
+        let ns = if seconds.is_nan() {
+            u64::MAX
+        } else {
+            // Saturating: +inf and anything past u64 nanoseconds is never.
+            (seconds.max(0.0) * 1e9) as u64
+        };
+        self.slow_callback_ns.store(ns, Ordering::Relaxed);
     }
 
     fn set_slow_callback_hook(&self, hook: Bound<'_, PyAny>) {
