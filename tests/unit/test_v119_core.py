@@ -212,7 +212,10 @@ def test_buffered_protocol_may_resize_its_buffer_in_buffer_updated_over_tls(tls_
             srv.close()
             await srv.wait_closed()
 
-    loop = cadeloop.new_event_loop()
+    # native_tls=True whatever CADELOOP_NATIVE_TLS says: with sslproto the
+    # bytes are wrong for the reason above, and this is the native path's
+    # test.
+    loop = cadeloop.Loop(native_tls=True)
     try:
         loop.run_until_complete(main())
     finally:
