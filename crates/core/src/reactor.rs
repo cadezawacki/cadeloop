@@ -331,6 +331,10 @@ impl<T: TimerPayload> Reactor<T> {
             self.expired.push_back(token);
             self.stats.timers_fired += 1;
         }
+        // Firing can empty a heap that a burst grew without compaction
+        // ever running (only cancellations trigger it): give the burst's
+        // capacity back here too. A compare unless one just drained.
+        self.timers.release_excess_capacity();
     }
 
     /// Append this tick's expired timers to `out` -- the dispatch batch,
@@ -349,6 +353,11 @@ impl<T: TimerPayload> Reactor<T> {
         let n = self.expired.len();
         if n > 0 {
             out.extend(self.expired.drain(..));
+            // A burst of timers firing together grew this as large as the
+            // burst; empty now, it keeps only an everyday capacity.
+            if let Some(keep) = crate::timer::excess_capacity_target(0, self.expired.capacity()) {
+                self.expired.shrink_to(keep);
+            }
         }
         n
     }
@@ -654,6 +663,27 @@ mod tests {
         assert_eq!(timers, 1);
         assert_eq!(batch.into_iter().map(|t| t.value).collect::<Vec<_>>(), vec![1, 2, 3]);
         assert_eq!(r.ready_len(), 0);
+    }
+
+    /// A burst of timers firing together leaves neither the heap nor the
+    /// queue of expired timers at the burst's size.
+    #[cfg_attr(miri, ignore = "safe code only, and a burst this size takes Miri minutes")]
+    #[test]
+    fn a_fired_burst_gives_its_capacity_back() {
+        let mut r = reactor();
+        let now = r.now_fresh();
+        for i in 0..20_000 {
+            r.schedule_timer(now, tok(i));
+        }
+        r.prepare_tick();
+        assert!(r.expired.capacity() >= 20_000);
+        assert!(r.timers.is_empty());
+        assert!(r.timers.capacity_for_test() <= 4 * crate::timer::RETAINED_CAPACITY, "heap kept its burst");
+        let mut batch = VecDeque::new();
+        r.take_batch(&mut batch);
+        assert_eq!(r.take_expired(&mut batch), 20_000);
+        assert!(r.expired.capacity() <= 4 * crate::timer::RETAINED_CAPACITY, "expired queue kept its burst");
+        assert_eq!(batch.len(), 20_000);
     }
 
     #[test]

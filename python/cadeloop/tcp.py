@@ -172,15 +172,29 @@ def _check_ssl_socket(sock):
 def _port_unreachable(sock, exc):
     """Whether `exc`, raised by a receive on `sock`, is Windows reporting
     the ICMP "port unreachable" that an earlier datagram from the socket
-    drew. A plain receive gets that report as WSAECONNRESET. asyncio's
-    proactor gets it as ERROR_PORT_UNREACHABLE on the receive it posted
-    and returns an empty datagram from no address in its place; the
-    socket keeps working."""
+    drew. A plain receive gets that report as WSAECONNRESET; the socket
+    keeps working (`_port_unreachable_error` says what it stands for)."""
     return (
         sys.platform == "win32"
         and isinstance(exc, ConnectionResetError)
         and sock.type == socket.SOCK_DGRAM
     )
+
+
+def _port_unreachable_error(sock):
+    """What a sock_recvfrom() that got a port-unreachable report on Windows
+    raises: ConnectionRefusedError for a connected socket, as Linux raises
+    there, and nothing (None) for an unconnected one. That one gets what
+    asyncio's proactor returns, an empty datagram from no address:
+    CPython's own test_datagram_send_to_non_listening_address_recvfrom
+    waits for exactly that, so waiting on for a real datagram, as Linux
+    does (it reports no ICMP error to an unconnected socket), hangs code
+    written for asyncio on Windows."""
+    try:
+        sock.getpeername()
+    except OSError:
+        return None
+    return ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")
 
 
 # socket()-creation failures that CPython's create_server treats as
@@ -659,6 +673,13 @@ class TcpSurface:
                 raise
             # base_events' wording, so the address that refused is named.
             raise OSError(exc.errno, f"Connect call failed {address}") from None
+        finally:
+            # `fut` holds the failure, whose traceback holds this frame,
+            # which holds `fut`: a reference cycle per refused connect,
+            # left to the collector. (The OSError raised above carries
+            # this frame as well; with `fut` cleared it no longer reaches
+            # back to it.)
+            fut = None
 
     async def _wrap_outgoing(
         self,
@@ -1388,10 +1409,11 @@ class TcpSurface:
                 return
             if e == 0:
                 if sys.platform == "win32":
-                    # IOCP writable watches are zero-byte-send probes, which
-                    # can fire while the connect is still in flight (SO_ERROR
-                    # is 0 until the handshake resolves). Only resolve once
-                    # actually connected; the level-triggered watch re-fires.
+                    # IOCP writable watches are AFD polls (R-057). SO_ERROR
+                    # reads 0 until the handshake resolves, so a watch that
+                    # reports before then must not read as connected: only
+                    # resolve once getpeername() says so; the
+                    # level-triggered watch re-fires.
                     try:
                         sock.getpeername()
                     except OSError:
@@ -1405,6 +1427,11 @@ class TcpSurface:
             await fut
         finally:
             self._watch_done(handle, self._core.remove_writer, fd)
+            # As asyncio's sock_connect does: a failed connect's exception
+            # is in `fut`, its traceback holds this frame, and the frame
+            # holds `fut` (here, through on_writable's cell as well) -- a
+            # reference cycle per refused connect, left to the collector.
+            fut = None
 
     async def sock_accept(self, sock):
         self._check_sock(sock)
@@ -1453,6 +1480,9 @@ class TcpSurface:
         except ConnectionResetError as exc:
             if not _port_unreachable(sock, exc):
                 raise
+            refused = _port_unreachable_error(sock)
+            if refused is not None:
+                raise refused from None
             return b"", None
         fut = self.create_future()
         fd = sock.fileno()
@@ -1467,10 +1497,12 @@ class TcpSurface:
             except (SystemExit, KeyboardInterrupt):
                 raise
             except BaseException as exc:
-                if _port_unreachable(sock, exc):
-                    fut.set_result((b"", None))
-                else:
+                if not _port_unreachable(sock, exc):
                     fut.set_exception(exc)
+                elif (refused := _port_unreachable_error(sock)) is not None:
+                    fut.set_exception(refused)
+                else:
+                    fut.set_result((b"", None))
             else:
                 fut.set_result(result)
 
@@ -1491,6 +1523,9 @@ class TcpSurface:
         except ConnectionResetError as exc:
             if not _port_unreachable(sock, exc):
                 raise
+            refused = _port_unreachable_error(sock)
+            if refused is not None:
+                raise refused from None
             return 0, None
         fut = self.create_future()
         fd = sock.fileno()
@@ -1505,10 +1540,12 @@ class TcpSurface:
             except (SystemExit, KeyboardInterrupt):
                 raise
             except BaseException as exc:
-                if _port_unreachable(sock, exc):
-                    fut.set_result((0, None))
-                else:
+                if not _port_unreachable(sock, exc):
                     fut.set_exception(exc)
+                elif (refused := _port_unreachable_error(sock)) is not None:
+                    fut.set_exception(refused)
+                else:
+                    fut.set_result((0, None))
             else:
                 fut.set_result(result)
 
@@ -1715,6 +1752,7 @@ class _DatagramTransport(asyncio.DatagramTransport, asyncio.Transport):
         self._remote_addr = remote_addr
         self._did = None
         self._closing = False
+        self._paused = False
         self._extra = {}
 
     def _open(self):
@@ -1817,6 +1855,30 @@ class _DatagramTransport(asyncio.DatagramTransport, asyncio.Transport):
 
     def is_closing(self):
         return self._closing
+
+    # asyncio's selector datagram transport reads through its socket
+    # watcher, which these three remove and re-add; the inherited
+    # ReadTransport stubs raised NotImplementedError instead. Paused, the
+    # endpoint posts no receive, and a datagram its receive in flight
+    # still brings is held for resume_reading() rather than delivered.
+    def is_reading(self):
+        return not self._closing and not self._paused
+
+    def pause_reading(self):
+        if not self.is_reading():
+            return
+        self._paused = True
+        self._loop._core.udp_set_reading(self._did, False)
+        if self._loop.get_debug():
+            logger.debug("%r pauses reading", self)
+
+    def resume_reading(self):
+        if self._closing or not self._paused:
+            return
+        self._paused = False
+        self._loop._core.udp_set_reading(self._did, True)
+        if self._loop.get_debug():
+            logger.debug("%r resumes reading", self)
 
     def get_extra_info(self, name, default=None):
         return self._extra.get(name, default)

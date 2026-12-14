@@ -316,6 +316,30 @@ impl CoreLoop {
         net::schedule_pending_lost(py, self)
     }
 
+    /// `udp_set_reading`, carried out on this thread.
+    pub(crate) fn udp_set_reading_here(&self, py: Python<'_>, did: u64, reading: bool) -> PyResult<()> {
+        self.with_net(|net, reactor| net::udp_set_reading(net, reactor.backend_mut(), did, reading))?;
+        self.drain_graveyards(py)
+    }
+
+    /// `slow_callback_duration` in nanoseconds while the loop is in debug
+    /// mode, None otherwise: the transport events' dispatch times each
+    /// protocol callback against it (`net::dispatch_events`), as
+    /// `run_handles` times the ready callbacks.
+    pub(crate) fn slow_event_threshold_ns(&self) -> Option<u64> {
+        self.debug.load(Ordering::Relaxed).then(|| self.slow_callback_ns.load(Ordering::Relaxed))
+    }
+
+    /// Report a transport event's protocol callback that ran for `seconds`
+    /// (described by `what`) through the facade's slow-callback hook.
+    pub(crate) fn report_slow_event(&self, py: Python<'_>, what: &Bound<'_, PyAny>, seconds: f64) {
+        if let Some(hook) = self.slow_callback_hook.get() {
+            if let Err(e) = hook.call1(py, (what, seconds)) {
+                e.write_unraisable(py, Some(what));
+            }
+        }
+    }
+
     /// [`CoreLoop::with_net`] for read-only accessors that have an answer
     /// of their own when the state is out of reach -- another thread while
     /// the loop is parked in its poll, or a re-entered borrow
@@ -727,7 +751,11 @@ impl CoreLoop {
             }
             if let Some(started) = started {
                 let elapsed = started.elapsed();
-                if elapsed.as_nanos() as u64 > self.slow_callback_ns.load(Ordering::Relaxed) {
+                // `>=`, as asyncio compares: a threshold of 0 reports
+                // every callback. (u64::MAX, for NaN or infinity, is
+                // never reached.)
+                let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX - 1);
+                if ns >= self.slow_callback_ns.load(Ordering::Relaxed) {
                     if let Some(hook) = self.slow_callback_hook.get() {
                         if let Err(e) = hook.call1(py, (&token.0, elapsed.as_secs_f64())) {
                             e.write_unraisable(py, Some(token.0.bind(py).as_any()));
@@ -844,6 +872,15 @@ fn start_watch(
 /// as asyncio's loops raise for unsupported operations; a pipe already
 /// watched is RuntimeError, as asyncio's guard for a descriptor a
 /// transport drives is; the rest as `net::io_error`.
+/// A listener's timeout option in nanoseconds; zero or less disables it.
+fn secs_to_ns(s: f64) -> u64 {
+    if s > 0.0 {
+        (s * 1e9) as u64
+    } else {
+        0
+    }
+}
+
 fn watch_error(e: std::io::Error) -> PyErr {
     if e.raw_os_error().is_none() {
         match e.kind() {
@@ -1341,7 +1378,8 @@ impl CoreLoop {
                         reuse_port=false, accept_pool=64, eager=true, max_header_bytes=65536,
                         max_headers=100, max_url=8192, max_body=None,
                         request_line_timeout=5.0, keepalive_idle=75.0, tls=None,
-                        flowinfo=0, scope_id=0))]
+                        flowinfo=0, scope_id=0, ws_ping_interval=Some(20.0),
+                        ws_ping_timeout=Some(20.0)))]
     #[allow(clippy::too_many_arguments)]
     fn http_listen(
         &self,
@@ -1365,6 +1403,8 @@ impl CoreLoop {
         tls: Option<Bound<'_, PyAny>>,
         flowinfo: u32,
         scope_id: u32,
+        ws_ping_interval: Option<f64>,
+        ws_ping_timeout: Option<f64>,
     ) -> PyResult<(u64, Py<PyAny>, u64)> {
         self.check_closed()?;
         if !app.is_callable() {
@@ -1374,7 +1414,6 @@ impl CoreLoop {
             Some(s) if !s.is_none() => s.unbind(),
             _ => PyDict::new(py).into_any().unbind(),
         };
-        let secs_to_ns = |s: f64| if s > 0.0 { (s * 1e9) as u64 } else { 0 };
         let spec = ListenSpec {
             backlog,
             reuse_addr,
@@ -1394,6 +1433,8 @@ impl CoreLoop {
             tuning: net::HttpTuning {
                 head_timeout_ns: secs_to_ns(request_line_timeout),
                 idle_timeout_ns: secs_to_ns(keepalive_idle),
+                ws_ping_interval_ns: secs_to_ns(ws_ping_interval.unwrap_or(0.0)),
+                ws_ping_timeout_ns: secs_to_ns(ws_ping_timeout.unwrap_or(0.0)),
             },
             tls: tls.filter(|t| !t.is_none()).map(|t| t.unbind()),
         };
@@ -1406,7 +1447,8 @@ impl CoreLoop {
     /// a pre-bound socket exists. The engine owns the socket from here.
     #[pyo3(signature = (fd, app, pyloop, state=None, accept_pool=64, eager=true,
                         max_header_bytes=65536, max_headers=100, max_url=8192, max_body=None,
-                        request_line_timeout=5.0, keepalive_idle=75.0, tls=None))]
+                        request_line_timeout=5.0, keepalive_idle=75.0, tls=None,
+                        ws_ping_interval=Some(20.0), ws_ping_timeout=Some(20.0)))]
     #[allow(clippy::too_many_arguments)]
     fn http_listen_fd(
         &self,
@@ -1424,6 +1466,8 @@ impl CoreLoop {
         request_line_timeout: f64,
         keepalive_idle: f64,
         tls: Option<Bound<'_, PyAny>>,
+        ws_ping_interval: Option<f64>,
+        ws_ping_timeout: Option<f64>,
     ) -> PyResult<(u64, Py<PyAny>, u64)> {
         self.check_closed()?;
         if !app.is_callable() {
@@ -1433,7 +1477,6 @@ impl CoreLoop {
             Some(s) if !s.is_none() => s.unbind(),
             _ => PyDict::new(py).into_any().unbind(),
         };
-        let secs_to_ns = |s: f64| if s > 0.0 { (s * 1e9) as u64 } else { 0 };
         let kind = net::ListenerKind::Http {
             app: app.unbind(),
             pyloop: pyloop.unbind(),
@@ -1443,6 +1486,8 @@ impl CoreLoop {
             tuning: net::HttpTuning {
                 head_timeout_ns: secs_to_ns(request_line_timeout),
                 idle_timeout_ns: secs_to_ns(keepalive_idle),
+                ws_ping_interval_ns: secs_to_ns(ws_ping_interval.unwrap_or(0.0)),
+                ws_ping_timeout_ns: secs_to_ns(ws_ping_timeout.unwrap_or(0.0)),
             },
             tls: tls.filter(|t| !t.is_none()).map(|t| t.unbind()),
         };
@@ -1460,7 +1505,8 @@ impl CoreLoop {
     /// blocking `accept()` on a listener it never registers with an IOCP.
     #[pyo3(signature = (fd, app, pyloop, state=None, eager=true,
                         max_header_bytes=65536, max_headers=100, max_url=8192, max_body=None,
-                        request_line_timeout=5.0, keepalive_idle=75.0, tls=None))]
+                        request_line_timeout=5.0, keepalive_idle=75.0, tls=None,
+                        ws_ping_interval=Some(20.0), ws_ping_timeout=Some(20.0)))]
     #[allow(clippy::too_many_arguments)]
     fn http_adopt(
         slf: &Bound<'_, Self>,
@@ -1477,6 +1523,8 @@ impl CoreLoop {
         request_line_timeout: f64,
         keepalive_idle: f64,
         tls: Option<Bound<'_, PyAny>>,
+        ws_ping_interval: Option<f64>,
+        ws_ping_timeout: Option<f64>,
     ) -> PyResult<()> {
         slf.get().check_closed()?;
         if !app.is_callable() {
@@ -1486,7 +1534,6 @@ impl CoreLoop {
             Some(s) if !s.is_none() => s.unbind(),
             _ => PyDict::new(py).into_any().unbind(),
         };
-        let secs_to_ns = |s: f64| if s > 0.0 { (s * 1e9) as u64 } else { 0 };
         net::wire_http(
             py,
             slf,
@@ -1499,6 +1546,8 @@ impl CoreLoop {
             net::HttpTuning {
                 head_timeout_ns: secs_to_ns(request_line_timeout),
                 idle_timeout_ns: secs_to_ns(keepalive_idle),
+                ws_ping_interval_ns: secs_to_ns(ws_ping_interval.unwrap_or(0.0)),
+                ws_ping_timeout_ns: secs_to_ns(ws_ping_timeout.unwrap_or(0.0)),
             },
             tls.filter(|t| !t.is_none()).map(|t| t.unbind()),
         )
@@ -1555,6 +1604,17 @@ impl CoreLoop {
     /// Bytes queued behind a datagram endpoint's in-flight send (R-058).
     fn udp_queued_bytes(&self, did: u64) -> PyResult<usize> {
         self.with_net(|net, _| net::udp_queued_bytes(net, did))
+    }
+
+    /// `DatagramTransport.pause_reading()` (`reading=False`) and
+    /// `resume_reading()` (`reading=True`). Handed to the loop's thread
+    /// from another, as a close is (ADR-36).
+    fn udp_set_reading(slf: &Bound<'_, Self>, py: Python<'_>, did: u64, reading: bool) -> PyResult<()> {
+        let this = slf.get();
+        if this.belongs_on_loop_thread() {
+            return net::hand_over_dgram_set_reading(py, slf.as_unbound(), did, reading);
+        }
+        this.udp_set_reading_here(py, did, reading)
     }
 
     /// R-058 sendto. `addr` None = connected-mode send().
@@ -2369,12 +2429,23 @@ impl CoreLoop {
     }
 
     /// Seconds, matching asyncio's `loop.slow_callback_duration`.
-    fn set_slow_callback_duration(&self, seconds: f64) -> PyResult<()> {
-        if !seconds.is_finite() || seconds <= 0.0 {
-            return Err(PyValueError::new_err("slow_callback_duration must be a positive number"));
-        }
-        self.slow_callback_ns.store((seconds * 1e9) as u64, Ordering::Relaxed);
-        Ok(())
+    ///
+    /// asyncio keeps it as a plain attribute and reports a callback when
+    /// `dt >= slow_callback_duration`, so any real number is taken: 0 (or
+    /// less) reports every callback -- what tests and tracing set it to --
+    /// and NaN or infinity reports none, as those comparisons come out
+    /// there. Anything that is not a real number is refused here, with
+    /// the TypeError the extraction raises: asyncio takes it too, but then
+    /// fails the same comparison in the first callback of a debug-mode
+    /// run, inside `run_forever`.
+    fn set_slow_callback_duration(&self, seconds: f64) {
+        let ns = if seconds.is_nan() {
+            u64::MAX
+        } else {
+            // Saturating: +inf and anything past u64 nanoseconds is never.
+            (seconds.max(0.0) * 1e9) as u64
+        };
+        self.slow_callback_ns.store(ns, Ordering::Relaxed);
     }
 
     fn set_slow_callback_hook(&self, hook: Bound<'_, PyAny>) {

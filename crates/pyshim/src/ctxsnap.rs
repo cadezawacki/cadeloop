@@ -18,7 +18,7 @@
 //! callback therefore still runs in a context of its own, as asyncio's
 //! does; the queue just no longer holds an object per callback.
 //!
-//! Comparing maps by identity needs one field of CPython 3.11's private
+//! Comparing maps by identity needs one field of CPython's private
 //! `PyContext` struct. Its layout is checked through public APIs once, at
 //! import ([`layout_ok`]); if the check fails, only empty contexts are
 //! shared (detected with `len()`), which needs no private field at all.
@@ -36,7 +36,8 @@ use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 use pyo3::ffi;
 use pyo3::prelude::*;
 
-/// CPython 3.11's `struct _pycontextobject` (Include/internal/pycore_context.h).
+/// CPython's `struct _pycontextobject` (Include/internal/pycore_context.h),
+/// the same in 3.11, 3.12 and 3.13.
 #[repr(C)]
 struct RawContext {
     ob_base: ffi::PyObject,
@@ -46,9 +47,14 @@ struct RawContext {
     ctx_entered: c_int,
 }
 
-/// CPython 3.11's `struct _ts` (Include/cpython/pystate.h), through `id`.
-/// A header-exposed struct (Cython reads its fields directly), so fixed
-/// across 3.11.x; `c_ulong` is 32 bits on Windows, as there.
+/// CPython's `struct _ts` (Include/cpython/pystate.h), through `id`, as
+/// each supported minor version lays it out: the fields before `context`
+/// changed in both 3.12 and 3.13, which moved it (offset 224 on 3.11, 208
+/// on 3.12 and 3.13, on 64-bit). A header-exposed struct (Cython reads its
+/// fields directly), so fixed within a minor version; `c_ulong` is 32 bits
+/// on Windows, as there. A version this does not describe fails the
+/// import-time check ([`check_tstate`]) and takes the copying path.
+#[cfg(not(Py_3_12))]
 #[repr(C)]
 struct RawThreadState {
     prev: *mut c_void,
@@ -79,6 +85,89 @@ struct RawThreadState {
     trash_delete_later: *mut ffi::PyObject,
     on_delete: *mut c_void,
     on_delete_data: *mut c_void,
+    coroutine_origin_tracking_depth: c_int,
+    async_gen_firstiter: *mut ffi::PyObject,
+    async_gen_finalizer: *mut ffi::PyObject,
+    context: *mut ffi::PyObject,
+    context_ver: u64,
+    id: u64,
+}
+
+/// 3.12: `_status` (a 32-bit bitfield struct) in place of `_initialized`
+/// and `_static`; `py_recursion_*` and `c_recursion_remaining` in place of
+/// `recursion_*`; `what_event` for `tracing_what`; one `current_exception`
+/// for the three `curexc_*`; the trashcan state as `struct _py_trashcan`
+/// (same two fields).
+#[cfg(all(Py_3_12, not(Py_3_13)))]
+#[repr(C)]
+struct RawThreadState {
+    prev: *mut c_void,
+    next: *mut c_void,
+    interp: *mut ffi::PyInterpreterState,
+    _status: u32,
+    py_recursion_remaining: c_int,
+    py_recursion_limit: c_int,
+    c_recursion_remaining: c_int,
+    recursion_headroom: c_int,
+    tracing: c_int,
+    what_event: c_int,
+    cframe: *mut c_void,
+    c_profilefunc: *mut c_void,
+    c_tracefunc: *mut c_void,
+    c_profileobj: *mut ffi::PyObject,
+    c_traceobj: *mut ffi::PyObject,
+    current_exception: *mut ffi::PyObject,
+    exc_info: *mut c_void,
+    dict: *mut ffi::PyObject,
+    gilstate_counter: c_int,
+    async_exc: *mut ffi::PyObject,
+    thread_id: c_ulong,
+    native_thread_id: c_ulong,
+    trash_delete_nesting: c_int,
+    trash_delete_later: *mut ffi::PyObject,
+    on_delete: *mut c_void,
+    on_delete_data: *mut c_void,
+    coroutine_origin_tracking_depth: c_int,
+    async_gen_firstiter: *mut ffi::PyObject,
+    async_gen_finalizer: *mut ffi::PyObject,
+    context: *mut ffi::PyObject,
+    context_ver: u64,
+    id: u64,
+}
+
+/// 3.13: `eval_breaker` before `_status`; `_whence` and `state` after it;
+/// `current_frame` for `cframe`; `delete_later` and `critical_section` in
+/// place of the trashcan struct and the `on_delete` pair.
+#[cfg(Py_3_13)]
+#[repr(C)]
+struct RawThreadState {
+    prev: *mut c_void,
+    next: *mut c_void,
+    interp: *mut ffi::PyInterpreterState,
+    eval_breaker: usize,
+    _status: u32,
+    _whence: c_int,
+    state: c_int,
+    py_recursion_remaining: c_int,
+    py_recursion_limit: c_int,
+    c_recursion_remaining: c_int,
+    recursion_headroom: c_int,
+    tracing: c_int,
+    what_event: c_int,
+    current_frame: *mut c_void,
+    c_profilefunc: *mut c_void,
+    c_tracefunc: *mut c_void,
+    c_profileobj: *mut ffi::PyObject,
+    c_traceobj: *mut ffi::PyObject,
+    current_exception: *mut ffi::PyObject,
+    exc_info: *mut c_void,
+    dict: *mut ffi::PyObject,
+    gilstate_counter: c_int,
+    async_exc: *mut ffi::PyObject,
+    thread_id: c_ulong,
+    native_thread_id: c_ulong,
+    delete_later: *mut ffi::PyObject,
+    critical_section: usize,
     coroutine_origin_tracking_depth: c_int,
     async_gen_firstiter: *mut ffi::PyObject,
     async_gen_finalizer: *mut ffi::PyObject,
@@ -128,8 +217,13 @@ unsafe fn current_context() -> *mut ffi::PyObject {
 
 /// Check the layouts through public APIs and record the empty map. Called
 /// once from module init; anything unexpected disables the private-field
-/// paths for good.
-pub(crate) fn init(py: Python<'_>) -> PyResult<()> {
+/// paths for good. Which paths are in use is published on the module as
+/// `_CTXSNAP_PATHS`, `(context layout, thread-state layout)`: a layout
+/// that stops matching is otherwise invisible -- everything still works,
+/// only slower -- which is how 3.12 and 3.13 ran the copying path
+/// unnoticed while only 3.11's thread state was described here.
+pub(crate) fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = m.py();
     let ok = unsafe { check_layout(py) }.unwrap_or(false);
     // A failed probe may leave an exception set; the fallback needs none.
     unsafe { ffi::PyErr_Clear() };
@@ -138,6 +232,7 @@ pub(crate) fn init(py: Python<'_>) -> PyResult<()> {
     unsafe { ffi::PyErr_Clear() };
     TSTATE.store(if ts_ok { 1 } else { 2 }, Ordering::Relaxed);
     empty_snapshot(py)?;
+    m.add("_CTXSNAP_PATHS", (layout_ok(), tstate_ok()))?;
     Ok(())
 }
 

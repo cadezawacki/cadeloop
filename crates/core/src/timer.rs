@@ -52,6 +52,21 @@ impl<T> Entry<T> {
 
 const ARITY: usize = 4;
 
+/// The capacity [`TimerHeap::release_excess_capacity`] always leaves: a
+/// loop's everyday timers never reallocate.
+pub const RETAINED_CAPACITY: usize = 1024;
+
+/// The capacity to shrink a container of `len` items and `capacity` slots
+/// to, if any: twice its length (at least [`RETAINED_CAPACITY`]), once
+/// its capacity is more than four times that. See
+/// [`TimerHeap::release_excess_capacity`]; the reactor applies the same
+/// rule to its queue of expired timers, which a burst grows the same way.
+#[inline]
+pub fn excess_capacity_target(len: usize, capacity: usize) -> Option<usize> {
+    let keep = len.saturating_mul(2).max(RETAINED_CAPACITY);
+    (capacity / 4 > keep).then_some(keep)
+}
+
 pub struct TimerHeap<T> {
     entries: Vec<Entry<T>>,
     seq: u64,
@@ -210,6 +225,23 @@ impl<T: TimerPayload> TimerHeap<T> {
                 self.sift_down(i);
             }
         }
+        self.release_excess_capacity();
+    }
+
+    /// Give back the capacity a burst left behind, once the heap is far
+    /// smaller than it: a Vec never shrinks on its own, so a million timers
+    /// scheduled and cancelled (or fired) once kept their ~40 MB of entries
+    /// for the life of the loop. Leaves twice the current length (at least
+    /// [`RETAINED_CAPACITY`]), so a heap that refills to its usual size
+    /// does not reallocate, and acts only past four times that, so a heap
+    /// oscillating around one size never shrinks and regrows. A capacity
+    /// compare when there is nothing to do; the reactor calls it after
+    /// firing timers, which empties a heap without ever compacting it.
+    #[inline]
+    pub fn release_excess_capacity(&mut self) {
+        if let Some(keep) = excess_capacity_target(self.entries.len(), self.entries.capacity()) {
+            self.entries.shrink_to(keep);
+        }
     }
 
     fn pop_top(&mut self) -> Entry<T> {
@@ -263,6 +295,11 @@ impl<T: TimerPayload> TimerHeap<T> {
     #[cfg(test)]
     pub(crate) fn tombstones_for_test(&self) -> usize {
         self.tombstones
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity_for_test(&self) -> usize {
+        self.entries.capacity()
     }
 
     #[cfg(test)]
@@ -442,6 +479,75 @@ mod tests {
         assert_eq!(all.len(), 11);
         assert!(h.is_empty());
         assert!(!t.scheduled.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// A burst scheduled and cancelled gives its capacity back when it
+    /// is compacted away, rather than holding its peak for good.
+    #[cfg_attr(miri, ignore = "safe code only, and a heap this size takes Miri minutes")]
+    #[test]
+    fn compaction_releases_a_bursts_capacity() {
+        let mut h = TimerHeap::new();
+        let tokens: Vec<_> = (0..20_000u64).map(Tok::new).collect();
+        for t in &tokens {
+            h.schedule(3600, t.clone());
+        }
+        assert!(h.capacity_for_test() >= 20_000);
+        for t in &tokens {
+            if t.cancel() {
+                h.note_cancelled(1);
+            }
+        }
+        assert_eq!(h.len(), 0);
+        assert!(h.capacity_for_test() <= 4 * RETAINED_CAPACITY, "kept {}", h.capacity_for_test());
+        assert_eq!(h.take_graveyard().len(), 20_000);
+    }
+
+    /// Fired rather than cancelled, the heap never compacts: the explicit
+    /// release (the reactor's, after firing) shrinks it.
+    #[cfg_attr(miri, ignore = "safe code only, and a heap this size takes Miri minutes")]
+    #[test]
+    fn a_drained_heap_releases_its_capacity() {
+        let mut h = TimerHeap::new();
+        for i in 0..20_000u64 {
+            h.schedule(i, Tok::new(i));
+        }
+        assert_eq!(drain(&mut h).len(), 20_000);
+        assert!(h.capacity_for_test() >= 20_000);
+        h.release_excess_capacity();
+        assert!(h.capacity_for_test() <= 4 * RETAINED_CAPACITY, "kept {}", h.capacity_for_test());
+        // Still a working heap afterwards.
+        h.schedule(2, Tok::new(2));
+        h.schedule(1, Tok::new(1));
+        assert_eq!(drain(&mut h), vec![1, 2]);
+    }
+
+    /// Never below the everyday capacity, and not at all while the heap is
+    /// within a factor of the size it grew to: no shrink/regrow churn.
+    #[cfg_attr(miri, ignore = "safe code only, and a heap this size takes Miri minutes")]
+    #[test]
+    fn capacity_is_kept_for_a_heap_near_its_size() {
+        let mut h = TimerHeap::new();
+        for i in 0..20_000u64 {
+            h.schedule(i, Tok::new(i));
+        }
+        while h.len() > 5_000 {
+            h.pop_expired(u64::MAX);
+        }
+        let cap = h.capacity_for_test();
+        h.release_excess_capacity();
+        assert_eq!(h.capacity_for_test(), cap, "5000 of {cap}: within the factor");
+        let mut small = TimerHeap::new();
+        for i in 0..3_000u64 {
+            small.schedule(i, Tok::new(i));
+        }
+        drain(&mut small);
+        let cap = small.capacity_for_test();
+        small.release_excess_capacity();
+        assert_eq!(small.capacity_for_test(), cap, "4096 is not past four times the floor");
+        assert_eq!(excess_capacity_target(0, 1 << 20), Some(RETAINED_CAPACITY));
+        assert_eq!(excess_capacity_target(10_000, 1 << 20), Some(20_000));
+        assert_eq!(excess_capacity_target(10_000, 80_000), None);
+        assert_eq!(excess_capacity_target(0, 4 * RETAINED_CAPACITY), None);
     }
 
     proptest! {

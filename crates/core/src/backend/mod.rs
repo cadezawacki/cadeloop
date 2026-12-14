@@ -338,6 +338,20 @@ pub trait IoBackend {
         None
     }
 
+    /// [`take_staged_op`](Self::take_staged_op) for a datagram send, kept
+    /// apart because IOCP answers this one and not the other: a WSASendTo
+    /// on a socket in skip-completion mode usually finishes inside the
+    /// post, and its completion is then held in user space exactly as
+    /// epoll's is. A datagram transport that left it there counted the
+    /// send as in flight until the next poll, so a burst drained one
+    /// datagram per loop iteration and was dropped with ENOBUFS past
+    /// 1 MiB queued. Stream sends keep their path on the completion
+    /// backends (ADR-50 on `settle_inline`), which is why this is
+    /// not simply IOCP's `take_staged_op`.
+    fn take_staged_send_to(&mut self, op: OpId) -> Option<Completion> {
+        self.take_staged_op(op)
+    }
+
     /// Can this backend possibly produce a completion right now -- any op
     /// in flight, readiness watch armed, or completion already staged?
     /// `false` lets the reactor elide zero-timeout kernel polls entirely

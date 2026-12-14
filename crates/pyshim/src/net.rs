@@ -43,7 +43,7 @@ use pyo3::ffi;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBytes, PyDict, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyString, PyTuple};
 use pyo3::{PyTraverseError, PyVisit};
 
 use crate::coreloop::CoreLoop;
@@ -220,6 +220,8 @@ pub(crate) enum OpTarget {
 pub(crate) enum ReapGuard {
     /// A pool slot the kernel may still write into.
     Slot(SlotId),
+    /// An AF_UNIX datagram endpoint's own receive buffer (`DgramBuf::Owned`).
+    Owned(Box<[u8]>),
     /// Write buffers the kernel may still read from. Dropped via
     /// `graveyard_bufs`, never in-cell: `WriteBuf::Bytes` owns a `Py`.
     Writes(Vec<WriteBuf>),
@@ -424,6 +426,9 @@ pub(crate) struct TransportEntry {
 pub(crate) struct HttpTuning {
     pub head_timeout_ns: u64,
     pub idle_timeout_ns: u64,
+    /// WebSocket keepalive (see `HttpConn::ws_ping_interval_ns`).
+    pub ws_ping_interval_ns: u64,
+    pub ws_ping_timeout_ns: u64,
 }
 
 pub(crate) enum ListenerKind {
@@ -499,7 +504,17 @@ pub(crate) struct DatagramEntry {
     pub error_received: Py<PyAny>,
     pub connection_lost: Py<PyAny>,
     pub recv_op: Option<OpId>,
-    pub recv_slot: Option<SlotId>,
+    /// What the receive lands in; kept between receives.
+    pub recv_buf: Option<DgramBuf>,
+    /// Not an Internet socket (AF_UNIX): receives into an owned
+    /// `DGRAM_LOCAL_RECV_MAX` buffer rather than a 64 KiB pool slot.
+    pub local: bool,
+    /// `pause_reading()`: no receive is posted, and what one already in
+    /// flight brings is held (`held`) until `resume_reading()`.
+    pub reading_paused: bool,
+    /// Receive results that reached dispatch while reading was paused, in
+    /// order: delivered by `resume_reading()`, ahead of anything newer.
+    pub held: VecDeque<HeldDgram>,
     pub send_op: Option<OpId>,
     /// Sends beyond the in-flight one (the backend allows one parked
     /// write-side op per fd).
@@ -517,6 +532,28 @@ pub(crate) struct DatagramEntry {
     /// (`SendFailure`), which can outlive the entry.
     pub aborted: Arc<AtomicBool>,
     pub conn_lost: bool,
+}
+
+/// The memory a datagram endpoint's receive lands in.
+pub(crate) enum DgramBuf {
+    /// A 64 KiB pool slot: an Internet datagram cannot be larger.
+    Slot(SlotId),
+    /// An AF_UNIX datagram can be (up to the socket's buffer size), and a
+    /// 64 KiB slot truncated one silently; asyncio receives up to its
+    /// transport's `max_size`, so this endpoint does too.
+    Owned(Box<[u8]>),
+}
+
+/// asyncio's `_SelectorDatagramTransport.max_size`: the most an AF_UNIX
+/// datagram endpoint receives in one datagram.
+const DGRAM_LOCAL_RECV_MAX: usize = 256 * 1024;
+
+/// A receive result held back by `pause_reading()` (`DatagramEntry::held`).
+/// The payload is a Python bytes object: released through the graveyard,
+/// never in-cell.
+pub(crate) enum HeldDgram {
+    Data(Py<PyAny>, Option<netsys::Addr>),
+    Error(u32),
 }
 
 /// Ceiling on a datagram endpoint's queued output (R-058). UDP is lossy
@@ -547,8 +584,7 @@ const ENOBUFS: u32 = 105; // ENOBUFS on Linux
 /// cancels it, as it does a request still on its connection
 /// (`http_request_drivers`), and `close()` cancels it. Dropped with its
 /// entry, as it used to be, an eager driver was never cancelled or
-/// finalized at all: AppTask is opaque to the cycle collector, and the
-/// awaited future kept it alive.
+/// finalized at all: the awaited future kept it alive.
 pub(crate) struct Detached {
     pub(crate) run: DetachedRun,
     /// 0: left to run to completion. Otherwise the abandoned request is
@@ -736,8 +772,8 @@ pub(crate) struct NetState {
     /// HTTP `Date:` header cache (R-084): rebuilt when the unix second ticks.
     pub http_date_secs: u64,
     pub http_date_line: Vec<u8>,
-    /// unix wall time = monotonic seconds + this offset (captured once).
-    unix_offset_secs: i64,
+    /// unix wall time from the monotonic clock (see `WallClock`).
+    wall_clock: cadeloop_core::http::WallClock,
 }
 
 // SAFETY: thread-affine by the gil_boundary protocol — only the owner
@@ -769,19 +805,10 @@ impl NetState {
         !(self.graveyard_sockets.is_empty() && self.graveyard_handles.is_empty())
     }
 
-    /// Unix wall seconds derived from the reactor's cached monotonic clock.
-    /// The wall/monotonic offset is captured once — Date headers tolerate
-    /// the (sub-second, non-cumulative) drift.
+    /// Unix wall seconds derived from the reactor's cached monotonic clock,
+    /// its offset to the wall clock re-read once a second (`WallClock`).
     pub(crate) fn unix_now_secs(&mut self, now_ns: u64) -> u64 {
-        let mono = (now_ns / 1_000_000_000) as i64;
-        if self.unix_offset_secs == 0 {
-            let unix = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0) as i64;
-            self.unix_offset_secs = unix - mono;
-        }
-        (mono + self.unix_offset_secs).max(0) as u64
+        self.wall_clock.unix_secs(now_ns, cadeloop_core::http::wall_now_ns)
     }
 
     /// The native HTTP connection behind `tid`, if that transport is one.
@@ -895,6 +922,12 @@ pub(crate) enum NetEvent {
         err: u32,
         callback: Option<SendFailure>,
     },
+    /// `resume_reading()` on a datagram endpoint holding receive results
+    /// from its pause: delivered when this is dispatched, or ahead of
+    /// whichever of the endpoint's receive results is dispatched first.
+    DgramResumed {
+        did: u64,
+    },
     /// R-058: datagram endpoint torn down. `close_after`: its socket
     /// object, closed once connection_lost has run; `immediate` as for
     /// `ConnLost` (asyncio's `_sendto_ready` finishing a close).
@@ -994,6 +1027,10 @@ pub(crate) enum NetEvent {
         tid: u64,
         epoch: u64,
     },
+    /// Native HTTP: the access record of a request whose connection was
+    /// torn down while it was in progress, written from here (the sink is
+    /// Python).
+    AccessRecord(Box<crate::http::AccessParts>),
     /// Native HTTP: resolve a pending `receive()` waiter with
     /// `http.disconnect`, or for a WebSocket `websocket.disconnect` with
     /// this close code (1006 when the peer sent no close frame).
@@ -1287,21 +1324,41 @@ fn cancel_transport_ops(net: &mut NetState, backend: Backend<'_>, entry: &mut Tr
 
 /// Same discipline for datagram endpoints. The recv slot has only ONE
 /// reference (the entry's — `post_recv_from` takes no op reference), so it
-/// is moved into the guard rather than released.
+/// is moved into the guard rather than released; an owned buffer likewise.
+/// Datagrams held by a pause go to the graveyard.
 fn cancel_dgram_ops(net: &mut NetState, backend: Backend<'_>, entry: &mut DatagramEntry) {
     entry.send_queue.clear();
     entry.queued_bytes = 0;
     entry.recv_starved = false;
+    for held in entry.held.drain(..) {
+        if let HeldDgram::Data(payload, _) = held {
+            net.graveyard_py.push(payload);
+        }
+    }
     if let Some(op) = entry.recv_op.take() {
         let _ = backend.cancel(op);
-        if let Some(slot) = entry.recv_slot.take() {
-            net.reap_guards.insert(op, ReapGuard::Slot(slot));
+        match entry.recv_buf.take() {
+            Some(DgramBuf::Slot(slot)) => {
+                net.reap_guards.insert(op, ReapGuard::Slot(slot));
+            }
+            Some(DgramBuf::Owned(buf)) => {
+                net.reap_guards.insert(op, ReapGuard::Owned(buf));
+            }
+            None => {}
         }
     }
     if let Some(op) = entry.send_op.take() {
         // The payload was copied into the op slot by `post_send_to`, so the
         // slab keeps it alive; nothing of ours is still in kernel hands.
         let _ = backend.cancel(op);
+    }
+}
+
+/// Let go of a datagram endpoint's receive buffer once no receive is in
+/// flight into it (`cancel_dgram_ops` has taken it otherwise).
+fn release_dgram_buf(net: &mut NetState, buf: Option<DgramBuf>) {
+    if let Some(DgramBuf::Slot(slot)) = buf {
+        net.buffers.release(slot);
     }
 }
 
@@ -1359,6 +1416,17 @@ fn teardown_lost(
     err: LostReason,
     immediate: bool,
 ) {
+    // A request in progress loses its connection here: an aborted
+    // response, a client gone mid-stream, an application that raised
+    // after starting its response, a dead peer reclaimed. Its access
+    // record is taken now, while the connection can still say what it
+    // was, and written outside the cell; finish_request, which writes
+    // every other record, finds the connection gone and writes none, so
+    // the request still gets exactly one. (It used to get none at all:
+    // exactly the requests an operator most needs to see were missing.)
+    if let Some(parts) = crate::http::take_access_parts(py, net, tid) {
+        net.events.push(NetEvent::AccessRecord(Box::new(parts)));
+    }
     let Some(mut entry) = net.transports.remove(&tid) else {
         if let LostReason::Exc(exc) = err {
             net.graveyard_py.push(exc);
@@ -1813,6 +1881,9 @@ pub(crate) fn udp_wire(
     }
     let did = net.next_id();
     net.fd_users.insert(sock, FdUser::Datagram(did));
+    // Windows has no AF_UNIX datagram sockets; elsewhere, anything that is
+    // not an Internet socket gets the large receive (`DgramBuf::Owned`).
+    let local = cfg!(not(windows)) && !matches!(netsys::sockname_any(sock), Ok(netsys::Addr::Inet(_)));
     net.datagrams.insert(
         did,
         DatagramEntry {
@@ -1822,7 +1893,10 @@ pub(crate) fn udp_wire(
             error_received,
             connection_lost,
             recv_op: None,
-            recv_slot: None,
+            recv_buf: None,
+            local,
+            reading_paused: false,
+            held: VecDeque::new(),
             send_op: None,
             send_queue: VecDeque::new(),
             queued_bytes: 0,
@@ -1844,9 +1918,7 @@ pub(crate) fn udp_wire(
                 Some(owner) => net.graveyard_py.push(owner), // still the caller's
                 None => netsys::close(entry.socket),
             }
-            if let Some(slot) = entry.recv_slot.take() {
-                net.buffers.release(slot);
-            }
+            release_dgram_buf(net, entry.recv_buf.take());
             net.graveyard_py.push(entry.datagram_received);
             net.graveyard_py.push(entry.error_received);
             net.graveyard_py.push(entry.connection_lost);
@@ -1856,28 +1928,43 @@ pub(crate) fn udp_wire(
     Ok(did)
 }
 
-/// One outstanding 64 KiB recv per endpoint (max UDP datagram).
+/// One outstanding recv per endpoint: into a 64 KiB pool slot (the largest
+/// UDP datagram), or for an AF_UNIX endpoint its own larger buffer. None
+/// while reading is paused.
 fn dgram_post_recv(net: &mut NetState, backend: Backend<'_>, did: u64) -> io::Result<()> {
     let Some(entry) = net.datagrams.get_mut(&did) else { return Ok(()) };
-    if entry.closing || entry.conn_lost || entry.recv_op.is_some() {
+    if entry.closing || entry.conn_lost || entry.reading_paused || entry.recv_op.is_some() {
         return Ok(());
     }
-    let slot = entry.recv_slot.unwrap_or_else(|| net.buffers.acquire(SizeClass::S64K));
+    let mut buf = match entry.recv_buf.take() {
+        Some(buf) => buf,
+        None if entry.local => DgramBuf::Owned(vec![0u8; DGRAM_LOCAL_RECV_MAX].into_boxed_slice()),
+        None => DgramBuf::Slot(net.buffers.acquire(SizeClass::S64K)),
+    };
     let sock = entry.socket;
-    let (ptr, len) = (net.buffers.slot_ptr(slot), SizeClass::S64K.size() as u32);
+    let (ptr, len) = match &mut buf {
+        DgramBuf::Slot(slot) => (net.buffers.slot_ptr(*slot), SizeClass::S64K.size() as u32),
+        // The heap block stays put when the Box moves into the entry.
+        DgramBuf::Owned(owned) => (owned.as_mut_ptr(), owned.len() as u32),
+    };
     ensure_buffers_registered(net, backend);
-    match backend.post_recv_from(sock, ptr, len) {
+    let posted = backend.post_recv_from(sock, ptr, len);
+    let entry = net.datagrams.get_mut(&did).expect("endpoint still in the table");
+    match posted {
         Ok(op) => {
-            let entry = net.datagrams.get_mut(&did).unwrap();
-            entry.recv_slot = Some(slot);
+            entry.recv_buf = Some(buf);
             entry.recv_op = Some(op);
             net.ops.insert(op, OpTarget::DgramRecv(did));
             Ok(())
         }
         Err(e) => {
-            net.buffers.release(slot);
-            if let Some(entry) = net.datagrams.get_mut(&did) {
-                entry.recv_slot = None;
+            // Nothing is in flight into it. An owned buffer is kept for the
+            // next attempt; a pool slot goes back to the pool.
+            match buf {
+                DgramBuf::Owned(_) => entry.recv_buf = Some(buf),
+                DgramBuf::Slot(slot) => {
+                    net.buffers.release(slot);
+                }
             }
             Err(e)
         }
@@ -1909,23 +1996,52 @@ fn dgram_error_is_a_report(e: &io::Error) -> bool {
     )
 }
 
+/// What a report (`dgram_error_is_a_report`) about the endpoint's earlier
+/// datagram tells its protocol: `error_received` with this code.
+///
+/// Linux reports an ICMP error to a connected UDP socket only, a closed
+/// port as ECONNREFUSED. Windows reports it to an unconnected one as
+/// well, and says WSAECONNRESET for both. A connected endpoint is told
+/// the way Linux tells it, ConnectionRefusedError, so the same client
+/// code handles a closed port on both systems. An unconnected endpoint is
+/// told what Windows said, ConnectionResetError: that is what asyncio's
+/// proactor loop passes to error_received, and CPython 3.13's own
+/// test_datagram_recvfrom_connection_reset_recovers requires the call.
+/// (Dropping it, to match Linux's silence there, failed that test.)
+#[cfg(windows)]
+fn dgram_report(sock: RawSocket, err: u32) -> Option<u32> {
+    const WSAECONNRESET: u32 = 10054;
+    const WSAECONNREFUSED: u32 = 10061;
+    let connected = netsys::peername_any(sock).is_ok();
+    Some(if connected && err == WSAECONNRESET { WSAECONNREFUSED } else { err })
+}
+
+#[cfg(not(windows))]
+fn dgram_report(_sock: RawSocket, err: u32) -> Option<u32> {
+    Some(err) // only a connected socket is told (see the Windows version)
+}
+
 /// Post the endpoint's receive (`dgram_post_recv`), telling the protocol
-/// about each report that comes back instead of a receive in flight and
-/// posting again: `error_received`, and the endpoint goes on receiving,
-/// as it does when the same report arrives as a completion.
+/// about each report that comes back instead of a receive in flight (the
+/// ones it is owed, `dgram_report`) and posting again: `error_received`,
+/// and the endpoint goes on receiving, as it does when the same report
+/// arrives as a completion.
 ///
 /// A socket that had sent to a closed port before it was made an endpoint
 /// could not become one -- `create_datagram_endpoint(sock=...)` raised
 /// ConnectionResetError on Windows -- and one that met the report later
-/// went deaf until the next tick re-armed it, with the protocol never
-/// told (CPython's own test for gh-127057, on its first run here).
+/// went deaf until the next tick re-armed it (CPython's own test for
+/// gh-127057, on its first run here).
 fn dgram_rearm(net: &mut NetState, backend: Backend<'_>, did: u64) -> io::Result<()> {
     let mut last = None;
     for _ in 0..DGRAM_REPORTS_PER_REARM {
         match dgram_post_recv(net, backend, did) {
             Err(e) if dgram_error_is_a_report(&e) => {
                 let err = e.raw_os_error().unwrap_or(0) as u32;
-                net.events.push(NetEvent::DgramError { did, err, callback: None });
+                let sock = net.datagrams.get(&did).map(|entry| entry.socket);
+                if let Some(err) = sock.and_then(|sock| dgram_report(sock, err)) {
+                    net.events.push(NetEvent::DgramError { did, err, callback: None });
+                }
                 last = Some(e);
             }
             other => return other,
@@ -1950,9 +2066,11 @@ fn on_dgram_recv_done(
         return;
     }
     if os_error == 0 {
-        let slot = entry.recv_slot.expect("recv op had a slot");
-        let ptr = net.buffers.slot_ptr(slot);
-        // SAFETY: `bytes` were just received into this slot.
+        let ptr = match entry.recv_buf.as_mut().expect("recv op had a buffer") {
+            DgramBuf::Slot(slot) => net.buffers.slot_ptr(*slot),
+            DgramBuf::Owned(owned) => owned.as_mut_ptr(),
+        };
+        // SAFETY: `bytes` were just received into this buffer.
         let obj = unsafe { ffi::PyBytes_FromStringAndSize(ptr.cast(), bytes as ffi::Py_ssize_t) };
         match unsafe { Bound::from_owned_ptr_or_opt(py, obj) } {
             Some(payload) => net.events.push(NetEvent::DgramData { did, payload: payload.unbind(), addr }),
@@ -1969,8 +2087,15 @@ fn on_dgram_recv_done(
     } else if !is_cancelled_error(os_error) {
         // Per-packet errors (e.g. ECONNREFUSED surfaced by a connected
         // socket after an ICMP unreachable): report and KEEP receiving —
-        // asyncio semantics.
-        net.events.push(NetEvent::DgramError { did, err: os_error, callback: None });
+        // asyncio semantics. A report the socket is not owed is dropped.
+        let report = if dgram_error_is_a_report(&io::Error::from_raw_os_error(os_error as i32)) {
+            dgram_report(entry.socket, os_error)
+        } else {
+            Some(os_error)
+        };
+        if let Some(err) = report {
+            net.events.push(NetEvent::DgramError { did, err, callback: None });
+        }
     } else {
         return; // cancelled: teardown owns the endpoint
     }
@@ -2043,8 +2168,32 @@ fn dgram_send_now(
     let sock = entry.socket;
     match backend.post_send_to(sock, data, addr) {
         Ok(op) => {
-            entry.send_op = Some(op);
-            net.ops.insert(op, OpTarget::DgramSend(did));
+            // epoll makes the sendto inside the post and normally finishes
+            // it there, staging the completion for the next poll. Taken for
+            // a send in flight, it held every later datagram of the tick in
+            // the queue, which then drained one per poll: a burst of 20,000
+            // small datagrams from one callback overran the 1 MiB queue and
+            // lost 14,538 of them to ENOBUFS, where asyncio's sendto() goes
+            // straight to the socket and loses none. A send finished at post
+            // is settled here instead -- its failure reported as the
+            // completion would have reported it -- and the next one goes
+            // out at once. On IOCP too, where a WSASendTo on a socket in
+            // skip-completion mode finishes inside the post as well.
+            match backend.take_staged_send_to(op) {
+                Some(Completion::Io { os_error, .. }) => {
+                    if os_error != 0
+                        && !is_cancelled_error(os_error)
+                        && !entry.aborted.load(Ordering::Relaxed)
+                    {
+                        let callback = Some(SendFailure::of(py, entry));
+                        net.events.push(NetEvent::DgramError { did, err: os_error, callback });
+                    }
+                }
+                _ => {
+                    entry.send_op = Some(op);
+                    net.ops.insert(op, OpTarget::DgramSend(did));
+                }
+            }
         }
         Err(e) => {
             // Synchronous refusal: per-packet error, endpoint stays up.
@@ -2096,6 +2245,37 @@ pub(crate) fn udp_sendto(
     }
     dgram_send_now(py, net, backend, did, data, addr.as_ref());
     Ok(())
+}
+
+/// `pause_reading()` / `resume_reading()` on a datagram endpoint. In-cell.
+///
+/// A pause posts no further receive, as asyncio's removes its reader; the
+/// one already in flight is left to complete -- cancelling it races its
+/// completion, and on Windows the datagram has already left the kernel by
+/// then and would be lost -- and what it brings is held rather than
+/// delivered (`dispatch_dgram_recv`). A resume delivers what was held, in
+/// order and ahead of anything received after it, and posts the receive
+/// again. Both are no-ops on a closing endpoint, as in asyncio.
+pub(crate) fn udp_set_reading(net: &mut NetState, backend: Backend<'_>, did: u64, reading: bool) {
+    let Some(entry) = net.datagrams.get_mut(&did).filter(|e| !e.closing && !e.conn_lost) else { return };
+    if entry.reading_paused != reading {
+        return;
+    }
+    entry.reading_paused = !reading;
+    if !reading {
+        return;
+    }
+    if !entry.held.is_empty() {
+        net.events.push(NetEvent::DgramResumed { did });
+    }
+    if dgram_rearm(net, backend, did).is_err() {
+        // As after a receive (`on_dgram_recv_done`): the tick re-arms it.
+        if let Some(e) = net.datagrams.get_mut(&did) {
+            e.recv_starved = true;
+            net.any_starved_listener = true;
+            net.stats_accept_starved += 1;
+        }
+    }
 }
 
 /// Swap a datagram endpoint's cached protocol callbacks (R-058).
@@ -2151,7 +2331,11 @@ pub(crate) fn udp_close(py: Python<'_>, net: &mut NetState, backend: Backend<'_>
             }
         }
     }
-    if entry.send_op.is_none() && entry.send_queue.is_empty() {
+    // abort() does not wait for the send in flight either (teardown cancels
+    // it): one parked on a socket whose peer has stopped reading never
+    // completes, and the endpoint stayed open, its connection_lost never
+    // called.
+    if abort || (entry.send_op.is_none() && entry.send_queue.is_empty()) {
         udp_teardown(py, net, backend, did, None, false);
     }
     // else: on_dgram_send_done finishes the close once the queue drains.
@@ -2168,9 +2352,7 @@ pub(crate) fn udp_teardown_at_close(net: &mut NetState, backend: Backend<'_>, di
         Some(owner) => net.graveyard_sockets.push(owner),
         None => netsys::close(entry.socket),
     }
-    if let Some(slot) = entry.recv_slot.take() {
-        net.buffers.release(slot);
-    }
+    release_dgram_buf(net, entry.recv_buf.take());
     net.graveyard_py.push(entry.datagram_received);
     net.graveyard_py.push(entry.error_received);
     net.graveyard_py.push(entry.connection_lost);
@@ -2195,9 +2377,7 @@ fn udp_teardown(
     if entry.owner.is_none() {
         netsys::close(entry.socket);
     }
-    if let Some(slot) = entry.recv_slot.take() {
-        net.buffers.release(slot);
-    }
+    release_dgram_buf(net, entry.recv_buf.take());
     // A failed send still waiting to be reported is reported first: the
     // loss then stays behind it in the queue, where `schedule_pending_lost`
     // would otherwise lift it out and schedule it ahead (a send refused
@@ -2219,12 +2399,15 @@ fn udp_teardown(
 }
 
 /// R-080 connection-timeout sweep. Called periodically (the facade arms a
-/// coarse repeating timer); walks HTTP connections and enforces the two
+/// coarse repeating timer); walks HTTP connections and enforces the
 /// windows: request-head receipt (anchored at head START, so drip-fed
-/// bytes cannot extend it — slowloris) and keep-alive idle (re-anchored
-/// whenever activity moved between sweeps). Busy connections (app
-/// running, queued pipeline, response streaming) are never timed out
-/// here. Returns (head_timeouts, idle_closes).
+/// bytes cannot extend it — slowloris), request-body receipt (re-anchored
+/// only by progress at `BODY_MIN_RATE` or better) and keep-alive idle
+/// (re-anchored whenever activity moved between sweeps). Busy connections
+/// (app running, queued pipeline, response streaming) are never timed out
+/// here; an accepted WebSocket is instead kept honest by its keepalive
+/// Ping. Returns (request_timeouts, idle_closes): a head or a body that
+/// timed out is a 408 either way.
 /// Work that a shutdown or an idle sweep must not interrupt.
 ///
 /// ONE definition, deliberately. `http_begin_shutdown` used to carry its
@@ -2266,6 +2449,65 @@ const PHASE_IDLE: u8 = 0;
 const PHASE_HEAD: u8 = 1;
 const PHASE_BUSY: u8 = 2;
 const PHASE_DEAD: u8 = 3;
+/// A request body is being received (and the connection is not busy: a
+/// body arriving behind a running request, or while reading is paused for
+/// the pipeline budget, is the application's time, not the client's).
+///
+/// Neither of the other two client phases fits an upload. Head time is
+/// anchored once and never extended, which would cut off every upload
+/// longer than `request_line_timeout`; keep-alive idle is re-anchored only
+/// by a finished request, which cut off every upload longer than
+/// `keepalive_idle` -- silently, mid-body: at the defaults, anything under
+/// about 1.8 Mbit/s for 16 MiB. uvicorn applies neither to a body. This
+/// phase has the idle window as its deadline and is re-anchored by
+/// progress, as long as that progress averages at least `BODY_MIN_RATE`
+/// since the last anchor, so a steady upload of any useful speed never
+/// expires while a byte drip (the slowloris of bodies) still does.
+const PHASE_BODY: u8 = 4;
+
+/// The slowest upload the body phase still counts as progress, in bytes
+/// per second. 1 KiB/s is far below any real client link (a 2G modem
+/// manages several times it), and far above a drip: a peer has to keep
+/// sending the equivalent of a full request head every few seconds to
+/// hold its connection, which is the cost the head timeout imposes on a
+/// head too (the default 64 KiB head in the default 5 s is ~13 KiB/s).
+pub(crate) const BODY_MIN_RATE: u64 = 1024;
+
+/// What the keepalive sweep owes an accepted WebSocket.
+enum WsKeepalive {
+    Nothing,
+    Ping,
+    Expired,
+}
+
+/// WebSocket keepalive, one sweep's worth, for a session that is accepted
+/// and not closing. Any read clears an outstanding Ping (a Pong is a
+/// frame, and so is anything else the peer sends); a session whose reading
+/// is paused (the application is behind on `receive()`, or the peer on
+/// what it is sent) cannot see the peer's frames, so it is not judged
+/// while paused and is judged afresh once reading resumes.
+fn ws_keepalive(
+    wsc: &mut crate::http::WsConn,
+    now_ns: u64,
+    interval_ns: u64,
+    timeout_ns: u64,
+) -> WsKeepalive {
+    if wsc.rx_reads != wsc.ping_seen || wsc.inbox_paused || wsc.ping_anchor_ns == 0 {
+        wsc.ping_seen = wsc.rx_reads;
+        wsc.ping_anchor_ns = now_ns;
+        wsc.ping_sent_ns = 0;
+        return WsKeepalive::Nothing;
+    }
+    if wsc.ping_sent_ns == 0 {
+        if now_ns.saturating_sub(wsc.ping_anchor_ns) >= interval_ns {
+            wsc.ping_sent_ns = now_ns;
+            return WsKeepalive::Ping;
+        }
+    } else if timeout_ns > 0 && now_ns.saturating_sub(wsc.ping_sent_ns) >= timeout_ns {
+        return WsKeepalive::Expired;
+    }
+    WsKeepalive::Nothing
+}
 
 pub(crate) fn http_sweep(
     py: Python<'_>,
@@ -2277,6 +2519,9 @@ pub(crate) fn http_sweep(
     let mut expire_idle: Vec<u64> = Vec::new();
     let mut expire_dead: Vec<u64> = Vec::new();
     let mut expire_linger: Vec<u64> = Vec::new();
+    let mut ws_ping: Vec<u64> = Vec::new();
+    let mut ws_expired: Vec<u64> = Vec::new();
+    let mut paused_peer_gone: Vec<(u64, netsys::PeerState)> = Vec::new();
     for (&tid, entry) in net.transports.iter_mut() {
         if entry.lingering
             && !entry.conn_lost
@@ -2302,6 +2547,37 @@ pub(crate) fn http_sweep(
             && entry.send_op.is_none()
             && !matches!(&entry.proto, ProtoKind::Http(c) if c.tls.as_ref().is_some_and(|t| !t.staged.is_empty()));
         let ProtoKind::Http(conn) = &mut entry.proto else { continue };
+        // Reading stopped for the pipeline budget: the peer's FIN or RST
+        // is never read, so a long-poll handler at the head of the
+        // pipeline -- waiting in receive() for exactly that -- never got
+        // http.disconnect, and the connection, busy for good, was never
+        // reclaimed. Asked of the socket here, once a sweep, without
+        // consuming anything. (Not a readiness watch: unread requests are
+        // pending, so the socket stays readable, and a level-triggered
+        // watch would fire on every poll.)
+        if conn.pipeline_paused && !conn.disconnected && !entry.lingering && entry.recv_op.is_none() {
+            let state = netsys::peer_state(entry.socket);
+            if state != netsys::PeerState::Open {
+                paused_peer_gone.push((tid, state));
+                continue;
+            }
+        }
+        // An accepted WebSocket is busy for as long as it is open, so the
+        // phases below never time it out; a peer that vanished without a
+        // FIN or RST (a dropped NAT mapping, a suspended laptop) held the
+        // descriptor and the application's task for good. Not during the
+        // opening handshake (nothing is accepted yet), nor once a close
+        // frame has gone either way (`closing`), nor once the peer is known
+        // gone (the dead-peer reclaim below has that).
+        if conn.ws_ping_interval_ns > 0 && !conn.disconnected {
+            if let Some(wsc) = conn.ws.as_mut().filter(|w| w.accepted && !w.closing) {
+                match ws_keepalive(wsc, now_ns, conn.ws_ping_interval_ns, conn.ws_ping_timeout_ns) {
+                    WsKeepalive::Nothing => {}
+                    WsKeepalive::Ping => ws_ping.push(tid),
+                    WsKeepalive::Expired => ws_expired.push(tid),
+                }
+            }
+        }
         // `!saw_bytes` is the head phase too: a connection that has sent
         // nothing at all reports `in_head() == false`, and calling that
         // keep-alive idle exempted it from the head deadline it has never
@@ -2319,23 +2595,35 @@ pub(crate) fn http_sweep(
             PHASE_BUSY
         } else if conn.parser.in_head() || !conn.saw_bytes {
             PHASE_HEAD
+        } else if conn.parser.in_body() {
+            PHASE_BODY
         } else {
             PHASE_IDLE
         };
         let moved = conn.activity != conn.sweep_seen;
         conn.sweep_seen = conn.activity;
+        let body_now = conn.parser.body_received();
+        // Enough of the body arrived since the anchor to average the floor
+        // rate over the time since: the upload is making progress.
+        let body_progressed = phase == PHASE_BODY && conn.sweep_phase == PHASE_BODY && {
+            let got = body_now.saturating_sub(conn.sweep_body_mark);
+            let elapsed = now_ns.saturating_sub(conn.sweep_anchor_ns);
+            got > 0 && u128::from(got) * 1_000_000_000 >= u128::from(BODY_MIN_RATE) * u128::from(elapsed)
+        };
         if phase != conn.sweep_phase
             || conn.sweep_anchor_ns == 0
             || phase == PHASE_BUSY
             || (phase == PHASE_IDLE && moved)
+            || body_progressed
         {
-            // New phase, first sighting, busy, or fresh idle activity:
-            // (re)anchor. A head in progress deliberately does NOT
-            // re-anchor on activity — that is the slowloris rule. PHASE_DEAD
-            // also does not re-anchor (the peer is gone; nothing it does
-            // can extend its grace).
+            // New phase, first sighting, busy, fresh idle activity, or an
+            // upload keeping up: (re)anchor. A head in progress
+            // deliberately does NOT re-anchor on activity — that is the
+            // slowloris rule. PHASE_DEAD also does not re-anchor (the peer
+            // is gone; nothing it does can extend its grace).
             conn.sweep_phase = phase;
             conn.sweep_anchor_ns = now_ns;
+            conn.sweep_body_mark = body_now;
             continue;
         }
         let elapsed = now_ns.saturating_sub(conn.sweep_anchor_ns);
@@ -2345,6 +2633,11 @@ pub(crate) fn http_sweep(
             }
             PHASE_IDLE if conn.idle_timeout_ns > 0 && elapsed >= conn.idle_timeout_ns => {
                 expire_idle.push(tid)
+            }
+            // Answered like a head that timed out: the client is owed a
+            // reason, where a silent close looks like a server crash.
+            PHASE_BODY if conn.idle_timeout_ns > 0 && elapsed >= conn.idle_timeout_ns => {
+                expire_head.push(tid)
             }
             PHASE_DEAD => {
                 let deadline = if conn.idle_timeout_ns > 0 {
@@ -2363,10 +2656,9 @@ pub(crate) fn http_sweep(
     // down (frees the fd and the transport entry) and hand its driver back
     // to the caller to cancel OUTSIDE the state cell. Cancelling unwinds
     // the coroutine (CancelledError into its awaited future), which both
-    // reclaims the AppTask + frame -- a plain `Py<AppTask>` is opaque to
-    // the cycle collector, so dropping `conn.driver` alone would not, the
-    // awaited future's `_wake` still references it -- and gives the app its
-    // `finally`/cancel-scope cleanup.
+    // reclaims the AppTask + frame -- dropping `conn.driver` alone would
+    // not, while the awaited future's `_wake` still references it -- and
+    // gives the app its `finally`/cancel-scope cleanup.
     for &tid in &expire_linger {
         teardown_with(py, net, backend, tid, None);
     }
@@ -2399,7 +2691,8 @@ pub(crate) fn http_sweep(
             teardown_with(py, net, backend, tid, None);
             continue;
         }
-        // 408 then close: the head never completed inside the window.
+        // 408 then close: the head (or the body) never completed inside
+        // the window.
         let minor = net.http_conn_mut(tid).and_then(|c| c.parser.http_version()).map(|(_, m)| m).unwrap_or(1);
         let resp = crate::http::error_response(ParseError { status: 408, reason: "Request Timeout" }, minor);
         http_enqueue(py, net, backend, tid, resp);
@@ -2407,6 +2700,35 @@ pub(crate) fn http_sweep(
     }
     for &tid in &expire_idle {
         // Idle keep-alive expiry closes silently (uvicorn-compatible).
+        teardown_with(py, net, backend, tid, None);
+    }
+    for &(tid, state) in &paused_peer_gone {
+        match state {
+            // As a read of the EOF would have: parked receives learn of
+            // it now, the requests already received are still answered,
+            // and the connection closes after the last (finish_request).
+            netsys::PeerState::Finished => http_peer_finished(py, net, backend, tid),
+            netsys::PeerState::Failed(code) => teardown_with(py, net, backend, tid, Some(code)),
+            netsys::PeerState::Open => {}
+        }
+    }
+    for &tid in &ws_ping {
+        // A control frame, never compressed, and accounted like any other
+        // queued write: a peer that is not reading has reading paused for
+        // it (ws_sync_read_pause), which in turn holds the clock above.
+        http_enqueue(py, net, backend, tid, cadeloop_core::ws::frame(cadeloop_core::ws::OP_PING, b""));
+        crate::http::ws_sync_read_pause(py, net, backend, tid);
+    }
+    for &tid in &ws_expired {
+        // Nothing at all from the peer for the interval and then the
+        // timeout: it is gone. 1011 is what the application's
+        // websocket.disconnect reports -- the teardown delivers it to a
+        // parked receive(), or keeps it for the next one (`ws_orphans`),
+        // once either way. No close frame: no one is reading it.
+        if let Some(wsc) = net.http_conn_mut(tid).and_then(|c| c.ws.as_mut()) {
+            wsc.closing = true;
+            wsc.close_code = Some(1011);
+        }
         teardown_with(py, net, backend, tid, None);
     }
     // Requests running off their connection: drop the finished, and
@@ -2434,8 +2756,9 @@ pub(crate) fn http_sweep(
             cancel_drivers.push(d.into_any());
         }
     }
-    // Disconnect reclaims count as idle closes for the facade's stats.
-    let idle = (expire_idle.len() + expire_dead.len()) as u32;
+    // Disconnect reclaims and dead WebSocket peers count as idle closes
+    // for the facade's stats.
+    let idle = (expire_idle.len() + expire_dead.len() + ws_expired.len()) as u32;
     (expire_head.len() as u32, idle, cancel_drivers)
 }
 
@@ -2546,9 +2869,10 @@ pub(crate) fn http_request_drivers(py: Python<'_>, net: &NetState) -> Vec<Py<PyA
 /// driver, its receive()/send() waiters, and waiters already taken into
 /// events that will now never be dispatched -- for `CoreLoop::close` to
 /// cancel before the teardown drops it. Dropped pending, a driver and the
-/// future it awaited kept each other alive through a cycle the collector
-/// cannot see (AppTask is opaque to it), so the handler's coroutine was
-/// never finalized. In-cell; clones only.
+/// future it awaited kept each other alive (a cycle the collector could
+/// not see, before AppTask was tracked), and the handler's coroutine was
+/// never finalized: a collected one is still not unwound the way a
+/// cancelled one is. In-cell; clones only.
 pub(crate) fn http_parked(py: Python<'_>, net: &NetState) -> Vec<Py<PyAny>> {
     let mut parked = http_request_drivers(py, net);
     for e in net.transports.values() {
@@ -3020,6 +3344,7 @@ pub(crate) fn translate(
                         ReapGuard::Slot(slot) => {
                             net.buffers.release(slot);
                         }
+                        ReapGuard::Owned(buf) => drop(buf),
                         // ADR-5: a `WriteBuf::Bytes` decref must not run
                         // inside the cell.
                         ReapGuard::Writes(bufs) => net.graveyard_bufs.extend(bufs),
@@ -3724,14 +4049,26 @@ fn route_eof(py: Python<'_>, net: &mut NetState, tid: u64) -> Option<(Py<PyAny>,
 /// Dispatch `events` in order, leaving the Vec empty (its buffer is the
 /// tick's to reuse). A fatal error puts what is left back at the front of
 /// the queue.
+///
+/// In debug mode each event's dispatch is timed, as `run_handles` times a
+/// ready callback, and one that ran for `slow_callback_duration` or longer
+/// is reported. asyncio runs these protocol callbacks (data_received,
+/// connection_made, datagram_received, ...) inside a handle of its own --
+/// the transport's `_read_ready` -- and so logs a slow one; dispatched
+/// natively, none was ever reported. Off debug mode it costs one branch.
 pub(crate) fn dispatch_events(
     py: Python<'_>,
     slf: &Bound<'_, CoreLoop>,
     events: &mut Vec<NetEvent>,
 ) -> PyResult<()> {
+    let slow_ns = slf.get().slow_event_threshold_ns();
     let mut events = events.drain(..);
     while let Some(event) = events.next() {
-        if let Err(e) = dispatch_one_event(py, slf, event) {
+        let res = match slow_ns {
+            None => dispatch_one_event(py, slf, event),
+            Some(limit) => dispatch_timed(py, slf, event, limit),
+        };
+        if let Err(e) = res {
             let rest: Vec<NetEvent> = events.collect();
             if !rest.is_empty() {
                 slf.get().with_net(|net, _| {
@@ -3741,6 +4078,144 @@ pub(crate) fn dispatch_events(
                 })?;
             }
             return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// What a slow event is reported as: the protocol callback it ran (or,
+/// for an event that runs none of the protocol's own, what it ran
+/// instead) and the transport it ran for.
+struct EventLabel {
+    name: &'static str,
+    callback: Option<Py<PyAny>>,
+    transport: Option<Py<PyAny>>,
+}
+
+/// Read before the event is dispatched: the dispatch may tear down the
+/// transport it names. Debug mode only.
+#[cold]
+fn event_label(py: Python<'_>, net: &NetState, event: &NetEvent) -> EventLabel {
+    let stream = |tid: u64, name: &'static str, pick: fn(&ProtoRefs) -> Option<&Py<PyAny>>| {
+        let entry = net.transports.get(&tid);
+        let transport = entry.and_then(|e| e.pyobj.as_ref()).map(|t| t.clone_ref(py).into_any());
+        let callback = match entry.map(|e| &e.proto) {
+            Some(ProtoKind::Py(refs)) => pick(refs).map(|c| c.clone_ref(py)),
+            _ => None,
+        };
+        EventLabel { name, callback, transport }
+    };
+    fn data(refs: &ProtoRefs) -> Option<&Py<PyAny>> {
+        refs.data_received.as_ref().or(refs.buffer_updated.as_ref())
+    }
+    let dgram = |did: u64, name: &'static str, pick: fn(&DatagramEntry) -> &Py<PyAny>| {
+        let entry = net.datagrams.get(&did);
+        EventLabel {
+            name,
+            callback: entry.map(|e| pick(e).clone_ref(py)),
+            // The transport's own `_connection_lost`, bound: its owner is
+            // the transport (`describe_event`).
+            transport: entry.map(|e| e.connection_lost.clone_ref(py)),
+        }
+    };
+    match event {
+        NetEvent::Data { tid, .. }
+        | NetEvent::HeldData { tid, .. }
+        | NetEvent::Resumed { tid }
+        | NetEvent::BufData { tid, .. }
+        | NetEvent::TlsData { tid, .. } => stream(*tid, "data_received", data),
+        NetEvent::Eof { tid } => stream(*tid, "eof_received", |r| Some(&r.eof_received)),
+        NetEvent::RecvFailed { tid, .. } => stream(*tid, "connection_lost", |r| Some(&r.connection_lost)),
+        NetEvent::ResumeWriting { tid, .. } => stream(*tid, "resume_writing", |r| Some(&r.resume_writing)),
+        NetEvent::TlsFlush { tid } => stream(*tid, "TLS write", |_| None),
+        NetEvent::HttpPump { tid } | NetEvent::HttpRelease { tid, .. } | NetEvent::WsWake { tid, .. } => {
+            stream(*tid, "ASGI application", |_| None)
+        }
+        NetEvent::ConnLost(lost) => EventLabel {
+            name: "connection_lost",
+            callback: Some(lost.connection_lost.clone_ref(py)),
+            transport: lost.transport.as_ref().map(|t| t.clone_ref(py).into_any()),
+        },
+        NetEvent::DgramData { did, .. } | NetEvent::DgramResumed { did } => {
+            dgram(*did, "datagram_received", |e| &e.datagram_received)
+        }
+        NetEvent::DgramError { did, .. } => dgram(*did, "error_received", |e| &e.error_received),
+        NetEvent::DgramLost { connection_lost, .. } => EventLabel {
+            name: "connection_lost",
+            callback: Some(connection_lost.clone_ref(py)),
+            transport: None,
+        },
+        NetEvent::Accepted { lid, .. } => EventLabel {
+            name: "connection_made",
+            callback: net.listeners.get(lid).and_then(|l| match &l.kind {
+                ListenerKind::Factory(factory) => Some(factory.clone_ref(py)),
+                ListenerKind::Http { .. } => None,
+            }),
+            transport: None,
+        },
+        NetEvent::AcceptError { .. } => EventLabel { name: "accept error", callback: None, transport: None },
+        NetEvent::ConnectDone { .. } => EventLabel { name: "connect", callback: None, transport: None },
+        NetEvent::HttpDrained { .. } | NetEvent::HttpDisconnect { .. } => {
+            EventLabel { name: "ASGI application", callback: None, transport: None }
+        }
+        NetEvent::PipeReadDone { .. } | NetEvent::PipeWriteDone { .. } => {
+            EventLabel { name: "pipe I/O", callback: None, transport: None }
+        }
+        // The Python access-log sink or tap, when there is one.
+        NetEvent::AccessRecord(_) => EventLabel { name: "access log", callback: None, transport: None },
+    }
+}
+
+/// `<Protocol.data_received() on <transport>>`, in the spirit of the
+/// handle asyncio names for the same work.
+#[cold]
+fn describe_event(py: Python<'_>, label: EventLabel) -> String {
+    let qualname = |obj: &Py<PyAny>| -> String {
+        let obj = obj.bind(py);
+        obj.getattr(intern!(py, "__qualname__"))
+            .and_then(|q| q.extract::<String>())
+            .or_else(|_| obj.repr().map(|r| r.to_string()))
+            .unwrap_or_else(|_| "?".to_owned())
+    };
+    let mut out = String::from("<");
+    match &label.callback {
+        Some(callback) => {
+            let name = qualname(callback);
+            if name.ends_with(label.name) {
+                out.push_str(&name);
+                out.push_str("()");
+            } else {
+                // A protocol factory, for connection_made.
+                out.push_str(&format!("{} ({name}())", label.name));
+            }
+        }
+        None => out.push_str(label.name),
+    }
+    if let Some(transport) = &label.transport {
+        let transport = transport.bind(py);
+        // A datagram endpoint names its transport by a bound method of it.
+        let transport = transport.getattr(intern!(py, "__self__")).unwrap_or_else(|_| transport.clone());
+        if let Ok(r) = transport.repr() {
+            out.push_str(" on ");
+            out.push_str(&r.to_string());
+        }
+    }
+    out.push('>');
+    out
+}
+
+#[cold]
+#[inline(never)]
+fn dispatch_timed(py: Python<'_>, slf: &Bound<'_, CoreLoop>, event: NetEvent, limit_ns: u64) -> PyResult<()> {
+    let core = slf.get();
+    let label = core.try_with_net(|net, _| event_label(py, net, &event));
+    let started = Instant::now();
+    dispatch_one_event(py, slf, event)?;
+    let elapsed = started.elapsed();
+    if elapsed.as_nanos() >= u128::from(limit_ns) {
+        if let Some(label) = label {
+            let what = PyString::new(py, &describe_event(py, label));
+            core.report_slow_event(py, what.as_any(), elapsed.as_secs_f64());
         }
     }
     Ok(())
@@ -3828,17 +4303,13 @@ fn dispatch_one_event(py: Python<'_>, slf: &Bound<'_, CoreLoop>, event: NetEvent
                 }
             }
             NetEvent::DgramData { did, payload, addr } => {
-                // Not after close() or abort(): asyncio removed the reader.
-                let datagram_received = core.with_net(|net, _| {
-                    net.datagrams
-                        .get(&did)
-                        .filter(|e| !e.closing && !e.conn_lost)
-                        .map(|e| e.datagram_received.clone_ref(py))
-                })?;
-                if let Some(datagram_received) = datagram_received {
-                    let addr_obj = any_addr_tuple(py, addr).unwrap_or_else(|| py.None());
-                    core.guard_protocol_call(py, datagram_received.call1(py, (payload, addr_obj)))?;
-                }
+                dispatch_dgram_recv(py, core, did, Some(HeldDgram::Data(payload, addr)))?;
+            }
+            NetEvent::DgramResumed { did } => dispatch_dgram_recv(py, core, did, None)?,
+            NetEvent::DgramError { did, err, callback: None } => {
+                // A receive's failure: it keeps its place among the
+                // endpoint's receive results, paused or not.
+                dispatch_dgram_recv(py, core, did, Some(HeldDgram::Error(err)))?;
             }
             NetEvent::DgramError { did, err, callback } => {
                 // A closing endpoint still reports errors of the sends it
@@ -3969,6 +4440,12 @@ fn dispatch_one_event(py: Python<'_>, slf: &Bound<'_, CoreLoop>, event: NetEvent
             NetEvent::HttpRelease { tid, epoch } => {
                 crate::http::release_request(py, slf, tid, epoch)?;
             }
+            NetEvent::AccessRecord(parts) => {
+                let logged = core.with_net(|net, reactor| {
+                    crate::http::record_access_parts(py, net, *parts, reactor.time_cached()).0
+                })?;
+                crate::http::emit_access_record(py, core, Some(logged));
+            }
             NetEvent::HttpDisconnect { fut, ws } => {
                 let fut = fut.bind(py);
                 let done: bool =
@@ -4071,6 +4548,95 @@ fn dispatch_one_event(py: Python<'_>, slf: &Bound<'_, CoreLoop>, event: NetEvent
 /// connection_lost runs; afterwards the socket is closed and the server
 /// forgets the connection. Returns connection_lost's own outcome (or
 /// the server's), after the cleanup has run either way.
+/// Dispatch one receive result of a datagram endpoint (`incoming`; None
+/// for a `DgramResumed`), keeping the order the endpoint received them in
+/// across a pause: while reading is paused it is held, and once reading
+/// has resumed whatever is held goes out first.
+///
+/// Not after close() or abort(): asyncio removed the reader. (A failed
+/// receive is still reported to a closing endpoint, as it always was.)
+fn dispatch_dgram_recv(
+    py: Python<'_>,
+    core: &CoreLoop,
+    did: u64,
+    incoming: Option<HeldDgram>,
+) -> PyResult<()> {
+    /// The callback to make, its argument, and whether it came out of
+    /// `held` (more may be waiting behind it).
+    type Next = Option<(Py<PyAny>, HeldDgram, bool)>;
+    fn drop_payload(net: &mut NetState, item: HeldDgram) {
+        if let HeldDgram::Data(payload, _) = item {
+            net.graveyard_py.push(payload);
+        }
+    }
+    let mut incoming = incoming;
+    let mut dropped = false;
+    loop {
+        let next: Next = core.with_net(|net, _| {
+            let Some(entry) = net.datagrams.get_mut(&did).filter(|e| !e.conn_lost) else {
+                if let Some(item) = incoming.take() {
+                    dropped = true;
+                    drop_payload(net, item);
+                }
+                return None;
+            };
+            if entry.reading_paused || !entry.held.is_empty() {
+                if let Some(item) = incoming.take() {
+                    entry.held.push_back(item);
+                }
+                if entry.reading_paused {
+                    return None;
+                }
+            }
+            let (item, from_held) = match incoming.take() {
+                Some(item) => (item, false),
+                None => (entry.held.pop_front()?, true),
+            };
+            match item {
+                HeldDgram::Data(..) if entry.closing => {
+                    // Closing: dropped, and so is everything still held.
+                    dropped = true;
+                    let held: Vec<HeldDgram> = entry.held.drain(..).collect();
+                    drop_payload(net, item);
+                    for item in held {
+                        drop_payload(net, item);
+                    }
+                    None
+                }
+                HeldDgram::Data(..) => Some((entry.datagram_received.clone_ref(py), item, from_held)),
+                HeldDgram::Error(_) if entry.aborted.load(Ordering::Relaxed) => None,
+                HeldDgram::Error(_) => Some((entry.error_received.clone_ref(py), item, from_held)),
+            }
+        })?;
+        let Some((callback, item, from_held)) = next else { break };
+        let res = match item {
+            HeldDgram::Data(payload, addr) => {
+                let addr_obj = any_addr_tuple(py, addr).unwrap_or_else(|| py.None());
+                callback.call1(py, (payload, addr_obj))
+            }
+            HeldDgram::Error(err) => callback.call1(py, (os_err(py, err),)),
+        };
+        if let Err(e) = core.guard_protocol_call(py, res) {
+            // Unwinding (KeyboardInterrupt, SystemExit): what is still held
+            // goes out from the next tick on.
+            core.with_net(|net, _| {
+                if net.datagrams.get(&did).is_some_and(|e| !e.held.is_empty()) {
+                    net.events.push(NetEvent::DgramResumed { did });
+                }
+            })?;
+            return Err(e);
+        }
+        if !from_held {
+            // Nothing was held ahead of it, and only a dispatch holds: done.
+            break;
+        }
+    }
+    if dropped {
+        core.drain_graveyards(py)?;
+    }
+    Ok(())
+}
+
 fn call_connection_lost(py: Python<'_>, lost: ConnLost) -> PyResult<()> {
     let ConnLost { connection_lost, err, immediate: _, transport, protocol, close_after, server } = lost;
     let exc_obj = match err {
@@ -4518,8 +5084,7 @@ pub(crate) fn wire_http(
     }
     core.with_net(|net, reactor| {
         let tid = net.next_id();
-        let mut conn =
-            HttpConn::new(app, pyloop, state, limits, eager, tuning.head_timeout_ns, tuning.idle_timeout_ns);
+        let mut conn = HttpConn::new(app, pyloop, state, limits, eager, tuning);
         conn.tls = tls_state;
         net.transports.insert(
             tid,
@@ -4581,6 +5146,10 @@ enum Command {
     DgramClose {
         abort: bool,
     },
+    /// A datagram endpoint's `pause_reading()` / `resume_reading()`.
+    DgramSetReading {
+        reading: bool,
+    },
     /// A server's `close()`, one listener of it; the id is its `lid`.
     ListenerClose,
 }
@@ -4623,6 +5192,7 @@ impl HandedOver {
         let core = self.core.bind(py).get();
         match command {
             Command::DgramClose { abort } => return core.udp_close_here(py, self.id, abort),
+            Command::DgramSetReading { reading } => return core.udp_set_reading_here(py, self.id, reading),
             Command::ListenerClose => return core.listener_close_here(py, self.id),
             _ => {}
         }
@@ -4638,7 +5208,7 @@ impl HandedOver {
             Command::ResumeReading => transport.resume_reading(py),
             Command::Close => transport.close(py),
             Command::ForceClose(exc) => transport._force_close(py, exc.map(|e| e.into_bound(py))),
-            Command::DgramClose { .. } | Command::ListenerClose => Ok(()),
+            Command::DgramClose { .. } | Command::DgramSetReading { .. } | Command::ListenerClose => Ok(()),
         }
     }
 
@@ -4670,6 +5240,18 @@ pub(crate) fn hand_over_dgram_close(
     abort: bool,
 ) -> PyResult<()> {
     hand_over_command(py, core, did, Command::DgramClose { abort }, if abort { "abort" } else { "close" })
+}
+
+/// A datagram endpoint's pause_reading()/resume_reading(), handed to the
+/// loop's thread.
+pub(crate) fn hand_over_dgram_set_reading(
+    py: Python<'_>,
+    core: &Py<CoreLoop>,
+    did: u64,
+    reading: bool,
+) -> PyResult<()> {
+    let name = if reading { "resume_reading" } else { "pause_reading" };
+    hand_over_command(py, core, did, Command::DgramSetReading { reading }, name)
 }
 
 /// The close of one of a server's listeners, handed to the loop's thread.

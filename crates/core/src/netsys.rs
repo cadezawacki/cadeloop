@@ -76,8 +76,11 @@ pub enum Addr {
 
 /// AF_UNIX sockaddr -> path bytes. `sun_path` starts at offset 2 and is
 /// NUL-terminated for a filesystem socket; in Linux's abstract namespace
-/// the FIRST byte is NUL and the rest is significant, so it cannot simply
-/// be truncated at the first NUL.
+/// the FIRST byte is NUL and every byte after it up to the address length
+/// is part of the name -- trailing NULs included, so `b"\0name\0\0"` and
+/// `b"\0name"` are two different sockets. The name is therefore returned
+/// exactly as long as `buf`, as CPython's `makesockaddr` does: callers
+/// pass the exact length the kernel reported, never a padded buffer.
 pub fn parse_unix_sockaddr(buf: &[u8]) -> Option<Vec<u8>> {
     const AF_UNIX_FAMILY: i32 = 1;
     if buf.len() < 2 || u16::from_ne_bytes([buf[0], buf[1]]) as i32 != AF_UNIX_FAMILY {
@@ -85,8 +88,7 @@ pub fn parse_unix_sockaddr(buf: &[u8]) -> Option<Vec<u8>> {
     }
     let path = &buf[2..];
     if path.first() == Some(&0) {
-        let end = path.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-        return Some(path[..end].to_vec());
+        return Some(path.to_vec());
     }
     let end = path.iter().position(|&b| b == 0).unwrap_or(path.len());
     Some(path[..end].to_vec())
@@ -240,6 +242,33 @@ mod imp {
         any_name_of(sock, libc::getpeername)
     }
 
+    /// POLLRDHUP reports the peer's FIN even with unread data ahead of it,
+    /// which is the point: the caller is not reading that data.
+    pub fn peer_state(sock: RawSocket) -> PeerState {
+        let mut pfd = libc::pollfd { fd: sock as i32, events: libc::POLLRDHUP, revents: 0 };
+        if unsafe { libc::poll(&mut pfd, 1, 0) } <= 0 {
+            return PeerState::Open;
+        }
+        if pfd.revents & libc::POLLERR != 0 {
+            let mut err: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    sock as i32,
+                    libc::SOL_SOCKET,
+                    libc::SO_ERROR,
+                    (&mut err as *mut libc::c_int).cast(),
+                    &mut len,
+                )
+            };
+            return PeerState::Failed(if rc == 0 && err != 0 { err as u32 } else { libc::ECONNRESET as u32 });
+        }
+        if pfd.revents & (libc::POLLRDHUP | libc::POLLHUP) != 0 {
+            return PeerState::Finished;
+        }
+        PeerState::Open
+    }
+
     pub fn sockname_any(sock: RawSocket) -> io::Result<Addr> {
         any_name_of(sock, libc::getsockname)
     }
@@ -258,9 +287,10 @@ mod imp {
     use super::*;
     use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
     use windows_sys::Win32::Networking::WinSock::{
-        bind as ws_bind, closesocket, getpeername, getsockname, listen as ws_listen, setsockopt, shutdown,
-        WSAGetLastError, WSAIoctl, WSASocketW, IPPROTO_TCP, SD_SEND, SOCKADDR, SOCKET_ERROR, SOL_SOCKET,
-        SO_KEEPALIVE, TCP_NODELAY, WSAEINVAL, WSA_FLAG_OVERLAPPED,
+        bind as ws_bind, closesocket, getpeername, getsockname, listen as ws_listen, recv, setsockopt,
+        shutdown, WSAGetLastError, WSAIoctl, WSAPoll, WSASocketW, IPPROTO_TCP, MSG_PEEK, POLLERR, POLLHUP,
+        POLLRDNORM, SD_SEND, SOCKADDR, SOCKET_ERROR, SOL_SOCKET, SO_KEEPALIVE, TCP_NODELAY, WSAECONNRESET,
+        WSAEINVAL, WSAPOLLFD, WSA_FLAG_OVERLAPPED,
     };
 
     fn wsa_err() -> io::Error {
@@ -439,6 +469,32 @@ mod imp {
         unsafe { closesocket(sock) };
     }
 
+    /// WSAPoll first, so the peek below can never block (an IOCP socket
+    /// is in blocking mode). Winsock has no POLLRDHUP: a FIN behind unread
+    /// data shows only as readable, and is seen once that data has been.
+    pub fn peer_state(sock: RawSocket) -> PeerState {
+        let mut pfd = WSAPOLLFD { fd: sock, events: POLLRDNORM, revents: 0 };
+        if unsafe { WSAPoll(&mut pfd, 1, 0) } <= 0 {
+            return PeerState::Open;
+        }
+        let revents = pfd.revents;
+        if revents & POLLERR != 0 {
+            return PeerState::Failed(WSAECONNRESET as u32);
+        }
+        if revents & POLLHUP != 0 {
+            return PeerState::Finished;
+        }
+        if revents & POLLRDNORM == 0 {
+            return PeerState::Open;
+        }
+        let mut byte = 0u8;
+        match unsafe { recv(sock, &mut byte, 1, MSG_PEEK) } {
+            0 => PeerState::Finished,
+            n if n > 0 => PeerState::Open,
+            _ => PeerState::Failed(unsafe { WSAGetLastError() } as u32),
+        }
+    }
+
     /// AF_UNIX transports are POSIX-only here (R-057), so on Windows the
     /// "any" forms are just the Internet ones.
     pub fn peername_any(sock: RawSocket) -> io::Result<Addr> {
@@ -472,8 +528,21 @@ mod imp {
     }
 }
 
+/// What a socket's peer has done, as far as can be told without reading
+/// (`peer_state`): for a connection whose reading is paused, which would
+/// otherwise never learn that its peer has gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerState {
+    /// Nothing seen: still connected, or not knowable yet.
+    Open,
+    /// The peer has finished sending (its FIN).
+    Finished,
+    /// The connection failed (a reset); the OS error code.
+    Failed(u32),
+}
+
 pub use imp::{
-    bind, close, create_tcp, listen, peername, peername_any, set_fastopen, set_keepalive,
+    bind, close, create_tcp, listen, peer_state, peername, peername_any, set_fastopen, set_keepalive,
     set_loopback_fast_path, set_nodelay, set_reuse_addr, set_reuse_port, set_v6only, shutdown_send, sockname,
     sockname_any,
 };
@@ -511,6 +580,39 @@ mod tests {
         assert_eq!(sa.buf[24..28], 7u32.to_ne_bytes());
         let back = parse_sockaddr(&sa.buf[..sa.len]).unwrap();
         assert_eq!(back, addr, "round trip keeps the tuple's flowinfo");
+    }
+
+    fn unix_sockaddr(path: &[u8]) -> Vec<u8> {
+        let mut buf = 1u16.to_ne_bytes().to_vec(); // AF_UNIX
+        buf.extend_from_slice(path);
+        buf
+    }
+
+    /// Every byte of an abstract name up to the address length is part of
+    /// it, trailing NULs included; a filesystem path still ends at its NUL.
+    #[test]
+    fn abstract_unix_names_keep_their_trailing_nuls() {
+        let name = b"\0name\0\0";
+        assert_eq!(parse_unix_sockaddr(&unix_sockaddr(name)), Some(name.to_vec()));
+        assert_eq!(parse_unix_sockaddr(&unix_sockaddr(b"\0")), Some(b"\0".to_vec()), "autobind's empty name");
+        assert_eq!(parse_unix_sockaddr(&unix_sockaddr(b"/tmp/s\0")), Some(b"/tmp/s".to_vec()));
+        assert_eq!(parse_unix_sockaddr(&unix_sockaddr(b"")), Some(Vec::new()), "unnamed");
+    }
+
+    /// The same through the kernel: `getsockname` reports the exact length,
+    /// and the name comes back as bound.
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore = "Miri models AF_INET and AF_INET6 sockets only")]
+    #[test]
+    fn abstract_unix_sockname_round_trips() {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::io::AsRawFd;
+        let name = format!("cadeloop-netsys-{}\0\0", std::process::id()).into_bytes();
+        let addr = std::os::unix::net::SocketAddr::from_abstract_name(&name).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind_addr(&addr).unwrap();
+        let mut want = vec![0u8];
+        want.extend_from_slice(&name);
+        assert_eq!(sockname_any(listener.as_raw_fd() as RawSocket).unwrap(), Addr::Unix(want));
     }
 
     #[test]

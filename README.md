@@ -624,6 +624,7 @@ Each is a `serve()`/`Config()` keyword, a CLI flag (`max_body` →
 | `backend` | `"auto"` | As in loop mode; `"rio"` also needs `CADELOOP_ALLOW_EXPERIMENTAL_RIO=1`. |
 | `eager_tasks` | `True` | Start each handler inside the tick that parsed its request. |
 | `gc_mode`, `warmup` | `"freeze"`, `1000` | [Garbage collection](#garbage-collection). |
+| `gc_threshold` | `None` | Young-generation threshold for `gc.set_threshold()`; `None` leaves Python's (700 on 3.11, 2000 on 3.13) alone. |
 
 **Requests and connections**
 
@@ -636,6 +637,7 @@ Each is a `serve()`/`Config()` keyword, a CLI flag (`max_body` →
 | `write_high_water`, `write_low_water` | `65536`, `16384` | `send()` waits above the high mark until below the low. |
 | `accept_pool`, `tfo` | `64`, `False` | As in loop mode. |
 | `ws_compression` | `False` | [permessage-deflate](#websockets). |
+| `ws_ping_interval`, `ws_ping_timeout` | `20.0`, `20.0` | Ping a WebSocket peer silent for this long; fail the connection (1011) if nothing arrives within the timeout. `None` or `0` disables either. |
 
 **TLS**
 
@@ -833,6 +835,14 @@ FastAPI, one worker, Linux, fixed request rate:
 | | `refreeze` | 7.1 ms | 26.5 ms | 5.9% |
 | same, plus 200 objects replaced per request | `freeze` | 1,611 ms | 4,698 ms | 57% |
 | | `refreeze` | 7.4 ms | 21.2 ms | 13.9% |
+
+`gc_threshold` raises the number of allocations between young collections.
+Where a handler builds thousands of objects per request and the process
+also holds a large heap built after startup, `gc_threshold=10000` with
+`freeze` took the time in the collector from 50% to 0% and the p99 from
+33 ms to 1.1 ms; the price is that cyclic garbage waits longer to be
+collected. The thresholds in force are under `gc.thresholds` in the stats
+endpoint.
 
 `refreeze` is not the default because a frozen object that later becomes
 cyclic garbage is never freed. Collector timings are under `gc` in the stats

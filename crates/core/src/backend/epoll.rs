@@ -634,9 +634,10 @@ impl EpollBackend {
         let op_slot = if write_side { &mut entry.write_op } else { &mut entry.read_op };
         let Some(id) = *op_slot else { return false };
         // Buffer size of a recv op, read before `attempt` releases the slot
-        // (feeds the drained-socket heuristic below).
+        // (feeds the drained-socket heuristic below); None for a recvfrom.
         let recv_len = self.slab.get(id).and_then(|s| match s.data.pending {
-            Pending::Recv { len, .. } => Some(len),
+            Pending::Recv { len, .. } => Some(Some(len)),
+            Pending::RecvFrom { .. } => Some(None),
             _ => None,
         });
         if let Some((bytes, os_error)) = self.attempt(id) {
@@ -645,10 +646,14 @@ impl EpollBackend {
                 *op_slot = None;
                 // A short read means the socket buffer is drained: the next
                 // post_recv should park straight away instead of paying a
-                // speculative recv that will EAGAIN (ADR-20).
+                // speculative recv that will EAGAIN (ADR-20). A datagram
+                // (recvfrom) says nothing either way about the ones behind
+                // it, so one received counts as a full read: the next post
+                // probes, unless probes have been missing (ADR-35).
                 if let Some(len) = recv_len {
-                    entry.drained = os_error == 0 && bytes < len;
-                    entry.filled = os_error == 0 && bytes >= len;
+                    let ok = os_error == 0;
+                    entry.drained = ok && len.is_some_and(|len| bytes < len);
+                    entry.filled = ok && len.is_none_or(|len| bytes >= len);
                 }
             }
             // Lazy: leave the kernel mask armed — the transport re-posts
@@ -826,8 +831,31 @@ impl IoBackend for EpollBackend {
                 accepted: -1,
             };
         }
+        // The adaptive probe of `post_recv` (ADR-35), with every datagram
+        // received taken for a full read. The endpoint re-posts its receive
+        // as soon as a datagram is in, and the inline recvfrom that always
+        // followed came back EAGAIN whenever the traffic was one datagram
+        // at a time: a failed syscall per datagram received (8,002
+        // recvfrom, 4,002 of them failing, for 2,000 round trips of a UDP
+        // ping-pong, where asyncio makes 4,000). After two misses in a row
+        // the post parks instead, and level-triggered epoll reports the
+        // socket at the next poll. Not "drained" after every datagram, as a
+        // short stream read is: a burst queued behind it is then drained
+        // by these probes -- which deliver without a kernel poll, inside
+        // the reactor's poll-skip window as well -- where parking after
+        // each one left it at a datagram per poll, a few thousand a second
+        // on a busy loop.
+        if self.fds.get_mut(fd).is_some_and(FdEntry::skip_probe) {
+            return self.park(id, fd, false);
+        }
         match self.attempt(id) {
             Some((bytes, err)) => {
+                if err == 0 {
+                    let entry = self.fds.entry(fd);
+                    entry.drained = false;
+                    entry.filled = true;
+                    entry.probe_misses = 0;
+                }
                 self.slab.complete(id);
                 if err != 0 {
                     self.slab.release(id);
@@ -835,7 +863,15 @@ impl IoBackend for EpollBackend {
                 self.inline_completions.push(Completion::Io { op: id, bytes, os_error: err });
                 Ok(id)
             }
-            None => self.park(id, fd, false),
+            None => {
+                if let Some(entry) = self.fds.get_mut(fd) {
+                    if entry.filled {
+                        entry.probe_misses = entry.probe_misses.saturating_add(1);
+                        self.recv_probe_misses += 1;
+                    }
+                }
+                self.park(id, fd, false)
+            }
         }
     }
 
@@ -1600,5 +1636,110 @@ mod tests {
         };
         assert!(second > 0 && second < rest[0].len, "{second}");
         b.detach_socket(fd as RawSocket);
+    }
+
+    /// A UDP socket registered with a fresh backend, and a peer connected
+    /// to it.
+    fn udp_pair() -> (EpollBackend, RawSocket, std::net::UdpSocket) {
+        let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.set_nonblocking(true).unwrap();
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.connect(s.local_addr().unwrap()).unwrap();
+        let mut b = EpollBackend::new().unwrap();
+        let fd = s.into_raw_fd() as RawSocket;
+        b.register_socket(fd).unwrap();
+        (b, fd, peer)
+    }
+
+    /// One datagram in flight at a time, as a ping-pong has it: posted,
+    /// then sent, then reaped.
+    fn datagram_round_trips(b: &mut EpollBackend, s: RawSocket, peer: &std::net::UdpSocket, n: u8) {
+        let mut buf = [0u8; 2048];
+        for i in 0..n {
+            let op = b.post_recv_from(s, buf.as_mut_ptr(), buf.len() as u32).unwrap();
+            peer.send(&[i; 32]).unwrap();
+            let out = drain(b, Duration::from_secs(2));
+            assert_eq!(out, vec![Completion::Io { op, bytes: 32, os_error: 0 }]);
+            assert_eq!(buf[..32], [i; 32]);
+            assert!(b.take_recv_from_addr(op).is_some());
+        }
+    }
+
+    #[test]
+    fn datagram_receives_stop_probing_when_nothing_follows() {
+        // Every datagram received was followed by an inline recvfrom that
+        // came back EAGAIN: a failed syscall per datagram of a ping-pong.
+        let (mut b, s, peer) = udp_pair();
+        datagram_round_trips(&mut b, s, &peer, 100);
+        assert!(b.fds.get(s as RawFd).unwrap().probe_misses >= PROBE_MISS_LIMIT, "the probe never adapted");
+        let most = PROBE_MISS_LIMIT as u64 + 100 / PROBE_EVERY as u64 + 1;
+        assert!(b.recv_probe_misses <= most, "{} of 100 probes made and missed", b.recv_probe_misses);
+        b.detach_socket(s);
+        unsafe { libc::close(s as RawFd) };
+    }
+
+    #[test]
+    fn a_skipped_datagram_probe_loses_nothing() {
+        let (mut b, s, peer) = udp_pair();
+        datagram_round_trips(&mut b, s, &peer, 8);
+        // Waiting before the post, which then parks without looking: the
+        // next poll reports the socket all the same.
+        peer.send(b"one").unwrap();
+        peer.send(b"two").unwrap();
+        let mut buf = [0u8; 2048];
+        let mut seen: Vec<Vec<u8>> = Vec::new();
+        while seen.len() < 2 {
+            let op = b.post_recv_from(s, buf.as_mut_ptr(), buf.len() as u32).unwrap();
+            match drain(&mut b, Duration::from_secs(2)).as_slice() {
+                [Completion::Io { op: done, bytes, os_error: 0 }] if *done == op => {
+                    seen.push(buf[..*bytes as usize].to_vec());
+                }
+                other => panic!("{other:?}"),
+            }
+            b.take_recv_from_addr(op);
+        }
+        assert_eq!(seen, [b"one".to_vec(), b"two".to_vec()]);
+        b.detach_socket(s);
+        unsafe { libc::close(s as RawFd) };
+    }
+
+    #[test]
+    fn a_burst_of_datagrams_is_read_without_a_poll_apiece() {
+        // Datagrams queued behind the one just read are taken by the
+        // re-post's own recvfrom -- staged, with no epoll_wait each -- so a
+        // burst drains as fast as the endpoint re-posts.
+        let (mut b, s, peer) = udp_pair();
+        let n = 4 * PROBE_EVERY as usize;
+        for i in 0..n {
+            peer.send(&(i as u32).to_be_bytes()).unwrap();
+        }
+        let mut buf = [0u8; 2048];
+        let mut op = b.post_recv_from(s, buf.as_mut_ptr(), buf.len() as u32).unwrap();
+        let mut got = Vec::new();
+        let mut inline = 0;
+        while got.len() < n {
+            let out = match b.take_staged_op(op) {
+                Some(done) => {
+                    inline += 1;
+                    vec![done]
+                }
+                None => drain(&mut b, Duration::from_secs(2)),
+            };
+            for c in out {
+                assert!(
+                    matches!(c, Completion::Io { op: done, bytes: 4, os_error: 0 } if done == op),
+                    "{c:?}"
+                );
+                got.push(u32::from_be_bytes(buf[..4].try_into().unwrap()));
+                b.take_recv_from_addr(op);
+                if got.len() < n {
+                    op = b.post_recv_from(s, buf.as_mut_ptr(), buf.len() as u32).unwrap();
+                }
+            }
+        }
+        assert_eq!(got, (0..n as u32).collect::<Vec<_>>());
+        assert!(inline >= n - 1, "{inline} of {n} datagrams read inline");
+        b.detach_socket(s);
+        unsafe { libc::close(s as RawFd) };
     }
 }

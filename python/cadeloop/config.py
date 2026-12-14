@@ -66,8 +66,16 @@ _INT_FIELDS = {
     "write_low_water": (0, _USIZE_MAX),
     "ssl_cert_reqs": (0, 2),
 }
-_OPTIONAL_INT_FIELDS = {"max_body": (0, _USIZE_MAX), "stats_endpoint": (1, 65535)}
+# gc_threshold: gc.set_threshold() takes a C int, and 0 would turn
+# automatic collection off -- which is gc_mode="disable", said plainly.
+_OPTIONAL_INT_FIELDS = {
+    "max_body": (0, _USIZE_MAX),
+    "stats_endpoint": (1, 65535),
+    "gc_threshold": (1, 2**31 - 1),
+}
 _FLOAT_FIELDS = ("request_line_timeout", "keepalive_idle", "grace", "dns_cache_ttl")
+# Seconds, where None (or 0) turns the feature off.
+_OPTIONAL_FLOAT_FIELDS = ("ws_ping_interval", "ws_ping_timeout")
 
 
 def _checked_int(name, value):
@@ -130,6 +138,19 @@ class Config:
     # gc.freeze() takes in what the first requests built lazily (route and
     # template caches, compiled statements); 0 freezes at startup only.
     warmup: int = 1000
+    # R-075: generation 0's collection threshold once startup is done --
+    # gc.set_threshold()'s first value, in every worker; the other two
+    # stay as they are, and all three are put back when serve() returns.
+    # None leaves the interpreter's (700 on CPython 3.11-3.13). Raising it
+    # suits handlers that build thousands of objects per request and drop
+    # them by reference counting: the young collections such a request
+    # triggers find almost nothing to free, and each promotes what is
+    # still being built towards the next full collection. On ADR-43's
+    # workload (5,000 records built per request, 400,000 objects built
+    # after startup) with gc_mode="freeze", 10_000 took the time in the
+    # collector from 50% to 0% and the p99 from 33 ms to 1.1 ms. The
+    # price: cyclic garbage waits for more allocations to be collected.
+    gc_threshold: int | None = None
     # --- HTTP engine (R-080) ----------------------------------------------
     max_header_bytes: int = 64 * 1024
     max_headers: int = 100
@@ -146,6 +167,15 @@ class Config:
     # message of 1 KiB to 1 MiB, in exchange for bandwidth. It is negotiated
     # without context takeover, so it costs no memory per connection.
     ws_compression: bool = False
+    # WebSocket keepalive, uvicorn's names and defaults: a Ping after this
+    # many seconds without a frame from the peer, and the connection failed
+    # (1011, which the application's websocket.disconnect reports) when
+    # nothing arrives within ws_ping_timeout after it. Without it a peer
+    # that vanished without closing (a dropped NAT mapping, a suspended
+    # laptop) held its socket and the application's task for good. None
+    # or 0 disables either: no Pings at all, or Pings that never fail.
+    ws_ping_interval: float | None = 20.0
+    ws_ping_timeout: float | None = 20.0
     # --- transports ---------------------------------------------------------
     write_high_water: int = 64 * 1024  # R-122 backpressure defaults
     write_low_water: int = 16 * 1024
@@ -292,6 +322,16 @@ class Config:
                 raise ValueError(f"{field} must be a finite number, got {value!r}")
             if value < 0:
                 raise ValueError(f"{field} must be >= 0")
+            setattr(self, field, value)
+        for field in _OPTIONAL_FLOAT_FIELDS:
+            value = getattr(self, field)
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, numbers.Real):
+                raise TypeError(f"{field} must be a number or None, got {type(value).__name__}")
+            value = float(value)
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{field} must be None or a finite number >= 0, got {value!r}")
             setattr(self, field, value)
         # (Non-negative watermarks are checked above, BEFORE this ordering:
         # `write_low_water=-1, write_high_water=0` is ordered, and the
