@@ -653,9 +653,9 @@ def test_a_forced_stop_is_not_reported_as_exceeding_grace(caplog):
 # --------------------------------------------------------------------- #
 
 
-def _cycles_per_call(loop, op, n=100):
+def _cycles_per_call(loop, op, n=100, warm=3):
     async def main():
-        for _ in range(3):
+        for _ in range(warm):
             await op()
         gc.collect()
         gc.disable()
@@ -667,6 +667,11 @@ def _cycles_per_call(loop, op, n=100):
             gc.enable()
 
     return loop.run_until_complete(main())
+
+
+# Windows retries a refused loopback connect for about 2 s before it
+# reports the refusal: a hundred of them outlast any test timeout.
+_REFUSALS = {"n": 5, "warm": 1} if sys.platform == "win32" else {}
 
 
 def _dead_port():
@@ -688,7 +693,7 @@ def test_a_refused_create_connection_leaves_no_cycle():
             raise AssertionError("connected to a closed port")
 
     try:
-        assert _cycles_per_call(loop, refused) == 0
+        assert _cycles_per_call(loop, refused, **_REFUSALS) == 0
     finally:
         loop.close()
 
@@ -710,7 +715,7 @@ def test_a_refused_sock_connect_leaves_no_cycle():
             sock.close()
 
     try:
-        assert _cycles_per_call(loop, refused) == 0
+        assert _cycles_per_call(loop, refused, **_REFUSALS) == 0
     finally:
         loop.close()
 
