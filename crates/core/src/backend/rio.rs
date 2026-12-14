@@ -741,6 +741,11 @@ impl IoBackend for RioBackend {
     // has_io_interest deliberately not overridden: the RIO scaffold keeps
     // the conservative default (always poll) until it is hardware-validated.
 
+    fn take_staged_send_to(&mut self, op: OpId) -> Option<Completion> {
+        // Datagram sends go through the IOCP half (`post_send_to`).
+        self.inner.take_staged_send_to(op)
+    }
+
     fn take_staged(&mut self, out: &mut Vec<Completion>) -> usize {
         // Only the IOCP half's never-queued inline completions; the CQ is
         // left to `poll`, whose notification bookkeeping owns it.

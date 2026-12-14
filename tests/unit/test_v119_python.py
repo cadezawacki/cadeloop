@@ -224,7 +224,8 @@ def test_a_console_close_waits_for_the_loop_to_close(fake_console, event):
         loop.close()
     thread.join(5)
     assert outcome["rc"] == 1 and outcome["closed"], outcome
-    assert 0.3 <= outcome["took"] < 2.0, outcome
+    # 0.25, not 0.3: the Windows clock ticks in ~16 ms steps.
+    assert 0.25 <= outcome["took"] < 2.0, outcome
 
 
 def test_a_console_close_never_waits_where_it_cannot_be_answered(fake_console):
@@ -399,15 +400,23 @@ def test_spawn_supervisor_forces_the_stop_on_a_second_interrupt(monkeypatch, cap
 
     workers, port = _fake_pool(monkeypatch, drain=60.0)
 
+    def interrupt():
+        # On Windows os.kill(pid, SIGINT) is TerminateProcess: it would end
+        # the test run. raise_signal trips the same handler there.
+        if sys.platform == "win32":
+            signal.raise_signal(signal.SIGINT)
+        else:
+            os.kill(os.getpid(), signal.SIGINT)
+
     def person():
         while len(workers) != 2:
             time.sleep(0.005)
         time.sleep(0.1)
-        os.kill(os.getpid(), signal.SIGINT)
+        interrupt()
         while not all(w.proc.stop_at for w in workers):
             time.sleep(0.005)
         time.sleep(0.1)
-        os.kill(os.getpid(), signal.SIGINT)
+        interrupt()
 
     thread = threading.Thread(target=person, daemon=True)
     thread.start()

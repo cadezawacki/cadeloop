@@ -2166,6 +2166,18 @@ impl IoBackend for IocpBackend {
         self.wake_only = fd;
     }
 
+    fn take_staged_send_to(&mut self, op: OpId) -> Option<Completion> {
+        // The datagram send that `post_send_to` finished inline
+        // (`complete_inline`): its slot is already retired to the
+        // quarantine, so handing the completion over here only keeps the
+        // next poll from delivering it. A send on a socket that is not in
+        // skip mode completes through the port and is not found here.
+        match self.inline_completions.last() {
+            Some(Completion::Io { op: staged, .. }) if *staged == op => self.inline_completions.pop(),
+            _ => None,
+        }
+    }
+
     fn take_staged(&mut self, out: &mut Vec<Completion>) -> usize {
         // R-031 inline completions were never queued to the port: handing
         // them over needs no GetQueuedCompletionStatusEx.

@@ -2182,8 +2182,9 @@ fn dgram_send_now(
             // straight to the socket and loses none. A send finished at post
             // is settled here instead -- its failure reported as the
             // completion would have reported it -- and the next one goes
-            // out at once (IOCP stages nothing: there it stays in flight).
-            match backend.take_staged_op(op) {
+            // out at once. On IOCP too, where a WSASendTo on a socket in
+            // skip-completion mode finishes inside the post as well.
+            match backend.take_staged_send_to(op) {
                 Some(Completion::Io { os_error, .. }) => {
                     if os_error != 0
                         && !is_cancelled_error(os_error)
