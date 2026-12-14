@@ -4165,6 +4165,8 @@ fn event_label(py: Python<'_>, net: &NetState, event: &NetEvent) -> EventLabel {
         NetEvent::PipeReadDone { .. } | NetEvent::PipeWriteDone { .. } => {
             EventLabel { name: "pipe I/O", callback: None, transport: None }
         }
+        // The Python access-log sink or tap, when there is one.
+        NetEvent::AccessRecord(_) => EventLabel { name: "access log", callback: None, transport: None },
     }
 }
 
