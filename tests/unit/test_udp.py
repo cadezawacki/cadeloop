@@ -345,9 +345,8 @@ def test_a_port_unreachable_report_waiting_on_the_socket_does_not_stop_the_endpo
     becomes an endpoint, and raised the error out of
     create_datagram_endpoint(sock=...). It is a report about one datagram,
     and the endpoint goes on receiving. (CPython's test for gh-127057, which
-    only 3.13's suite carries.) The socket is not connected, and Linux --
-    and asyncio's selector loop with it -- reports nothing to such a
-    socket, so neither does the endpoint on Windows."""
+    only 3.13's suite carries, and which requires the error_received call;
+    other systems report nothing on an unconnected socket.)"""
     received = loop.create_future()
     errors = []
 
@@ -378,7 +377,10 @@ def test_a_port_unreachable_report_waiting_on_the_socket_does_not_stop_the_endpo
         await asyncio.sleep(0.01)
 
     loop.run_until_complete(main())
-    assert errors == []
+    if sys.platform == "win32":
+        assert [type(e) for e in errors] == [ConnectionResetError]
+    else:
+        assert errors == []
 
 
 def test_datagram_write_buffer_size_is_reported(loop):

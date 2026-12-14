@@ -10,7 +10,7 @@ usage documentation is in the [README](../README.md).
 | TLS: native termination (`serve(ssl=...)`, https/wss), client `ssl=` / `start_tls` | ✅ tested |
 | `sock_*`, `add_reader` / `add_writer`, signals | ✅ tested; on Windows `add_reader` also takes pipes, `add_writer` sockets only (ADR-52) |
 | `connect_read_pipe` / `connect_write_pipe` | ✅ tested; on Windows overlapped and plain (`os.pipe()`, `subprocess`) pipes |
-| UDP (`create_datagram_endpoint`) | ✅ tested; `pause_reading()` / `resume_reading()` work as on a stream transport (asyncio's datagram transports have neither); `AF_UNIX` datagrams up to 256 KiB; a port-unreachable reply is reported through `error_received()` on Windows as on Linux |
+| UDP (`create_datagram_endpoint`) | ✅ tested; `pause_reading()` / `resume_reading()` work as on a stream transport (asyncio's datagram transports have neither); `AF_UNIX` datagrams up to 256 KiB; a closed port is reported to a connected endpoint as `ConnectionRefusedError` on Windows as on Linux (an unconnected endpoint on Windows gets `ConnectionResetError`, as with asyncio's proactor loop) |
 | WebSockets (RFC 6455, native engine; `permessage-deflate` with `ws_compression`) | ✅ tested |
 | Native HTTP/1.1 + ASGI engine, lifespan, CLI | ✅ tested (Starlette, FastAPI) |
 | Multi-worker (`workers > 1`) | ✅ tested (fork + `SO_REUSEPORT`; spawned workers, each with a duplicate of the supervisor's listener, on Windows) |

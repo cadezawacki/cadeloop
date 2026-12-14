@@ -1997,28 +1997,23 @@ fn dgram_error_is_a_report(e: &io::Error) -> bool {
 }
 
 /// What a report (`dgram_error_is_a_report`) about the endpoint's earlier
-/// datagram tells its protocol: `error_received` with this code, or, for
-/// None, nothing at all -- the endpoint just goes on receiving.
+/// datagram tells its protocol: `error_received` with this code.
 ///
 /// Linux reports an ICMP error to a connected UDP socket only, a closed
-/// port as ECONNREFUSED; an unconnected one never hears of it, and nor
-/// does an asyncio selector loop's endpoint. Windows reports it to both,
-/// a closed port as WSAECONNRESET, so every reply to a client that had
-/// gone away made an unconnected server's endpoint call error_received
-/// with a ConnectionResetError no other platform raises. Decided here,
-/// where the report arrives, and not by turning the reports off when the
-/// endpoint is made (SIO_UDP_CONNRESET, as libuv does): that switch takes
-/// them from a connected socket as well, which is still owed them, it
-/// leaves the time-exceeded report (WSAENETRESET) on, and a socket can be
-/// connected after the fact -- asked at the time, connected is whatever
-/// the socket is then.
+/// port as ECONNREFUSED. Windows reports it to an unconnected one as
+/// well, and says WSAECONNRESET for both. A connected endpoint is told
+/// the way Linux tells it, ConnectionRefusedError, so the same client
+/// code handles a closed port on both systems. An unconnected endpoint is
+/// told what Windows said, ConnectionResetError: that is what asyncio's
+/// proactor loop passes to error_received, and CPython 3.13's own
+/// test_datagram_recvfrom_connection_reset_recovers requires the call.
+/// (Dropping it, to match Linux's silence there, failed that test.)
 #[cfg(windows)]
 fn dgram_report(sock: RawSocket, err: u32) -> Option<u32> {
     const WSAECONNRESET: u32 = 10054;
     const WSAECONNREFUSED: u32 = 10061;
-    netsys::peername_any(sock).ok()?;
-    // A closed port, said as Linux says it: ConnectionRefusedError.
-    Some(if err == WSAECONNRESET { WSAECONNREFUSED } else { err })
+    let connected = netsys::peername_any(sock).is_ok();
+    Some(if connected && err == WSAECONNRESET { WSAECONNREFUSED } else { err })
 }
 
 #[cfg(not(windows))]

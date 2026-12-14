@@ -441,11 +441,12 @@ def test_fast_callbacks_and_debug_off_report_nothing(loop, caplog):
 # --------------------------------------------------------------------- #
 
 
-def test_an_unconnected_endpoint_is_not_told_of_a_closed_port(loop):
+def test_an_unconnected_endpoint_goes_on_receiving_past_a_closed_port(loop):
     """Linux reports no ICMP error to an unconnected UDP socket, so neither
-    does asyncio's selector loop. On Windows the report failed the next
-    receive with WSAECONNRESET, and every reply a server sent to a client
-    that had gone away came back as error_received(ConnectionResetError)."""
+    does asyncio's selector loop. Windows does, and the endpoint passes it
+    on as asyncio's proactor loop does: error_received with a
+    ConnectionResetError (CPython 3.13's own tests require the call).
+    Either way the endpoint keeps receiving."""
 
     async def main():
         t, p = await loop.create_datagram_endpoint(Collect, local_addr=("127.0.0.1", 0))
@@ -460,7 +461,10 @@ def test_an_unconnected_endpoint_is_not_told_of_a_closed_port(loop):
         return p.errors, p.data
 
     errors, data = loop.run_until_complete(main())
-    assert errors == []
+    if sys.platform == "win32":
+        assert {type(e) for e in errors} <= {ConnectionResetError}
+    else:
+        assert errors == []
     assert data == [b"ping"]
 
 
@@ -538,10 +542,11 @@ def test_sock_recvfrom_on_a_connected_socket_raises_connection_refused(loop, int
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows reports ICMP errors to unconnected sockets")
-def test_reports_waiting_on_a_windows_socket_do_not_reach_an_unconnected_endpoint(loop):
+def test_reports_waiting_on_a_windows_socket_do_not_stop_an_unconnected_endpoint(loop):
     """Several reports already waiting when the socket becomes an endpoint
-    (each fails a WSARecvFrom at once): all dropped, and the endpoint
-    receives."""
+    (each fails a WSARecvFrom at once): each is an error_received with
+    what Windows said, as asyncio's proactor loop makes it, and the
+    endpoint receives."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setblocking(False)
     sock.bind(("127.0.0.1", 0))
@@ -560,4 +565,5 @@ def test_reports_waiting_on_a_windows_socket_do_not_reach_an_unconnected_endpoin
         await p.lost
         return p.errors
 
-    assert loop.run_until_complete(main()) == []
+    errors = loop.run_until_complete(main())
+    assert errors and {type(e) for e in errors} == {ConnectionResetError}
