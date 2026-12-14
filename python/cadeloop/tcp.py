@@ -172,15 +172,29 @@ def _check_ssl_socket(sock):
 def _port_unreachable(sock, exc):
     """Whether `exc`, raised by a receive on `sock`, is Windows reporting
     the ICMP "port unreachable" that an earlier datagram from the socket
-    drew. A plain receive gets that report as WSAECONNRESET. asyncio's
-    proactor gets it as ERROR_PORT_UNREACHABLE on the receive it posted
-    and returns an empty datagram from no address in its place; the
-    socket keeps working."""
+    drew. A plain receive gets that report as WSAECONNRESET; the socket
+    keeps working (`_port_unreachable_error` says what it stands for)."""
     return (
         sys.platform == "win32"
         and isinstance(exc, ConnectionResetError)
         and sock.type == socket.SOCK_DGRAM
     )
+
+
+def _port_unreachable_error(sock):
+    """What the receive that got a port-unreachable report on Windows
+    raises on Linux, where asyncio's selector loop makes it: for a
+    connected socket ConnectionRefusedError, and for an unconnected one
+    nothing -- Linux reports no ICMP error to an unconnected socket, so the
+    receive waits on for a datagram (None). asyncio's proactor returns an
+    empty datagram from no address for both, which a caller cannot tell
+    from a real empty datagram, and on a connected socket hides the
+    refusal Linux raises."""
+    try:
+        sock.getpeername()
+    except OSError:
+        return None
+    return ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")
 
 
 # socket()-creation failures that CPython's create_server treats as
@@ -1466,7 +1480,9 @@ class TcpSurface:
         except ConnectionResetError as exc:
             if not _port_unreachable(sock, exc):
                 raise
-            return b"", None
+            refused = _port_unreachable_error(sock)
+            if refused is not None:
+                raise refused from None
         fut = self.create_future()
         fd = sock.fileno()
 
@@ -1480,10 +1496,11 @@ class TcpSurface:
             except (SystemExit, KeyboardInterrupt):
                 raise
             except BaseException as exc:
-                if _port_unreachable(sock, exc):
-                    fut.set_result((b"", None))
-                else:
+                if not _port_unreachable(sock, exc):
                     fut.set_exception(exc)
+                elif (refused := _port_unreachable_error(sock)) is not None:
+                    fut.set_exception(refused)
+                # else: a report the socket is not owed; wait on.
             else:
                 fut.set_result(result)
 
@@ -1504,7 +1521,9 @@ class TcpSurface:
         except ConnectionResetError as exc:
             if not _port_unreachable(sock, exc):
                 raise
-            return 0, None
+            refused = _port_unreachable_error(sock)
+            if refused is not None:
+                raise refused from None
         fut = self.create_future()
         fd = sock.fileno()
 
@@ -1518,10 +1537,11 @@ class TcpSurface:
             except (SystemExit, KeyboardInterrupt):
                 raise
             except BaseException as exc:
-                if _port_unreachable(sock, exc):
-                    fut.set_result((0, None))
-                else:
+                if not _port_unreachable(sock, exc):
                     fut.set_exception(exc)
+                elif (refused := _port_unreachable_error(sock)) is not None:
+                    fut.set_exception(refused)
+                # else: a report the socket is not owed; wait on.
             else:
                 fut.set_result(result)
 
@@ -1728,6 +1748,7 @@ class _DatagramTransport(asyncio.DatagramTransport, asyncio.Transport):
         self._remote_addr = remote_addr
         self._did = None
         self._closing = False
+        self._paused = False
         self._extra = {}
 
     def _open(self):
@@ -1830,6 +1851,30 @@ class _DatagramTransport(asyncio.DatagramTransport, asyncio.Transport):
 
     def is_closing(self):
         return self._closing
+
+    # asyncio's selector datagram transport reads through its socket
+    # watcher, which these three remove and re-add; the inherited
+    # ReadTransport stubs raised NotImplementedError instead. Paused, the
+    # endpoint posts no receive, and a datagram its receive in flight
+    # still brings is held for resume_reading() rather than delivered.
+    def is_reading(self):
+        return not self._closing and not self._paused
+
+    def pause_reading(self):
+        if not self.is_reading():
+            return
+        self._paused = True
+        self._loop._core.udp_set_reading(self._did, False)
+        if self._loop.get_debug():
+            logger.debug("%r pauses reading", self)
+
+    def resume_reading(self):
+        if self._closing or not self._paused:
+            return
+        self._paused = False
+        self._loop._core.udp_set_reading(self._did, True)
+        if self._loop.get_debug():
+            logger.debug("%r resumes reading", self)
 
     def get_extra_info(self, name, default=None):
         return self._extra.get(name, default)

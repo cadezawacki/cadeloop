@@ -316,6 +316,30 @@ impl CoreLoop {
         net::schedule_pending_lost(py, self)
     }
 
+    /// `udp_set_reading`, carried out on this thread.
+    pub(crate) fn udp_set_reading_here(&self, py: Python<'_>, did: u64, reading: bool) -> PyResult<()> {
+        self.with_net(|net, reactor| net::udp_set_reading(net, reactor.backend_mut(), did, reading))?;
+        self.drain_graveyards(py)
+    }
+
+    /// `slow_callback_duration` in nanoseconds while the loop is in debug
+    /// mode, None otherwise: the transport events' dispatch times each
+    /// protocol callback against it (`net::dispatch_events`), as
+    /// `run_handles` times the ready callbacks.
+    pub(crate) fn slow_event_threshold_ns(&self) -> Option<u64> {
+        self.debug.load(Ordering::Relaxed).then(|| self.slow_callback_ns.load(Ordering::Relaxed))
+    }
+
+    /// Report a transport event's protocol callback that ran for `seconds`
+    /// (described by `what`) through the facade's slow-callback hook.
+    pub(crate) fn report_slow_event(&self, py: Python<'_>, what: &Bound<'_, PyAny>, seconds: f64) {
+        if let Some(hook) = self.slow_callback_hook.get() {
+            if let Err(e) = hook.call1(py, (what, seconds)) {
+                e.write_unraisable(py, Some(what));
+            }
+        }
+    }
+
     /// [`CoreLoop::with_net`] for read-only accessors that have an answer
     /// of their own when the state is out of reach -- another thread while
     /// the loop is parked in its poll, or a re-entered borrow
@@ -1555,6 +1579,17 @@ impl CoreLoop {
     /// Bytes queued behind a datagram endpoint's in-flight send (R-058).
     fn udp_queued_bytes(&self, did: u64) -> PyResult<usize> {
         self.with_net(|net, _| net::udp_queued_bytes(net, did))
+    }
+
+    /// `DatagramTransport.pause_reading()` (`reading=False`) and
+    /// `resume_reading()` (`reading=True`). Handed to the loop's thread
+    /// from another, as a close is (ADR-36).
+    fn udp_set_reading(slf: &Bound<'_, Self>, py: Python<'_>, did: u64, reading: bool) -> PyResult<()> {
+        let this = slf.get();
+        if this.belongs_on_loop_thread() {
+            return net::hand_over_dgram_set_reading(py, slf.as_unbound(), did, reading);
+        }
+        this.udp_set_reading_here(py, did, reading)
     }
 
     /// R-058 sendto. `addr` None = connected-mode send().

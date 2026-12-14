@@ -1127,10 +1127,11 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
 
     def _on_slow_callback(self, handle, seconds):
         # R-142: slow-callback warnings in debug mode, worded and formatted
-        # as asyncio's (a Task step names the task, not its __step).
-        logger.warning(
-            "Executing %s took %.3f seconds", base_events._format_handle(handle), seconds
-        )
+        # as asyncio's (a Task step names the task, not its __step). A
+        # transport event's protocol callback, which runs in no handle,
+        # comes described already.
+        what = handle if isinstance(handle, str) else base_events._format_handle(handle)
+        logger.warning("Executing %s took %.3f seconds", what, seconds)
 
     # ------------------------------------------------------------------ #
     # I/O surface — milestone-gated (see docs/roadmap.md)                #
