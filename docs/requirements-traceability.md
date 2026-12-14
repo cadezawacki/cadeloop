@@ -28,7 +28,7 @@ Status: ✅ implemented · 🔶 partial · 📅 planned (milestone) · 📝 docu
 | R-040..044 | RIO backend | 🔶 implemented: CQ+IOCP-notify (R-041), per-socket RQs (R-042), slab-region registration + send staging (R-043), 1024-batch dequeue + doubling CQ growth (R-044); bookkeeping unit-tested on Linux, FFI cross-compile-verified; Windows behavioral validation 📅 (gates auto-selection) | rio.rs, rio_util.rs |
 | R-050 | AbstractEventLoop surface + native fast paths | ✅ scheduling + TCP/server/sock_*/readers native; remaining gates: datagrams (M4), subprocess/pipes (M5), sendfile (R-036) | coreloop.rs, net.rs, loop.py |
 | R-051 | Subprocess gated (default off) | ✅ gate + message | config.py, loop.py |
-| R-052 | SIGINT/SIGBREAK handlers | 🔶 POSIX ✅ (EINTR-prompt); Windows SetConsoleCtrlHandler 📅 M4 | loop.py |
+| R-052 | SIGINT/SIGBREAK handlers | ✅ POSIX (EINTR-prompt); Windows `SetConsoleCtrlHandler` for Ctrl+Break, console close, logoff and shutdown, in the loop and in the spawn supervisor | loop.py, server.py |
 | R-053 | 4-ary timer heap, tombstones, >50% compaction | ✅ (proptested) | timer.rs |
 | R-054 | snapshot-batch dispatch (asyncio `_run_once` semantics; the 128 cap is gone: it broke `stop()`), vectorcall, bound-method cache | ✅ per-connection protocol methods cached at setup | ready.rs, reactor.rs, handles.rs, net.rs |
 | R-055 | DNS on the default executor (asyncio's; `set_default_executor` governs it), IP literals resolved without a lookup, opt-in TTL cache (`dns_cache`, on in `serve()`) | ✅ | loop.py, tcp.py |

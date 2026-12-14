@@ -346,7 +346,7 @@ pub trait IoBackend {
     /// send as in flight until the next poll, so a burst drained one
     /// datagram per loop iteration and was dropped with ENOBUFS past
     /// 1 MiB queued. Stream sends keep their path on the completion
-    /// backends (ADR-13's note on `settle_inline`), which is why this is
+    /// backends (ADR-50 on `settle_inline`), which is why this is
     /// not simply IOCP's `take_staged_op`.
     fn take_staged_send_to(&mut self, op: OpId) -> Option<Completion> {
         self.take_staged_op(op)

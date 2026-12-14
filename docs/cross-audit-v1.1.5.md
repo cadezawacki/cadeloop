@@ -115,8 +115,9 @@ difference beyond this VM's noise: median 5.98 vs 5.93 M ops/s.
 - **A18, fallible region allocation.** This needs a fallible `acquire`
   across every buffer user. It is a design change, mostly for Windows
   commit failure.
-- **A19, AppTask traversal.** A cycle through an abandoned eager
-  coroutine is plausible but was not reproduced.
+- **A19, AppTask traversal.** Resolved in 1.1.9: the cycle through an
+  abandoned eager coroutine was reproduced, and the task is now traversed
+  and cleared by the collector.
 - **A42, spawn worker orphaned by supervisor death during startup.** The
   robust fix is a kill-on-close Job object on Windows.
 - **A14 remainder.** The leak-on-timeout path added here keeps memory

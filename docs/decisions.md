@@ -1441,7 +1441,8 @@ backend has finished in user space (`settle_inline`), in the
 middle of a callback, and a receive re-posted with data already waiting
 is such I/O. On Linux only reads under 32 KiB are re-posted at
 translation, and a full read after them; on Windows every read is, and
-every write over the mark settles (IOCP has no `take_staged_op`).
+every write over the mark settles (IOCP has no `take_staged_op`; since
+1.1.9 it has `take_staged_send_to`, for datagram sends only, ADR-54).
 
 - Linux: a protocol that pauses and resumes from more than one kind of
   callback while other transports close with output pending was handed
@@ -1667,3 +1668,47 @@ Plaintext and uploads are within the runs' spread; the 64 KiB response is
 about 5% slower, every v2 run below every v3 run. `test_import_thread.py`
 runs each case in a fresh interpreter, since which thread imports first is
 decided once per process.
+
+## ADR-54: The 1.1.9 audit: what changed in earlier decisions
+An audit of 1.1.8 found 23 defects; each fix has a regression test in
+`tests/unit/test_v119_*.py`. Four of them amend decisions above.
+
+* **ADR-34 and ADR-50, datagram sends.** A `sendto()` that the backend finished
+  inside the post was still counted as in flight until the next poll, so
+  every later datagram of that callback was queued and the queue drained
+  one per loop iteration: 20,000 small datagrams sent from one callback
+  lost 14,538 to `ENOBUFS`, where asyncio loses none. The transport now
+  takes the finished send back at once. epoll answers through
+  `take_staged_op`. IOCP, which still has no `take_staged_op` for stream
+  sends, answers `take_staged_send_to`: a `WSASendTo` on a socket in
+  skip-completion mode finishes inside the post just as epoll's does. A
+  socket behind a layered provider is not in that mode and keeps the old
+  path.
+* **ADR-31, the shared context snapshot.** The fast path read
+  `PyContext` fields at offsets checked only for 3.11. It is now checked
+  per version (3.11, 3.12, 3.13) at import, and `_core._CTXSNAP_PATHS`
+  says which path each kind of callback takes; a layout that does not
+  match falls back to `Context.run`.
+* **ADR-35, the adaptive probe.** It now covers `recvfrom` too: a
+  datagram socket read to empty is not probed again until the kernel
+  reports it readable (8,002 `recvfrom` calls for 4,000 datagrams became
+  4,254).
+* **ADR-36, commands handed to the loop's thread.** Datagram
+  `pause_reading()` / `resume_reading()` are such commands now; they
+  were missing from the transport altogether.
+* **ADR-43, the collector.** The measurements there argued against
+  tuning thresholds because the young collections were not the cost. On
+  one of its own workloads they are: with 400,000 objects built after
+  startup and 5,000 built per request, `gc_mode="freeze"` spent 50% of
+  its time in the collector, and `gc_threshold=10000` took that to 0%
+  (p99 33 ms to 1.1 ms). `gc_threshold` is therefore an option, off by
+  default, and independent of `gc_mode`.
+
+Two limits were measured and left:
+
+* A timer heap that shrinks after a burst returns its memory to
+  mimalloc, which hands it back to the OS only when it next purges; RSS
+  follows later (at once with `MIMALLOC_PURGE_DELAY=0`).
+* `gc_mode="refreeze"` still strands a cycle that forms among objects
+  already frozen. A repeat of the audit's case strands 9 where it
+  stranded 80; the remainder is what freezing means.

@@ -10,15 +10,15 @@ usage documentation is in the [README](../README.md).
 | TLS: native termination (`serve(ssl=...)`, https/wss), client `ssl=` / `start_tls` | ✅ tested |
 | `sock_*`, `add_reader` / `add_writer`, signals | ✅ tested; on Windows `add_reader` also takes pipes, `add_writer` sockets only (ADR-52) |
 | `connect_read_pipe` / `connect_write_pipe` | ✅ tested; on Windows overlapped and plain (`os.pipe()`, `subprocess`) pipes |
-| UDP (`create_datagram_endpoint`) | ✅ tested |
+| UDP (`create_datagram_endpoint`) | ✅ tested; `pause_reading()` / `resume_reading()` work as on a stream transport (asyncio's datagram transports have neither); `AF_UNIX` datagrams up to 256 KiB; a port-unreachable reply is reported through `error_received()` on Windows as on Linux |
 | WebSockets (RFC 6455, native engine; `permessage-deflate` with `ws_compression`) | ✅ tested |
 | Native HTTP/1.1 + ASGI engine, lifespan, CLI | ✅ tested (Starlette, FastAPI) |
-| Multi-worker (`workers > 1`) | ✅ tested (fork + `SO_REUSEPORT`; spawn + shared listener on Windows) |
-| Subprocess (`create_subprocess_exec` / `shell`) | ✅ POSIX; Windows pipes in progress |
+| Multi-worker (`workers > 1`) | ✅ tested (fork + `SO_REUSEPORT`; spawned workers, each with a duplicate of the supervisor's listener, on Windows) |
+| Subprocess (`create_subprocess_exec` / `shell`) | ✅ tested, POSIX and Windows |
 | Drop-in with uvicorn, aiohttp | ✅ interop-tested |
 | CPython asyncio conformance suite | ✅ runs against the stdlib's own tests |
 | RIO backend (`backend="rio"`) | 🔶 experimental, and stopped: it has not worked on any Windows machine tested, for reasons inside Windows. `auto` never selects it; IOCP is the Windows backend |
-| Native `loop.sendfile` | 🔶 `sock_sendfile` fallback works |
+| `loop.sendfile` | ✅ Linux: `os.sendfile` on the transport's socket, woken by writability. 🔶 Windows: the read-and-write fallback (no `TransmitFile`) |
 | ASGI extensions | ✅ `http.response.trailers`, `http.response.pathsend` (Starlette/FastAPI `FileResponse` uses it) |
 
 ## Python versions
@@ -112,6 +112,36 @@ build, the other two the distribution's).
   `ResourceWarning`. The loop here owns every transport until it is
   closed: 20 connections left that way were 20 descriptors held until
   `loop.close()`. (A transport still reading is kept by both loops.)
+
+- **On Windows, `add_writer()` takes sockets only, a console handle
+  cannot be given to `add_reader()`, and there are no `AF_UNIX`
+  endpoints** (`create_unix_server()` / `create_unix_connection()` raise
+  `NotImplementedError`, as on asyncio's Windows loops).
+
+## The HTTP server
+
+What `cadeloop.serve()` does where servers differ:
+
+- **A slow upload** is cut off with `408` only when its body arrives at
+  under 1 KiB/s averaged over `request_line_timeout`; an upload making
+  progress is never timed out, and `keepalive_idle` does not apply to it.
+- **A client that half-closes** (sends its requests, then FIN) is still
+  answered: every request it pipelined before the FIN is served. A
+  request behind a response that said `Connection: close` is not.
+- **A request whose client went away** before the response started is
+  written to the access log with status `0`.
+- **WebSocket keepalive**: a Ping after `ws_ping_interval` seconds
+  without a frame from the peer, and the connection failed with close
+  code 1011 if nothing arrives within `ws_ping_timeout` after it
+  (uvicorn's names and defaults, 20 s each). Pings are held while the
+  application is not reading (backpressure).
+- **Stopping on Windows**: Ctrl+C, Ctrl+Break, closing the console
+  window, logoff and system shutdown all start the same graceful stop as
+  SIGTERM on Linux, for one worker and for the spawn supervisor. Windows
+  ends a process about 5 s after its console is closed whatever it is
+  doing, so the stop is held for at most 4.5 s there: keep `grace` under
+  4 s if the console may be closed. A second Ctrl+C stops waiting for
+  the drain.
 
 Full requirement-by-requirement map:
 [requirements-traceability.md](requirements-traceability.md).
