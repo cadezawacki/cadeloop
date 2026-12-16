@@ -18,6 +18,9 @@
 #     most nights repeating a result it already had.
 #   - by hand (workflow_dispatch), at full length unless told otherwise.
 name: slow
+# The runs API does not include dispatch inputs. Mark full runs explicitly
+# so that a successful short dispatch cannot suppress the weekly soak.
+run-name: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.full)) && 'slow (full)' || github.event.pull_request.title || 'slow (short)' }}
 
 on:
   pull_request:
@@ -70,13 +73,12 @@ jobs:
         run: |
           run=true
           if [ "$GITHUB_EVENT_NAME" = schedule ]; then
-            for event in schedule workflow_dispatch; do
-              passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/slow.yml/runs?event=$event&status=success&head_sha=$GITHUB_SHA&per_page=1" --jq .total_count || echo 0)
-              if [ "${passed:-0}" -gt 0 ]; then
-                echo "$GITHUB_SHA already passed a $event run: nothing to do"
-                run=false
-              fi
-            done
+            passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/slow.yml/runs?status=success&head_sha=$GITHUB_SHA&per_page=100" \
+              --jq '[.workflow_runs[] | select((.event == "schedule" or .event == "workflow_dispatch") and .display_title == "slow (full)")] | length' || echo 0)
+            if [ "${passed:-0}" -gt 0 ]; then
+              echo "$GITHUB_SHA already passed a full run: nothing to do"
+              run=false
+            fi
           fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
 
