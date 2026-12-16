@@ -798,8 +798,10 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
             waiter = self.create_future()
 
             def relay(lookup):
-                if waiter.done():
-                    return  # the caller was cancelled
+                # Completion may already have queued this callback when a
+                # cancellation removed it from the future and cleared waiter.
+                if waiter is None or waiter.done():
+                    return
                 if lookup.cancelled():
                     waiter.cancel()
                 elif lookup.exception() is not None:
@@ -1287,13 +1289,14 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
             except BaseException:
                 udp_sock.close()
                 raise
-        udp_sock.setblocking(False)
-        protocol = protocol_factory()
-        # The resolved sockaddr, so a connected endpoint's peername is an
-        # address rather than whatever hostname the caller typed.
-        peer = remote_res[4] if remote_res is not None else remote_addr
-        transport = _DatagramTransport(self, udp_sock, protocol, peer)
         try:
+            # A factory failure must release the port even when the caller
+            # keeps the exception and its traceback.
+            udp_sock.setblocking(False)
+            protocol = protocol_factory()
+            # Use the resolved address for a connected endpoint's peername.
+            peer = remote_res[4] if remote_res is not None else remote_addr
+            transport = _DatagramTransport(self, udp_sock, protocol, peer)
             transport._open()
         except BaseException:
             if sock is None:
@@ -1360,7 +1363,6 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
             transport._set_sendfile_active(False)
 
     async def _sendfile_native_fd(self, transport, file, offset, count):
-        in_fd = file.fileno()
         total = 0
         # The file position must reflect what actually reached the peer
         # even when this raises or is cancelled part-way. Advancing it only
@@ -1384,6 +1386,8 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
                 blocksize = 256 * 1024 if count is None else min(count - total, 256 * 1024)
                 if blocksize <= 0:
                     break
+                # The source fd can also have closed and been reused.
+                in_fd = file.fileno()
                 try:
                     sent = os.sendfile(fd, in_fd, offset + total, blocksize)
                 except BlockingIOError:
@@ -1406,41 +1410,7 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
                     # otherwise hold the loop for the whole file.
                     await tasks.sleep(0)
                     continue
-                # Socket buffer full: wait for writability.
-                fut = self.create_future()
-
-                # Bound as a default; see the matching note in tcp.py.
-                def on_writable(fut=fut):
-                    if not fut.done():
-                        fut.set_result(None)
-
-                handle = self._core.add_writer(fd, on_writable)
-                try:
-                    # Bounded waits, not a bare await: closing the fd
-                    # removes it from the poller, so a transport that
-                    # dies while this is parked would otherwise leave the
-                    # future unresolved forever. shield() keeps the
-                    # timeout from cancelling the future we re-await.
-                    while not fut.done():
-                        if transport.is_closing():
-                            raise ConnectionResetError(
-                                "transport closed during sendfile"
-                            )
-                        if handle.cancelled():
-                            # Another add_writer() on this descriptor replaced
-                            # the watch (which cancels it), so nothing will
-                            # resolve `fut` now. Retry the send instead: it
-                            # parks on a fresh watch if the socket is still
-                            # full. Waiting on regardless parked for good.
-                            break
-                        try:
-                            await tasks.wait_for(tasks.shield(fut), 0.1)
-                        except TimeoutError:
-                            pass
-                finally:
-                    # The transport may have closed (and its fd with it):
-                    # see TcpSurface._watch_done.
-                    self._watch_done(handle, self._core.remove_writer, fd)
+                await self._wait_sendfile_writable(fd)
             return total
         finally:
             # stdlib convention: leave the file positioned after the bytes

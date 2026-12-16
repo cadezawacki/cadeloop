@@ -572,13 +572,8 @@ class TcpSurface:
                         loop=self,
                     )
                 )[0]
-        finally:
-            for other in connected:
-                if other != fd:
-                    self._core.discard_socket(other)
-        if fd is None:
-            exceptions = [exc for sub in exceptions for exc in sub]
-            try:
+            if fd is None:
+                exceptions = [exc for sub in exceptions for exc in sub]
                 if all_errors:
                     raise ExceptionGroup("create_connection failed", exceptions)
                 if len(exceptions) == 1:
@@ -594,8 +589,13 @@ class TcpSurface:
                 raise OSError(
                     "Multiple exceptions: {}".format(", ".join(str(exc) for exc in exceptions))
                 )
-            finally:
-                exceptions = None
+        finally:
+            # A successful fallback or cancellation can also leave earlier
+            # errors pointing back to this list through attempt's closure.
+            exceptions = None
+            for other in connected:
+                if other != fd:
+                    self._core.discard_socket(other)
         return await self._wrap_outgoing(
             fd, protocol_factory, ssl, server_hostname, ssl_handshake_timeout, ssl_shutdown_timeout
         )
@@ -1302,6 +1302,9 @@ class TcpSurface:
             return await fut
         finally:
             self._watch_done(handle, self._core.remove_reader, fd)
+            # Here and in the other sock_* calls: a failed future owns
+            # the traceback through this frame, as in sock_connect.
+            fut = None
 
     async def sock_recv_into(self, sock, buf):
         self._check_sock(sock)
@@ -1331,6 +1334,7 @@ class TcpSurface:
             return await fut
         finally:
             self._watch_done(handle, self._core.remove_reader, fd)
+            fut = None
 
     async def sock_sendall(self, sock, data):
         self._check_sock(sock)
@@ -1338,9 +1342,13 @@ class TcpSurface:
             n = sock.send(data)
         except (BlockingIOError, InterruptedError):
             n = 0
-        if n == len(data):
+        if isinstance(data, (bytes, bytearray)) and n == len(data):
             return
-        view = memoryview(data)[n:]
+        # send() counts bytes. A typed buffer's length and slice offsets
+        # count elements, which can skip the tail of a partial write.
+        view = memoryview(data).cast("B")[n:]
+        if not view:
+            return
         fut = self.create_future()
         fd = sock.fileno()
         pos = [0]
@@ -1366,6 +1374,8 @@ class TcpSurface:
             await fut
         finally:
             self._watch_done(handle, self._core.remove_writer, fd)
+            fut = None
+            view.release()
 
     async def sock_connect(self, sock, address):
         self._check_sock(sock)
@@ -1470,6 +1480,7 @@ class TcpSurface:
             return await fut
         finally:
             self._watch_done(handle, self._core.remove_reader, fd)
+            fut = None
 
     async def sock_recvfrom(self, sock, bufsize):
         self._check_sock(sock)
@@ -1511,11 +1522,12 @@ class TcpSurface:
             return await fut
         finally:
             self._watch_done(handle, self._core.remove_reader, fd)
+            fut = None
 
     async def sock_recvfrom_into(self, sock, buf, nbytes=0):
         self._check_sock(sock)
-        if not nbytes:
-            nbytes = len(buf)
+        # Passing 0 lets recvfrom_into use the full buffer in bytes, even
+        # when len(buf) counts larger elements.
         try:
             return sock.recvfrom_into(buf, nbytes)
         except (BlockingIOError, InterruptedError):
@@ -1554,6 +1566,7 @@ class TcpSurface:
             return await fut
         finally:
             self._watch_done(handle, self._core.remove_reader, fd)
+            fut = None
 
     async def sock_sendto(self, sock, data, address):
         self._check_sock(sock)
@@ -1586,6 +1599,7 @@ class TcpSurface:
             return await fut
         finally:
             self._watch_done(handle, self._core.remove_writer, fd)
+            fut = None
 
     @staticmethod
     def _check_sendfile_params(file, offset, count):
@@ -1642,9 +1656,29 @@ class TcpSurface:
             )
         return await self._sock_sendfile_fallback(sock, file, offset, count)
 
+    async def _wait_sendfile_writable(self, fd):
+        # Called only on EAGAIN. Closing a socket silently drops the
+        # poller entry, and another writer may replace our watch. Wake
+        # periodically so the caller rechecks both descriptors and
+        # retries the send even if no readiness event ever arrives.
+        fut = self.create_future()
+
+        def wake():
+            if not fut.done():
+                fut.set_result(None)
+
+        handle = self._core.add_writer(fd, wake)
+        try:
+            timer = self.call_later(0.1, wake)
+            try:
+                await fut
+            finally:
+                timer.cancel()
+        finally:
+            self._watch_done(handle, self._core.remove_writer, fd)
+
     async def _sock_sendfile_native(self, sock, file, offset, count):
         fd = sock.fileno()
-        in_fd = file.fileno()
         total = 0
         # Position restored in a finally, as in Loop._sendfile_native_fd:
         # an interrupted transfer whose bytes already went out must not
@@ -1655,6 +1689,11 @@ class TcpSurface:
                 blocksize = 256 * 1024 if count is None else min(count - total, 256 * 1024)
                 if blocksize <= 0:
                     break
+                # The socket may have closed while we were waiting. Its
+                # descriptor number could already name another connection.
+                if sock.fileno() != fd:
+                    raise ConnectionResetError("socket closed during sendfile")
+                in_fd = file.fileno()
                 try:
                     sent = os.sendfile(fd, in_fd, offset + total, blocksize)
                 except BlockingIOError:
@@ -1673,22 +1712,7 @@ class TcpSurface:
                 if sent is not None:
                     total += sent
                     continue
-                # Socket buffer full: wait for writability.
-                fut = self.create_future()
-
-                # fut bound as a default: the callback is registered and
-                # awaited inside this iteration, so late-binding is not a
-                # live bug here -- but the shape is one edit away from
-                # being one, and binding costs nothing.
-                def on_writable(fut=fut):
-                    if not fut.done():
-                        fut.set_result(None)
-
-                handle = self._core.add_writer(fd, on_writable)
-                try:
-                    await fut
-                finally:
-                    self._watch_done(handle, self._core.remove_writer, fd)
+                await self._wait_sendfile_writable(fd)
             return total
         finally:
             # stdlib convention: positioned after what was sent, and left

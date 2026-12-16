@@ -387,13 +387,7 @@ impl EpollBackend {
                 other => other,
             }
         } else {
-            match Self::ctl(epfd, libc::EPOLL_CTL_ADD, fd, interest) {
-                // Already in the set (the table lost track): adopt it.
-                Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
-                    Self::ctl(epfd, libc::EPOLL_CTL_MOD, fd, interest)
-                }
-                other => other,
-            }
+            Self::add_interest(epfd, fd, interest)
         };
         let Some(entry) = self.fds.get_mut(fd) else { return rc };
         match rc {
@@ -411,6 +405,17 @@ impl EpollBackend {
                 }
                 Err(e)
             }
+        }
+    }
+
+    #[inline]
+    fn add_interest(epfd: RawFd, fd: RawFd, interest: u32) -> io::Result<()> {
+        match Self::ctl(epfd, libc::EPOLL_CTL_ADD, fd, interest) {
+            // Already in the set (the table lost track): adopt it.
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
+                Self::ctl(epfd, libc::EPOLL_CTL_MOD, fd, interest)
+            }
+            other => other,
         }
     }
 
@@ -988,10 +993,19 @@ impl IoBackend for EpollBackend {
     }
 
     fn set_watch(&mut self, socket: RawSocket, readable: bool, writable: bool) -> io::Result<()> {
-        let fd = socket as RawFd;
-        if !readable && !writable && !self.fds.contains(fd) {
-            // Nothing watched and nothing to unwatch: do not materialise an
-            // entry just to delete it again.
+        // Watch numbers come from callers. Never truncate one to a
+        // different fd, or grow the dense table for an invalid number.
+        let fd = RawFd::try_from(socket).map_err(|_| io::Error::from_raw_os_error(libc::EBADF))?;
+        if !self.fds.contains(fd) {
+            if !readable && !writable {
+                return Ok(());
+            }
+            let mut entry =
+                FdEntry { present: true, watch_r: readable, watch_w: writable, ..Default::default() };
+            entry.kernel = entry.interest();
+            Self::add_interest(self.epfd, fd, entry.kernel)?;
+            entry.registered = true;
+            *self.fds.entry(fd) = entry;
             return Ok(());
         }
         let prev = {
@@ -1019,8 +1033,7 @@ impl IoBackend for EpollBackend {
         // detaches (removing the entry) before close.
         let res = self.sync_interest(fd, false);
         if res.is_err() {
-            // Leave the table saying what the caller still believes: it
-            // rolls its own watcher maps back on error.
+            // The caller keeps the existing watcher on registration failure.
             if let Some(entry) = self.fds.get_mut(fd) {
                 entry.watch_r = prev.0;
                 entry.watch_w = prev.1;
@@ -1552,6 +1565,16 @@ mod tests {
         assert_eq!(out, vec![Completion::Io { op, bytes: 0, os_error: 0 }]);
         let _server_side = listener.accept().unwrap();
         unsafe { libc::close(fd) };
+    }
+
+    #[test]
+    fn refused_watch_does_not_allocate_an_fd_slot() {
+        let mut b = EpollBackend::new().unwrap();
+        // epoll will never accept a watch on the poller itself.
+        assert!(b.set_watch(b.epfd as RawSocket, true, false).is_err());
+        let err = b.set_watch(RawSocket::MAX, false, true).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+        assert!(b.fds.slots.is_empty());
     }
 
     #[test]

@@ -218,9 +218,7 @@ impl Acc {
     /// interoperability than ignoring it, and every mainstream server
     /// ignores it too.
     fn expects_continue(&self) -> bool {
-        self.headers.iter().filter(|(n, _)| n.as_slice() == b"expect").any(|(_, v)| {
-            v.split(|&b| b == b',').any(|tok| tok.trim_ascii().eq_ignore_ascii_case(b"100-continue"))
-        })
+        self.headers.iter().any(|(n, v)| n.as_slice() == b"expect" && has_token(v, b"100-continue"))
     }
 
     fn commit_header(&mut self) {
@@ -312,7 +310,7 @@ unsafe extern "C" fn on_message_begin(p: *mut Llhttp) -> c_int {
 }
 
 /// Is `token` one of the members of a comma-separated header value?
-fn has_token(value: &[u8], token: &[u8]) -> bool {
+pub fn has_token(value: &[u8], token: &[u8]) -> bool {
     value.split(|&b| b == b',').any(|t| t.trim_ascii().eq_ignore_ascii_case(token))
 }
 

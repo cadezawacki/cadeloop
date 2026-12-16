@@ -44,6 +44,7 @@ import platform
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -164,11 +165,13 @@ class Server:
         self.label = label
         self.port = free_port()
         env = dict(os.environ)
-        env["PYTHONPATH"] = os.pathsep.join([pkg, HERE]) if pkg else HERE
+        # The child starts in HERE. Resolve the caller's paths first or
+        # a relative --pkg may silently benchmark a site-installed build.
+        env["PYTHONPATH"] = os.pathsep.join([os.path.abspath(pkg), HERE]) if pkg else HERE
         env.pop("CADELOOP_COARSE_TIMERS", None)
         cmd = [PY, SERVERS, kind, "--port", str(self.port), *args]
         if tls:
-            cmd += ["--tls", *tls]
+            cmd += ["--tls", *map(os.path.abspath, tls)]
         self.cmd = cmd
         self.log = open(os.path.join(OUT, f"server-{label.replace('[', '_').replace(']', '')}-{self.port}.log"), "w")
         self.proc = subprocess.Popen(cmd, env=env, cwd=HERE, stdout=self.log, stderr=subprocess.STDOUT)
@@ -266,9 +269,13 @@ def run_load(server: Server, args, duration, warmup, extra_meta):
     steal0 = host_steal()
     t0 = time.perf_counter()
     th.start()
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=duration + warmup + 60)
-    stop.set()
-    th.join()
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=duration + warmup + 60)
+    finally:
+        # Even a failed launch or timeout must retire the sampler before
+        # with_server closes it and moves on to the next contender.
+        stop.set()
+        th.join()
     wall = time.perf_counter() - t0
     steal1 = host_steal()
     tcp1 = procstat.tcp_stats()
@@ -391,24 +398,22 @@ def suite_log(pkgs, reps, dur, warm):
     way it writes it by default (stdout, which the runner sends to a
     file), and cadeloop's two -- the native one to a file, and the one
     through Python's `logging`."""
-    cons = []
-    for label, args, pkg in http_contenders(pkgs):
-        if label.startswith("cadeloop["):
-            path = os.path.join(OUT, f"access-{label[9:-1]}.log")
-            cons.append((label, [*args, "--access-log", path], pkg))
-        else:
-            cons.append((label, [*args, "--access-log", "stdout"], pkg))
-    if not CADELOOP_ONLY or ONLY:
-        cand = pkgs.get("candidate", next(iter(pkgs.values())))
-        cons.insert(len(pkgs), ("cadeloop+logging", ["--impl", "cadeloop", "--pylog"], cand))
-        cons = only(cons)
-    wl = [("log-plaintext-c64", ["-path", "/", "-c", "64", "-expect-body", "Hello, World!"])]
-    run_matrix("log", cons, wl, reps, dur, warm, mode="http")
-    # A log is rewritten by every fresh server of a contender; what the
-    # last one left is of no further use.
-    for name in os.listdir(OUT):
-        if name.startswith("access-") and name.endswith(".log"):
-            os.remove(os.path.join(OUT, name))
+    # OUT can hold logs from other runs. Keep the disposable native
+    # access logs in a private directory, even when a run fails.
+    with tempfile.TemporaryDirectory(dir=OUT, prefix="access-") as log_dir:
+        cons = []
+        for label, args, pkg in http_contenders(pkgs):
+            if label.startswith("cadeloop["):
+                path = os.path.join(log_dir, f"access-{len(cons)}.log")
+                cons.append((label, [*args, "--access-log", path], pkg))
+            else:
+                cons.append((label, [*args, "--access-log", "stdout"], pkg))
+        if not CADELOOP_ONLY or ONLY:
+            cand = pkgs.get("candidate", next(iter(pkgs.values())))
+            cons.insert(len(pkgs), ("cadeloop+logging", ["--impl", "cadeloop", "--pylog"], cand))
+            cons = only(cons)
+        wl = [("log-plaintext-c64", ["-path", "/", "-c", "64", "-expect-body", "Hello, World!"])]
+        run_matrix("log", cons, wl, reps, dur, warm, mode="http")
 
 
 def tls_contenders(pkgs):
@@ -471,8 +476,8 @@ def suite_tlsecho(pkgs, reps, dur, warm, cert):
     """TLS at the loop level: the same echo protocol behind
     `create_server(ssl=...)` on every loop -- what a database driver's or
     an HTTP client's TLS connections ride on. cadeloop twice: the standard
-    library's sslproto on its transports (the default), and its native
-    port of it (`native_tls=True`)."""
+    library's sslproto on its transports (`native_tls=False`), and its
+    native port of it (`native_tls=True`)."""
     # rloop is left out: its create_server() does not take ssl=.
     cons = [c for c in echo_contenders(pkgs) if c[0] != "rloop"]
     cand = pkgs.get("candidate", next(iter(pkgs.values())))
@@ -588,7 +593,7 @@ def main():
     if a.loadgen_procs:
         LOADGEN_PROCS = a.loadgen_procs
         LOADGEN_ARGS.extend(["-procs", str(a.loadgen_procs)])
-    OUT = a.out
+    OUT = os.path.abspath(a.out)  # access-log paths go to the server subprocess too
     CADELOOP_ONLY = a.cadeloop_only
     ONLY.update(x for x in a.only.split(",") if x)
     os.makedirs(OUT, exist_ok=True)

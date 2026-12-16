@@ -1328,10 +1328,15 @@ def _finalize_loop(loop, budget: float) -> None:
             pending = sum(not t.done() for t in tasks) + sum(not d.done() for d in drivers)
             if pending:
                 logger.warning("cadeloop: %d task(s) still running after cancellation", pending)
-        try:
-            loop.run_until_complete(asyncio.wait_for(loop.shutdown_asyncgens(), left()))
-        except (TimeoutError, asyncio.TimeoutError):
-            # The executor is still joined: it is the next stage, not this one.
+        # wait_for waits for cancellation to finish. A generator can catch
+        # CancelledError in its finally and wait forever. Bound the wait
+        # itself, then deliver cancellation as the executor shuts down.
+        closing = loop.create_task(loop.shutdown_asyncgens())
+        done, _ = loop.run_until_complete(asyncio.wait([closing], timeout=left()))
+        if done:
+            closing.result()
+        else:
+            closing.cancel()
             logger.warning("cadeloop: async generator cleanup did not finish in time")
         with warnings.catch_warnings(record=True) as raised:
             warnings.simplefilter("always")
@@ -1687,7 +1692,17 @@ class _AccessLog:
         dropped = self._dropped - self._reported
         if dropped:
             self._reported += dropped
-            self._logger.warning("access log fell behind: %d record(s) dropped", dropped)
+            try:
+                self._logger.warning("access log fell behind: %d record(s) dropped", dropped)
+            except Exception:
+                self._handler_error()
+
+    @staticmethod
+    def _handler_error():
+        # cadeloop.access and its parent can share the failing handler.
+        # Reporting its error must not kill the writer or abort shutdown.
+        with contextlib.suppress(Exception):
+            logger.exception("access log handler raised")
 
     def _emit(self, record):
         peer, method, target, status, dur_ms = record
@@ -1706,7 +1721,7 @@ class _AccessLog:
                 dur_ms,
             )
         except Exception:  # a handler failing must not kill the writer
-            logger.exception("access log handler raised")
+            self._handler_error()
 
     def close(self, timeout: float = 2.0):
         """Flush what is queued, then stop the writer."""
@@ -2502,10 +2517,11 @@ class _SpawnWorker:
         return self.proc.poll() is None
 
     def start_writer(self):
-        self._writer = threading.Thread(
+        writer = threading.Thread(
             target=self._write_loop, name=f"cadeloop-handoff-{self.idx}", daemon=True
         )
-        self._writer.start()
+        writer.start()
+        self._writer = writer  # close() may only join a started thread
 
     def offer(self, conn, timeout=None) -> bool:
         """Queue one ACCEPTED connection for this worker (R-090): at once,
@@ -2552,6 +2568,8 @@ class _SpawnWorker:
             while True:
                 conn = q.get()
                 if self._closing:
+                    if conn is not None:
+                        conn.close()
                     return
                 if conn is not None:
                     try:
@@ -2673,26 +2691,24 @@ def _spawn_shared_worker(spec, config: Config, idx: int, cpus) -> _SpawnWorker:
         finally:
             child.close()
         worker = _SpawnWorker(proc, sup, None, idx, time.monotonic())
-    header = {
-        "spec": spec,
-        "config": dataclasses.asdict(config) | {"workers": 1},
-        "worker_id": idx,
-        "pin": cpus[idx % len(cpus)] if config.pin and cpus else None,
-        # A worker starts as `python -m cadeloop._winworker`, with only the
-        # inherited working directory and PYTHONPATH on its path: an app
-        # the supervisor imports from its launcher script's directory (a
-        # Windows service runs in System32) failed to import in every
-        # worker. multiprocessing's spawn passes sys.path the same way.
-        "sys_path": list(sys.path),
-    }
     try:
+        header = {
+            "spec": spec,
+            "config": dataclasses.asdict(config) | {"workers": 1},
+            "worker_id": idx,
+            "pin": cpus[idx % len(cpus)] if config.pin and cpus else None,
+            # Spawned interpreters do not inherit changes to the supervisor's
+            # import path (the application's directory, for example).
+            "sys_path": list(sys.path),
+        }
         _send_frame(worker, b"HELLO " + json.dumps(header).encode())
-    except (OSError, ValueError):
+        worker.start_writer()
+    except BaseException:
+        # The supervisor cannot clean up a worker it hasn't received yet.
         proc.kill()
         proc.wait()  # reaped here, not left to Popen's own cleanup
         worker.close()
         raise
-    worker.start_writer()
     return worker
 
 
@@ -2888,15 +2904,16 @@ def _serve_multi_spawn(spec: str, host, port, config: Config, n: int):
                 if not handed:
                     conn.close()  # handed: the worker's writer owns it now
 
-    accepters = [
-        threading.Thread(target=_accept_loop, args=(lsock,), name=f"cadeloop-accept-{i}", daemon=True)
-        for i, lsock in enumerate(listeners)
-    ]
-    for accepter in accepters:
-        accepter.start()
-
     streaks: dict[int, int] = {}
     try:
+        # Workers are already running. Even failure to start the first
+        # accept thread must stop them and restore the caller's handlers.
+        accepters = [
+            threading.Thread(target=_accept_loop, args=(lsock,), name=f"cadeloop-accept-{i}", daemon=True)
+            for i, lsock in enumerate(listeners)
+        ]
+        for accepter in accepters:
+            accepter.start()
         while _live_workers():
             if stopping or asked:
                 # Same reason as the fork supervisor: once shutdown starts,

@@ -87,3 +87,21 @@ def test_loops_the_run_did_not_measure_are_skipped_not_failed(tmp_path):
     code, out = _gate(tmp_path, {"call_soon": {"cadeloop": _cell(100.0)}}, base)
     assert code == 0, out
     assert "call_soon/uvloop" in out
+
+
+def test_empty_loop_map_fails_even_without_a_baseline(tmp_path):
+    code, out = _gate(tmp_path, {"call_soon": {}, "timers": {"cadeloop": _cell(100)}})
+    assert code == 1 and "call_soon" in out
+
+
+@pytest.mark.parametrize("threshold", ["nan", "inf", "-1"])
+def test_invalid_threshold_is_a_usage_error(tmp_path, threshold):
+    base = {"call_soon": {"cadeloop": _cell(100)}}
+    code, _ = _gate(tmp_path, {"call_soon": {"cadeloop": _cell(1)}}, base, "--threshold", threshold)
+    assert code == 2
+
+
+def test_malformed_loop_map_is_reported_even_with_a_baseline(tmp_path):
+    base = {"call_soon": {"cadeloop": _cell(100)}}
+    code, out = _gate(tmp_path, {"call_soon": None}, base)
+    assert code == 1 and "call_soon" in out

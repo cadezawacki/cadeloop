@@ -26,7 +26,7 @@
 
 use std::collections::VecDeque;
 
-use cadeloop_core::http::{HttpParser, Limits, ParseError, Request};
+use cadeloop_core::http::{has_token, HttpParser, Limits, ParseError, Request};
 use pyo3::exceptions::{
     PyBrokenPipeError, PyConnectionResetError, PyKeyboardInterrupt, PyRuntimeError, PySystemExit,
 };
@@ -1977,9 +1977,8 @@ fn process_send(py: Python<'_>, core: &CoreLoop, tid: u64, message: &Bound<'_, P
                 }
                 if name.eq_ignore_ascii_case(b"connection") {
                     saw_connection = true;
-                    if value.to_ascii_lowercase().windows(5).any(|w| w == b"close") {
-                        saw_close = true;
-                    }
+                    // An option such as x-close-id must not end the pipeline.
+                    saw_close |= has_token(&value, b"close");
                 }
                 if name.eq_ignore_ascii_case(b"date") || name.eq_ignore_ascii_case(b"server") {
                     continue; // ours (R-084)
@@ -3520,11 +3519,14 @@ enum WsVerdict {
 
 /// RFC 6455 §4.2.1 server-side handshake validation.
 fn ws_validate(req: &Request) -> WsVerdict {
+    if req.http_minor == 0 {
+        return WsVerdict::Bad(400);
+    }
     let mut upgrade_ws = false;
     // None: absent (a malformed handshake); Some(false): a version this
     // server does not speak.
     let mut version = None;
-    let mut key: Option<Vec<u8>> = None;
+    let mut key = None;
     for (name, value) in &req.headers {
         match name.as_slice() {
             // RFC 7230 6.7: Upgrade is a comma-separated list of
@@ -3533,28 +3535,22 @@ fn ws_validate(req: &Request) -> WsVerdict {
             // websocket` outright, and a later repeated field overwrote an
             // earlier matching one -- so any client or intermediary that
             // offered a second upgrade option got a 400.
-            b"upgrade" => {
-                upgrade_ws = upgrade_ws
-                    || value.split(|&b| b == b',').any(|t| {
-                        let start = t.iter().position(|b| !matches!(b, b' ' | b'\t')).unwrap_or(t.len());
-                        let end = t.iter().rposition(|b| !matches!(b, b' ' | b'\t')).map_or(start, |i| i + 1);
-                        t[start..end].eq_ignore_ascii_case(b"websocket")
-                    });
-            }
-            b"sec-websocket-version" => {
-                version = Some(value == b"13");
-            }
-            b"sec-websocket-key" => key = Some(value.clone()),
+            b"upgrade" => upgrade_ws |= has_token(value, b"websocket"),
+            // Both fields are singletons on requests (RFC 6455 §11.3).
+            // Ignore optional field whitespace before checking and hashing.
+            b"sec-websocket-version" if version.is_none() => version = Some(value.trim_ascii() == b"13"),
+            b"sec-websocket-key" if key.is_none() => key = Some(value.trim_ascii()),
+            b"sec-websocket-version" | b"sec-websocket-key" => return WsVerdict::Bad(400),
             _ => {}
         }
     }
     match (upgrade_ws, version, key, req.method) {
-        (true, Some(true), Some(k), "GET") if is_ws_key(&k) => WsVerdict::Ok(k),
+        (true, Some(true), Some(k), "GET") if is_ws_key(k) => WsVerdict::Ok(k.to_vec()),
         // RFC 6455 4.2.2: a well-formed handshake for a version this server
         // does not understand is answered 426 Upgrade Required, naming the
         // version it does, so the client can retry with it -- a bare 400
         // gave it nothing to go on.
-        (true, Some(false), Some(k), "GET") if is_ws_key(&k) => WsVerdict::Bad(426),
+        (true, Some(false), Some(k), "GET") if is_ws_key(k) => WsVerdict::Bad(426),
         _ => WsVerdict::Bad(400),
     }
 }
@@ -4794,8 +4790,16 @@ impl AppTask {
             Err(_) => slf.borrow().finished,
         };
         if finished {
-            slf.borrow_mut().finished = true;
+            // A context variable may hold the task itself. Break that cycle
+            // even if the task was frozen while suspended. Done callbacks
+            // have their own contexts; a finalizer must run outside the borrow.
+            let context = {
+                let mut this = slf.borrow_mut();
+                this.finished = true;
+                this.context.take()
+            };
             AppTask::fire_done_callbacks(slf, py)?;
+            drop(context);
         }
         out
     }

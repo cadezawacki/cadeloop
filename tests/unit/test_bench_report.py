@@ -161,3 +161,75 @@ def test_a_cell_of_zero_rates_does_not_crash_the_report():
 
     rows, _ = aggregate([_run("http", "plain", "a", rep, 0.0) for rep in (0, 1, 2)])
     assert rows[0]["rate_cv_pct"] is None
+
+
+def test_zero_medians_do_not_enter_relative_noise_statistics():
+    from report import aggregate, resolution, spread
+
+    runs = [
+        _run("http", "plain", label, rep, rate)
+        for label in ("cadeloop[candidate]", "cadeloop[control]")
+        for rep, rate in enumerate([0, 0, 10])
+    ]
+    rows, _ = aggregate(runs)
+    assert len(rows) == 2
+    assert spread(rows) is None
+    assert resolution(rows) is None
+
+
+def test_sampler_is_joined_when_loadgen_times_out(monkeypatch):
+    import subprocess
+    from unittest.mock import Mock
+
+    import run_suite
+
+    server, threading = Mock(), Mock()
+    monkeypatch.setattr(run_suite, "threading", threading)
+    monkeypatch.setattr(run_suite.procstat, "tcp_stats", dict)
+    timeout = subprocess.TimeoutExpired("loadgen", 1)
+    monkeypatch.setattr(run_suite.subprocess, "run", Mock(side_effect=timeout))
+    with pytest.raises(subprocess.TimeoutExpired):
+        run_suite.run_load(server, [], 1, 0, {})
+    threading.Thread.return_value.start.assert_called_once()
+    threading.Event.return_value.set.assert_called_once()
+    threading.Thread.return_value.join.assert_called_once()
+
+
+def test_server_paths_survive_child_working_directory(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    import run_suite
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(run_suite, "OUT", str(tmp_path))
+    monkeypatch.setattr(run_suite, "free_port", lambda: 8000)
+    launch = Mock()
+    launch.return_value.poll.return_value = 0
+    monkeypatch.setattr(run_suite.subprocess, "Popen", launch)
+    monkeypatch.setattr(run_suite.procstat, "TreeSampler", Mock())
+    server = run_suite.Server("test", [], "stage", tls=["cert.pem", "key.pem"])
+    server.stop()
+    env = launch.call_args.kwargs["env"]
+    assert env["PYTHONPATH"].split(os.pathsep)[0] == str(tmp_path / "stage")
+    assert server.cmd[-2:] == [str(tmp_path / "cert.pem"), str(tmp_path / "key.pem")]
+
+
+def test_log_suite_only_removes_its_own_logs(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    import run_suite
+
+    existing = tmp_path / "access-candidate.log"
+    existing.write_text("keep")
+
+    def run_matrix(suite, contenders, *args, **kwargs):
+        _, flags, _ = contenders[0]
+        path = Path(flags[flags.index("--access-log") + 1])
+        path.write_text("temporary")
+
+    monkeypatch.setattr(run_suite, "OUT", str(tmp_path))
+    monkeypatch.setattr(run_suite, "CADELOOP_ONLY", True)
+    monkeypatch.setattr(run_suite, "run_matrix", run_matrix)
+    run_suite.suite_log({"candidate": "python"}, 1, 1, 0)
+    assert list(tmp_path.iterdir()) == [existing]
+    assert existing.read_text() == "keep"
