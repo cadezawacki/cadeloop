@@ -45,6 +45,41 @@ def test_async_generator_that_resists_cancellation_cannot_hold_shutdown():
         loop.close()
 
 
+def test_async_generator_that_honors_cancellation_finishes_its_cleanup():
+    # No default executor here, so nothing after the cancellation keeps the
+    # loop running: the wait for it has to.
+    loop = cadeloop.new_event_loop()
+    released = []
+
+    async def flush():
+        await asyncio.sleep(30)
+
+    async def resource():
+        try:
+            yield 1
+        finally:
+            try:
+                await asyncio.gather(flush(), flush())
+            finally:
+                released.append(True)
+
+    async def start():
+        gen = resource()
+        await anext(gen)
+        return gen
+
+    gen = loop.run_until_complete(start())
+    try:
+        started = time.monotonic()
+        server._finalize_loop(loop, 0.3)
+        assert time.monotonic() - started < 1.5
+        assert released
+        assert not [task for task in asyncio.all_tasks(loop) if not task.done()]
+    finally:
+        del gen
+        loop.close()
+
+
 def _no_threads(self):
     raise RuntimeError("can't start new thread")
 

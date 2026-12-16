@@ -1330,13 +1330,19 @@ def _finalize_loop(loop, budget: float) -> None:
                 logger.warning("cadeloop: %d task(s) still running after cancellation", pending)
         # wait_for waits for cancellation to finish. A generator can catch
         # CancelledError in its finally and wait forever. Bound the wait
-        # itself, then deliver cancellation as the executor shuts down.
+        # itself, and the wait for the cancellation after it.
         closing = loop.create_task(loop.shutdown_asyncgens())
         done, _ = loop.run_until_complete(asyncio.wait([closing], timeout=left()))
         if done:
             closing.result()
         else:
             closing.cancel()
+            # A generator that honors the cancellation takes a few passes of
+            # the loop to unwind: the tasks its cleanup awaits first, then
+            # its own finally. The executor's shutdown below runs none
+            # without an executor, which left that finally unrun and the
+            # task above pending when the loop was closed.
+            loop.run_until_complete(asyncio.wait([closing], timeout=left()))
             logger.warning("cadeloop: async generator cleanup did not finish in time")
         with warnings.catch_warnings(record=True) as raised:
             warnings.simplefilter("always")
