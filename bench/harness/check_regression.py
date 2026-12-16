@@ -42,6 +42,8 @@ def _invalid_cells(results):
         if not isinstance(per_loop, dict):
             bad.append(f"{bench}: not a mapping of loops to results")
             continue
+        if not per_loop:
+            bad.append(f"{bench}: no loops produced a result")
         for loop, entry in per_loop.items():
             if _rate(entry) is None:
                 what = "failed to produce a result" if entry is None else f"invalid {_KEY}"
@@ -60,8 +62,12 @@ def main(argv=None) -> int:
         help="fail when the baseline file does not exist (once one has been seeded)",
     )
     args = parser.parse_args(argv)
+    if not math.isfinite(args.threshold) or args.threshold < 0:
+        parser.error("--threshold must be finite and nonnegative")
 
     current = json.loads(pathlib.Path(args.current).read_text())["results"]
+    if not isinstance(current, dict):
+        parser.error("current results must be a mapping of benchmarks")
     failures = _invalid_cells(current)
     if not current:
         failures.append("the run produced no results at all")
@@ -74,13 +80,20 @@ def main(argv=None) -> int:
         return _report(failures, [], args.threshold, compared=None)
     baseline = json.loads(baseline_path.read_text())["results"]
 
+    if not isinstance(baseline, dict):
+        parser.error("baseline results must be a mapping of benchmarks")
     skipped = []
     compared = 0
     for bench, per_loop in baseline.items():
+        if not isinstance(per_loop, dict):
+            failures.append(f"{bench}: baseline is not a mapping of loops to results")
+            continue
+        cur_bench = current.get(bench, {})
+        if not isinstance(cur_bench, dict):
+            continue  # already reported by _invalid_cells
         for loop, base_entry in per_loop.items():
             if base_entry is None:
                 continue
-            cur_bench = current.get(bench, {})
             if loop in cur_bench and _rate(cur_bench[loop]) is None:
                 continue  # already a failure: see _invalid_cells
             cur_entry = cur_bench.get(loop)

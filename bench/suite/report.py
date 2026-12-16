@@ -346,6 +346,8 @@ def resolution(rows):
         if server != "cadeloop[candidate]" or ctrl is None:
             continue
         mean = (cand["rate_median"] + ctrl["rate_median"]) / 2
+        if not mean:  # two zero rates give no relative difference
+            continue
         cells.append({
             "suite": suite, "workload": wl,
             "candidate": cand["rate_median"], "control": ctrl["rate_median"],
@@ -368,11 +370,14 @@ def spread(rows, servers=None):
     """How much one run differs from the next, over the cells of a session:
     the coefficient of variation of the per-run rates, and the half-width
     of the median's interval, both as percentages."""
-    sel = [r for r in rows if r.get("rate_cv_pct") is not None and (servers is None or r["server"] in servers)]
+    # A minority of successful runs can give a positive mean (so a
+    # coefficient of variation) but a zero median and no relative width.
+    sel = [r for r in rows if r.get("rate_cv_pct") is not None and r["rate_median"]
+           and (servers is None or r["server"] in servers)]
     if not sel:
         return None
     cv = sorted(r["rate_cv_pct"] for r in sel)
-    half = sorted((r["rate_ci_hi"] - r["rate_ci_lo"]) / 2 / r["rate_median"] * 100 for r in sel if r["rate_median"])
+    half = sorted((r["rate_ci_hi"] - r["rate_ci_lo"]) / 2 / r["rate_median"] * 100 for r in sel)
     return {"cells": len(sel), "cv_median_pct": statistics.median(cv), "cv_p90_pct": cv[math.ceil(0.9 * len(cv)) - 1],
             "ci_half_width_median_pct": statistics.median(half),
             "ci_half_width_p90_pct": half[math.ceil(0.9 * len(half)) - 1]}
@@ -1133,7 +1138,7 @@ def main():
             tw = [("tlsecho-1k-c64", "1 KiB, 64 conns"), ("tlsecho-16k-c16", "16 KiB, 16 conns")]
             tcons = [c for c in P["tlsecho"] if any(("tlsecho", g[0], c) in idx for g in tw)]
             chart("tlsecho", f"TLS echo messages per second ({plat_name})",
-                  f"create_server(ssl=...); cadeloop with the stdlib's TLS (default) and its own · "
+                  f"create_server(ssl=...); cadeloop with the stdlib's TLS and its own · "
                   f"{runs_and_interval('tlsecho')}",
                   tw, tcons, lambda g, s: rate(g, s, "tlsecho"), lambda v: f"{v / 1e3:.0f}K",
                   story=("cadeloop", "cadeloop, native TLS"),

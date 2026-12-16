@@ -593,20 +593,20 @@ impl<T: TimerPayload> Reactor<T> {
     /// backend has no kernel ops.
     #[must_use = "returned tokens must be dropped outside any state critical section"]
     pub fn clear_pending(&mut self) -> Vec<T> {
-        let mut out = Vec::new();
-        while let Some(t) = self.ready.pop() {
-            out.push(t);
+        // A closed loop can outlive its last run. Give back the peak batch
+        // and timer allocations, reusing the ready buffer for the result.
+        self.spare = VecDeque::new();
+        for token in std::mem::take(&mut self.expired) {
+            self.ready.push(token);
         }
-        out.extend(self.expired.drain(..));
-        let mut scratch = ReadyQueue::new();
-        let timers = &mut self.timers;
-        self.xthread.drain_into(&mut scratch, |deadline, token| timers.schedule(deadline, token));
-        while let Some(t) = scratch.pop() {
-            out.push(t);
-        }
+        let mut timers = std::mem::take(&mut self.timers);
+        self.xthread.drain_into(&mut self.ready, |deadline, token| timers.schedule(deadline, token));
+        let mut ready = VecDeque::new();
+        self.ready.swap_with(&mut ready);
+        let mut out = Vec::from(ready);
         // drain_all marks every timer unscheduled -- the cross-thread ones
         // just moved into the heap included.
-        out.extend(self.timers.drain_all());
+        out.extend(timers.drain_all());
         out
     }
 }
@@ -833,16 +833,27 @@ mod tests {
     #[test]
     fn clear_pending_empties_everything() {
         let mut r = reactor();
+        r.ready.swap_with(&mut VecDeque::with_capacity(4096));
+        r.put_spare(VecDeque::with_capacity(4096));
         r.push_ready(tok(1));
         let now = r.now_fresh();
         r.schedule_timer(now + 1_000_000_000, tok(2));
         let (q, _w) = r.cross_thread_handles();
         let _ = q.push(tok(3));
+        r.unpop_expired(tok(4));
+        let _ = q.push_timer(now + 2_000_000_000, tok(5));
         let mut drained: Vec<u32> = r.clear_pending().into_iter().map(|t| t.value).collect();
         drained.sort();
-        assert_eq!(drained, vec![1, 2, 3]);
+        assert_eq!(drained, vec![1, 2, 3, 4, 5]);
         assert_eq!(r.ready_len(), 0);
         assert_eq!(r.timers_len(), 0);
+        // A closed loop may remain referenced long after its last run.
+        let mut ready = VecDeque::new();
+        r.ready.swap_with(&mut ready);
+        assert_eq!(ready.capacity(), 0);
+        assert_eq!(r.spare.capacity(), 0);
+        assert_eq!(r.expired.capacity(), 0);
+        assert_eq!(r.timers.capacity_for_test(), 0);
         assert!(run_tick(&mut r).is_empty());
     }
 

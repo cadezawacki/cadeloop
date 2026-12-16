@@ -1746,10 +1746,13 @@ pub(crate) fn http_enqueue(
                 }
                 return http_enqueue_raw(py, net, backend, tid, out);
             }
-            let first = tls.staged.is_empty();
-            tls.staged.extend_from_slice(&data);
-            if first {
+            if tls.staged.is_empty() {
+                // The first write already owns its plaintext. Later writes
+                // join it behind the one pending flush.
+                tls.staged = data;
                 net.events.push(NetEvent::TlsFlush { tid });
+            } else {
+                tls.staged.extend_from_slice(&data);
             }
             return;
         }

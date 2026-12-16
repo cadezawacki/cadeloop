@@ -596,6 +596,10 @@ class _PipeWriter:
                         view = view[n:]
                 except OSError as e:
                     exc = e
+                finally:
+                    # Even a zero-length tail view pins the entire write
+                    # while the worker waits for its next job.
+                    del view, job
                 if self.abandoned:
                     continue
                 transport = transport_ref()

@@ -114,9 +114,17 @@ async def drive(port: int, directory: str, seconds: float, args) -> dict:
                     path = rng.choice(paths)
                     try:
                         async with session.get(base + path) as resp:
-                            body = await resp.read()
-                            if resp.status != 200 or (path in sizes and len(body) != sizes[path]):
-                                failed(path, (resp.status, len(body)))
+                            # Count every byte without joining a 700 KiB
+                            # response and retaining it across the next
+                            # request in each of the 24 client workers.
+                            if path == "/file":
+                                size = 0
+                                while chunk := await resp.content.read(64 * 1024):
+                                    size += len(chunk)
+                            else:
+                                size = len(await resp.read())
+                            if resp.status != 200 or (path in sizes and size != sizes[path]):
+                                failed(path, (resp.status, size))
                     except Exception as exc:  # noqa: BLE001 -- every failure is a finding
                         failed(path, exc)
                     counts["requests"] += 1

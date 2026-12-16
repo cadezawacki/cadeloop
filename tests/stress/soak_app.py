@@ -12,6 +12,7 @@ import asyncio
 import json
 import os
 import re
+import socket
 import ssl
 import sys
 import threading
@@ -108,7 +109,11 @@ async def upstream():
         ctx = ssl.create_default_context(cafile=os.path.join(DIR, "ca.pem"))
         # No DNS cache in the client, and connections that are not kept:
         # every call resolves "localhost" and makes a TLS connection.
-        connector = aiohttp.TCPConnector(ssl=ctx, use_dns_cache=False, force_close=True)
+        # Match the IPv4-only listener. Keep resolving localhost for every
+        # request, without racing a refused ::1 connection under refreeze.
+        connector = aiohttp.TCPConnector(
+            ssl=ctx, family=socket.AF_INET, use_dns_cache=False, force_close=True
+        )
         _client = aiohttp.ClientSession(connector=connector)
     async with _client.get(f"https://localhost:{PORT}/json") as resp:
         return {"status": resp.status, "bytes": len(await resp.read())}

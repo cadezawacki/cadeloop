@@ -1153,7 +1153,6 @@ impl CoreLoop {
             // (`http_parked`), released here with everything else.
             dropped_py
                 .extend(std::mem::take(&mut st.net.detached).into_values().map(net::Detached::into_any));
-            let mut dropped: Vec<HandleRef> = Vec::new();
             // R-073 reap guards: the sweeps above could not free the
             // buffers of the ops they cancelled, because the kernel may
             // still own them until each op's completion is dequeued -- and
@@ -1162,7 +1161,7 @@ impl CoreLoop {
             // (queued response bodies, up to high_water per connection)
             // living as long as anything still references the dead loop.
             net::reap_at_close(py, &mut st.net, st.reactor.backend_mut());
-            dropped.extend(st.reactor.clear_pending());
+            let mut dropped = st.reactor.clear_pending();
             dropped.extend(std::mem::take(&mut st.net.ready_scratch).into_iter().map(HandleRef));
             // The backend's side of each watch goes with the callback. On
             // IOCP a watch is a request the kernel owns until it is
@@ -2152,27 +2151,14 @@ impl CoreLoop {
             .make_handle(py, &callback, CallArgs::from_tuple(&args), None, "add_reader")?
             .persistent(py)?;
         let handle = Py::new(py, handle)?;
-        let token: Py<Handle> = handle.clone_ref(py);
         let sock = fd as RawSocket;
         self.with_net(|net, reactor| -> std::io::Result<()> {
-            let displaced = net.readers.insert(sock, token);
+            // Publish only after registration succeeds. A rejected handle
+            // left in the graveyard on an error could keep its callback
+            // and the loop alive forever if no further tick drained it.
             let w = net.writers.contains_key(&sock);
-            if let Err(e) = start_watch(reactor.backend_mut(), sock, pipe_handle, true, w) {
-                // Undo the map change. Leaving it makes the loop claim a
-                // watcher the backend refused to register -- `remove_reader`
-                // returns True for an fd nothing is watching -- and silently
-                // discards the callback this call displaced, which was a
-                // working watcher until a moment ago.
-                let ours = match displaced {
-                    Some(prev) => net.readers.insert(sock, prev),
-                    None => net.readers.remove(&sock),
-                };
-                if let Some(h) = ours {
-                    net.graveyard_handles.push(h);
-                }
-                return Err(e);
-            }
-            if let Some(old) = displaced {
+            start_watch(reactor.backend_mut(), sock, pipe_handle, true, w)?;
+            if let Some(old) = net.readers.insert(sock, handle.clone_ref(py)) {
                 net.graveyard_handles.push(old);
             }
             Ok(())
@@ -2228,23 +2214,12 @@ impl CoreLoop {
             .make_handle(py, &callback, CallArgs::from_tuple(&args), None, "add_writer")?
             .persistent(py)?;
         let handle = Py::new(py, handle)?;
-        let token: Py<Handle> = handle.clone_ref(py);
         let sock = fd as RawSocket;
         self.with_net(|net, reactor| -> std::io::Result<()> {
-            let displaced = net.writers.insert(sock, token);
+            // As in add_reader, leave both maps untouched on failure.
             let r = net.readers.contains_key(&sock);
-            if let Err(e) = start_watch(reactor.backend_mut(), sock, pipe_handle, r, true) {
-                // Same rollback as add_reader: see the note there.
-                let ours = match displaced {
-                    Some(prev) => net.writers.insert(sock, prev),
-                    None => net.writers.remove(&sock),
-                };
-                if let Some(h) = ours {
-                    net.graveyard_handles.push(h);
-                }
-                return Err(e);
-            }
-            if let Some(old) = displaced {
+            start_watch(reactor.backend_mut(), sock, pipe_handle, r, true)?;
+            if let Some(old) = net.writers.insert(sock, handle.clone_ref(py)) {
                 net.graveyard_handles.push(old);
             }
             Ok(())

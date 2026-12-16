@@ -11,13 +11,17 @@
 #
 # When it runs:
 #   - on a pull request that touches what these jobs exercise (the paths
-#     below), at the short lengths. Not on the push to main that merging
+#     below), at the short lengths except for the feature soak on changes
+#     to Cargo.toml or the soak itself. Not on the push to main that merging
 #     it makes: that ran the same tree a second time.
 #   - weekly, at full length, and only if main has moved since the last
 #     full run that passed (the `gate` job). It was nightly, and spent
 #     most nights repeating a result it already had.
 #   - by hand (workflow_dispatch), at full length unless told otherwise.
 name: slow
+# The runs API does not include dispatch inputs. Mark full runs explicitly
+# so that a successful short dispatch cannot suppress the weekly soak.
+run-name: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.full)) && 'slow (full)' || github.event.pull_request.title || 'slow (short)' }}
 
 on:
   pull_request:
@@ -70,13 +74,12 @@ jobs:
         run: |
           run=true
           if [ "$GITHUB_EVENT_NAME" = schedule ]; then
-            for event in schedule workflow_dispatch; do
-              passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/slow.yml/runs?event=$event&status=success&head_sha=$GITHUB_SHA&per_page=1" --jq .total_count || echo 0)
-              if [ "${passed:-0}" -gt 0 ]; then
-                echo "$GITHUB_SHA already passed a $event run: nothing to do"
-                run=false
-              fi
-            done
+            passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/slow.yml/runs?status=success&head_sha=$GITHUB_SHA&per_page=100" \
+              --jq '[.workflow_runs[] | select((.event == "schedule" or .event == "workflow_dispatch") and .display_title == "slow (full)")] | length' || echo 0)
+            if [ "${passed:-0}" -gt 0 ]; then
+              echo "$GITHUB_SHA already passed a full run: nothing to do"
+              run=false
+            fi
           fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
 
@@ -146,6 +149,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2 # compare the PR merge with its first parent
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable branch
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
@@ -156,8 +161,18 @@ jobs:
           pip install fastapi aiohttp websockets trustme
       - name: soak
         run: |
-          PYTHONPATH=python python tests/stress/soak_features.py --out soak-samples.json \
-            --seconds ${{ env.FULL == 'true' && '600' || '60' }}
+          # A 60 s run sees only 15 s of warm-up and can miss sustained
+          # growth. Exercise the weekly window before a release or when
+          # changing the workload. An unavailable base also gets the full run.
+          seconds=60
+          if [ "$FULL" = true ]; then
+            seconds=600
+          elif [ "$GITHUB_EVENT_NAME" = pull_request ] && ! git diff --quiet HEAD^1 HEAD -- \
+            Cargo.toml tests/stress/soak_app.py tests/stress/soak_features.py tests/stress/soak_timers.py; then
+            seconds=600
+          fi
+          echo "Feature soak duration is $seconds seconds"
+          PYTHONPATH=python python tests/stress/soak_features.py --out soak-samples.json --seconds "$seconds"
       - name: keep the soak's samples
         # Every sample the verdict was drawn from: a failure names a
         # figure, and this is the curve it came off.
