@@ -184,6 +184,7 @@ class Peer:
         self.pending = bytearray()  # asked to send, not yet taken by the kernel
         self.sent = 0
         self.received = 0
+        self.expected = 0  # successful application writes, including while stalled
         self.crc = 0
         self.inbound = "open"  # open | eof | reset
         self.closed = False
@@ -505,16 +506,53 @@ async def _settle(peer, proto, trace):
         quiet += 1
         owed = False
         if not peer.closed:
-            if peer.backlog():
+            # Winsock can accept a whole multi-MiB write while the other
+            # end has only received a prefix. Empty queues alone cannot
+            # distinguish that gap from a connection with nothing to do.
+            if peer.backlog() or peer.sent > _delivered(trace):
                 try:
                     owed = bool(transport.is_reading())
                 except Exception:
                     owed = False
-            if buffered > 0 and not peer.stalled:
+            in_flight = peer.inbound == "open" and peer.received < peer.expected
+            if (buffered > 0 or in_flight) and not peer.stalled:
                 owed = True
         if quiet >= (300 if owed else 4):
             return
     raise AssertionError("the scenario never settled")
+
+
+@pytest.mark.parametrize("to_peer", [False, True])
+def test_settle_waits_for_bytes_already_accepted_by_tcp(to_peer):
+    # Both send queues are empty, but delivery takes more than four
+    # quiet turns. A following step could be a close or a protocol swap.
+    peer = Peer(mock.Mock())
+    peer.expected = int(to_peer)
+    peer.sent = int(not to_peer)
+    trace = [("peer_shut_with_unsent_data", True)]  # metadata is not a byte
+    proto = Recorder(trace, {})
+    proto.transport = mock.Mock()
+    proto.transport.get_write_buffer_size.return_value = 0
+    proto.transport._ssl_protocol = None
+    proto.transport.is_reading.return_value = True
+    turns = 0
+
+    def pump():
+        nonlocal turns
+        turns += 1
+        if turns == 8:
+            if to_peer:
+                peer.received += 1
+            else:
+                proto.data_received(b"x")
+            return True
+        return False
+
+    peer.pump = pump
+    asyncio.run(_settle(peer, proto, trace))
+    assert peer.received == peer.expected
+    assert _delivered(trace) == peer.sent
+    assert turns < 20  # no long wait after delivery
 
 
 def _call(trace, name, fn, normalize=lambda v: v):
@@ -532,7 +570,7 @@ def _call(trace, name, fn, normalize=lambda v: v):
 
 def _delivered(trace):
     """Bytes the protocol has been given so far."""
-    return sum(ev[1] for ev in trace if ev[0].endswith("data"))
+    return sum(ev[1] for ev in trace if ev[0] == "data" or ev[0].endswith(":data"))
 
 
 async def run_scenario(loop, sc, tls_ctxs=None):
@@ -678,6 +716,11 @@ async def run_scenario(loop, sc, tls_ctxs=None):
             continue
         else:
             raise AssertionError(name)
+        if name in ("write_small", "write_big", "writelines") and trace[-1][0] == "returned":
+            # A write after close can return normally while discarding
+            # its input. Only a live transport still owes the peer bytes.
+            if not t.is_closing():
+                peer.expected += sum(map(len, op["data"])) if name == "writelines" else len(op["data"])
         trace.append(("step", name))
         await _settle(peer, proto, trace)
 
