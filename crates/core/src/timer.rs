@@ -245,50 +245,55 @@ impl<T: TimerPayload> TimerHeap<T> {
     }
 
     fn pop_top(&mut self) -> Entry<T> {
-        let entry = self.entries.swap_remove(0);
-        if self.entries.len() > 1 {
-            self.sift_down(0);
+        let last = self.entries.pop().expect("pop_top on empty TimerHeap");
+        if self.entries.is_empty() {
+            return last;
         }
-        entry
+        // SAFETY: `self.entries` is non-empty, so index 0 is valid. We read out
+        // the root and immediately fill slot 0 via `Hole` (whose Drop writes
+        // `last` into the final hole position).
+        unsafe {
+            let top = std::ptr::read(self.entries.as_ptr());
+            if self.entries.len() > 1 {
+                let hole = Hole::from_element(&mut self.entries, 0, last);
+                sift_down_hole(hole);
+            } else {
+                std::ptr::write(self.entries.as_mut_ptr(), last);
+            }
+            top
+        }
     }
 
-    #[inline(always)]
-    fn less(&self, a: usize, b: usize) -> bool {
-        self.entries[a].key() < self.entries[b].key()
-    }
-
-    fn sift_up(&mut self, mut i: usize) {
-        while i > 0 {
-            let parent = (i - 1) / ARITY;
-            if self.less(i, parent) {
-                self.entries.swap(i, parent);
-                i = parent;
+    fn sift_up(&mut self, i: usize) {
+        if i == 0 {
+            return;
+        }
+        // Fast check: often the newly scheduled timer has a later deadline
+        // than its parent (e.g. monotonic deadlines), so avoid constructing
+        // the hole altogether when already in heap order.
+        let parent = (i - 1) / ARITY;
+        if self.entries[i].key() >= self.entries[parent].key() {
+            return;
+        }
+        let mut hole = Hole::new(&mut self.entries, i);
+        let key = hole.elt.key();
+        hole.move_to(parent);
+        while hole.pos > 0 {
+            let p = (hole.pos - 1) / ARITY;
+            if key < hole.get(p).key() {
+                hole.move_to(p);
             } else {
                 break;
             }
         }
     }
 
-    fn sift_down(&mut self, mut i: usize) {
-        let len = self.entries.len();
-        loop {
-            let first_child = i * ARITY + 1;
-            if first_child >= len {
-                break;
-            }
-            let mut min = i;
-            let last_child = (first_child + ARITY).min(len);
-            for c in first_child..last_child {
-                if self.less(c, min) {
-                    min = c;
-                }
-            }
-            if min == i {
-                break;
-            }
-            self.entries.swap(i, min);
-            i = min;
+    fn sift_down(&mut self, i: usize) {
+        if i * ARITY + 1 >= self.entries.len() {
+            return;
         }
+        let hole = Hole::new(&mut self.entries, i);
+        sift_down_hole(hole);
     }
 
     /// The cancelled entries the heap believes it holds.
@@ -304,7 +309,104 @@ impl<T: TimerPayload> TimerHeap<T> {
 
     #[cfg(test)]
     fn is_valid_heap(&self) -> bool {
-        (1..self.entries.len()).all(|i| !self.less(i, (i - 1) / ARITY))
+        (1..self.entries.len()).all(|i| self.entries[i].key() >= self.entries[(i - 1) / ARITY].key())
+    }
+}
+
+/// Panic-safe hole guard for sifting a 4-ary heap without swap traffic.
+/// Moves one `Entry<T>` per level instead of three.
+struct Hole<'a, T> {
+    data: &'a mut [Entry<T>],
+    elt: std::mem::ManuallyDrop<Entry<T>>,
+    pos: usize,
+}
+
+impl<'a, T> Hole<'a, T> {
+    #[inline]
+    fn new(data: &'a mut [Entry<T>], pos: usize) -> Self {
+        debug_assert!(pos < data.len());
+        // SAFETY: `pos < data.len()`. `Drop` restores an initialized value to
+        // `data[self.pos]` even on unwind.
+        let elt = unsafe { std::ptr::read(data.as_ptr().add(pos)) };
+        Hole { data, elt: std::mem::ManuallyDrop::new(elt), pos }
+    }
+
+    /// Create a hole over an already-vacated slot `pos` (caller has moved
+    /// the original element out of `data[pos]`).
+    #[inline]
+    unsafe fn from_element(data: &'a mut [Entry<T>], pos: usize, elt: Entry<T>) -> Self {
+        debug_assert!(pos < data.len());
+        Hole { data, elt: std::mem::ManuallyDrop::new(elt), pos }
+    }
+
+    #[inline(always)]
+    fn get(&self, index: usize) -> &Entry<T> {
+        debug_assert!(index < self.data.len() && index != self.pos);
+        // SAFETY: caller ensures `index < self.data.len()` and `index != self.pos`.
+        unsafe { self.data.get_unchecked(index) }
+    }
+
+    #[inline(always)]
+    fn move_to(&mut self, index: usize) {
+        debug_assert!(index < self.data.len() && index != self.pos);
+        // SAFETY: `index` and `self.pos` are distinct in-bounds indices;
+        // derive both pointers from one `as_mut_ptr()` to satisfy Stacked Borrows.
+        unsafe {
+            let base = self.data.as_mut_ptr();
+            std::ptr::copy_nonoverlapping(base.add(index), base.add(self.pos), 1);
+        }
+        self.pos = index;
+    }
+}
+
+impl<T> Drop for Hole<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: `self.pos < self.data.len()` and `self.elt` is valid until drop.
+        unsafe {
+            let dst = self.data.as_mut_ptr().add(self.pos);
+            std::ptr::copy_nonoverlapping(&*self.elt, dst, 1);
+        }
+    }
+}
+
+#[inline]
+fn sift_down_hole<T>(mut hole: Hole<'_, T>) {
+    let len = hole.data.len();
+    let key = hole.elt.key();
+    loop {
+        let first = hole.pos * ARITY + 1;
+        if first >= len {
+            break;
+        }
+        let min_child = if first + 4 <= len {
+            // Unrolled 4-way tournament: 2 comparison levels instead of 4 serial
+            // branches, exposing ILP across the 4 contiguous children.
+            let m01 = if hole.get(first).key() < hole.get(first + 1).key() { first } else { first + 1 };
+            let m23 =
+                if hole.get(first + 2).key() < hole.get(first + 3).key() { first + 2 } else { first + 3 };
+            if hole.get(m01).key() < hole.get(m23).key() {
+                m01
+            } else {
+                m23
+            }
+        } else {
+            let mut m = first;
+            let mut m_key = hole.get(first).key();
+            for c in (first + 1)..len {
+                let ck = hole.get(c).key();
+                if ck < m_key {
+                    m = c;
+                    m_key = ck;
+                }
+            }
+            m
+        };
+        if hole.get(min_child).key() < key {
+            hole.move_to(min_child);
+        } else {
+            break;
+        }
     }
 }
 
@@ -622,6 +724,39 @@ mod tests {
             let total: usize = fired.len() + cancelled.len();
             let scheduled = ops.iter().filter(|(_, a)| *a == 0).count();
             prop_assert_eq!(total, scheduled);
+        }
+    }
+
+    #[test]
+    fn hole_sift_boundary_arities_and_fifo() {
+        // Exercise every heap size from 1..=26 so sift_down_hole hits 0, 1, 2,
+        // 3, and full-4 child layouts, and sift_up hits both early-out and
+        // multi-level bubble-up.
+        for n in 1u64..=26 {
+            // Descending deadlines force sift_up to root on every insert.
+            let mut h = TimerHeap::new();
+            for i in 0..n {
+                h.schedule(n - i, Tok::new(n - i));
+                assert!(h.is_valid_heap());
+            }
+            let got = drain(&mut h);
+            assert_eq!(got, (1..=n).collect::<Vec<_>>(), "descending n={n}");
+
+            // Ascending deadlines hit sift_up early-out on every insert.
+            let mut h = TimerHeap::new();
+            for i in 1..=n {
+                h.schedule(i, Tok::new(i));
+                assert!(h.is_valid_heap());
+            }
+            assert_eq!(drain(&mut h), (1..=n).collect::<Vec<_>>(), "ascending n={n}");
+
+            // Equal deadlines must pop in strict insertion (seq) order.
+            let mut h = TimerHeap::new();
+            for i in 0..n {
+                h.schedule(42, Tok::new(i));
+                assert!(h.is_valid_heap());
+            }
+            assert_eq!(drain(&mut h), (0..n).collect::<Vec<_>>(), "equal n={n}");
         }
     }
 }

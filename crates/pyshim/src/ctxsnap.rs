@@ -482,6 +482,26 @@ impl Default for Scratch {
 }
 
 impl Scratch {
+    /// Fast non-allocating, non-decref'ing check for a cached scratch context
+    /// matching `snap`'s variable map. Safe to call inside `GilCell::with`
+    /// because it never allocates, decrefs, or calls into Python.
+    ///
+    /// # Safety
+    /// `snap` must point to a live snapshot context.
+    #[inline(always)]
+    pub(crate) unsafe fn try_acquire_cached(
+        &mut self,
+        snap: *mut ffi::PyObject,
+    ) -> Option<*mut ffi::PyObject> {
+        self.ctx.as_ref()?;
+        let want = if layout_ok() { unsafe { vars_of(snap) } } else { std::ptr::null_mut() };
+        if !layout_ok() || self.vars == want {
+            self.ctx.take().map(Py::into_ptr)
+        } else {
+            None
+        }
+    }
+
     /// An owned reference to a context with `snap`'s variables that
     /// nothing else holds.
     ///
@@ -510,6 +530,43 @@ impl Scratch {
                 return Err(PyErr::fetch(py));
             }
             self.vars = want;
+            Ok(ctx)
+        }
+    }
+
+    /// An owned reference to a context with the calling thread's current
+    /// variables that nothing else holds. Reuses `self.ctx` when `tstate_ok()`
+    /// confirms the current thread's variable map matches `self.vars`.
+    ///
+    /// # Safety
+    /// The GIL must be held.
+    pub(crate) unsafe fn acquire_current(&mut self, py: Python<'_>) -> PyResult<*mut ffi::PyObject> {
+        unsafe {
+            if tstate_ok() {
+                let cur = current_context();
+                let empty = EMPTY_VARS.load(Ordering::Relaxed);
+                let want = if cur.is_null() { empty } else { vars_of(cur) };
+                if let Some(ctx) = self.ctx.take() {
+                    if self.vars == want {
+                        return Ok(ctx.into_ptr());
+                    }
+                    ffi::Py_DECREF(ctx.into_ptr());
+                }
+                let ctx = ffi::PyContext_CopyCurrent();
+                if ctx.is_null() {
+                    return Err(PyErr::fetch(py));
+                }
+                self.vars = want;
+                return Ok(ctx);
+            }
+            if let Some(ctx) = self.ctx.take() {
+                ffi::Py_DECREF(ctx.into_ptr());
+            }
+            let ctx = ffi::PyContext_CopyCurrent();
+            if ctx.is_null() {
+                return Err(PyErr::fetch(py));
+            }
+            self.vars = if layout_ok() { vars_of(ctx) } else { std::ptr::null_mut() };
             Ok(ctx)
         }
     }

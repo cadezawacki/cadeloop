@@ -55,7 +55,7 @@
 //! serve()) treat it as RIO-unavailable and stay on IOCP. Behavioral
 //! validation needs a stable x64 build (23H2/24H2 or Server).
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::sync::Arc;
@@ -222,7 +222,7 @@ pub struct RioBackend {
     /// CQ slots each request queue reserves (`rq_reservation`).
     rq_reserve: u32,
     /// socket -> (RQ, reserved CQ slots). RQ handles die with closesocket.
-    rqs: HashMap<SOCKET, (RIO_RQ, u32)>,
+    rqs: FxHashMap<SOCKET, (RIO_RQ, u32)>,
     /// Recv-slab regions registered via the trait hook (R-043).
     regions: RegionMap,
     staging_regions: Vec<StagingRegion>,
@@ -326,7 +326,7 @@ impl RioBackend {
             rq_recv: rq_recv.max(1),
             rq_send: rq_send.max(1),
             rq_reserve,
-            rqs: HashMap::new(),
+            rqs: FxHashMap::default(),
             regions: RegionMap::new(),
             staging_regions: Vec::new(),
             staging: StagingLedger::new(STAGING_SLOTS_PER_REGION),

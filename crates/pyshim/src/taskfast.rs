@@ -66,6 +66,20 @@ fn kwnames<'py>(
 /// arguments followed by one value per name in `kwnames`. `args` must
 /// already be laid out that way and must outlive the call (it does — the
 /// callers hold owned references for the whole expression).
+unsafe fn vectorcall_raw(
+    py: Python<'_>,
+    callable: &Py<PyAny>,
+    args: &[*mut ffi::PyObject],
+    npos: usize,
+    kwnames: &Py<PyTuple>,
+) -> PyResult<*mut ffi::PyObject> {
+    let res = unsafe { ffi::PyObject_Vectorcall(callable.as_ptr(), args.as_ptr(), npos, kwnames.as_ptr()) };
+    if res.is_null() {
+        return Err(PyErr::fetch(py));
+    }
+    Ok(res)
+}
+
 unsafe fn vectorcall(
     py: Python<'_>,
     callable: &Py<PyAny>,
@@ -73,11 +87,17 @@ unsafe fn vectorcall(
     npos: usize,
     kwnames: &Py<PyTuple>,
 ) -> PyResult<Py<PyAny>> {
-    let res = unsafe { ffi::PyObject_Vectorcall(callable.as_ptr(), args.as_ptr(), npos, kwnames.as_ptr()) };
-    if res.is_null() {
-        return Err(PyErr::fetch(py));
-    }
+    let res = unsafe { vectorcall_raw(py, callable, args, npos, kwnames)? };
     Ok(unsafe { Bound::from_owned_ptr(py, res) }.unbind())
+}
+
+/// `asyncio.Future(loop=owner)`, returning a raw owned `PyObject*` for
+/// `METH_NOARGS` entry points.
+#[inline]
+pub(crate) fn create_future_raw(py: Python<'_>, owner: &Py<PyAny>) -> PyResult<*mut ffi::PyObject> {
+    let cls = asyncio_attr(py, &FUTURE_CLS, "Future")?;
+    let kw = kwnames(py, &KW_LOOP, &["loop"])?;
+    unsafe { vectorcall_raw(py, cls, &[owner.as_ptr()], 0, kw) }
 }
 
 /// `asyncio.Future(loop=owner)`.
@@ -85,6 +105,46 @@ pub(crate) fn create_future(py: Python<'_>, owner: &Py<PyAny>) -> PyResult<Py<Py
     let cls = asyncio_attr(py, &FUTURE_CLS, "Future")?;
     let kw = kwnames(py, &KW_LOOP, &["loop"])?;
     unsafe { vectorcall(py, cls, &[owner.as_ptr()], 0, kw) }
+}
+
+/// `asyncio.Task(coro, loop=owner[, name=..., context=...])` from raw borrowed
+/// pointers, returning a raw owned `PyObject*` for `METH_FASTCALL` entry points.
+///
+/// # Safety
+/// `coro`, and any `Some` pointer in `name` / `context`, must be valid borrowed
+/// Python object pointers.
+#[inline]
+pub(crate) unsafe fn create_task_raw(
+    py: Python<'_>,
+    owner: &Py<PyAny>,
+    coro: *mut ffi::PyObject,
+    name: Option<*mut ffi::PyObject>,
+    context: Option<*mut ffi::PyObject>,
+) -> PyResult<*mut ffi::PyObject> {
+    let cls = asyncio_attr(py, &TASK_CLS, "Task")?;
+    let mut args: [*mut ffi::PyObject; 4] =
+        [coro, owner.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut()];
+    let mut n = 2;
+    let kw = match (name, context) {
+        (None, None) => kwnames(py, &KW_LOOP, &["loop"])?,
+        (Some(nm), None) => {
+            args[n] = nm;
+            n += 1;
+            kwnames(py, &KW_LOOP_NAME, &["loop", "name"])?
+        }
+        (None, Some(ctx)) => {
+            args[n] = ctx;
+            n += 1;
+            kwnames(py, &KW_LOOP_CONTEXT, &["loop", "context"])?
+        }
+        (Some(nm), Some(ctx)) => {
+            args[n] = nm;
+            args[n + 1] = ctx;
+            n += 2;
+            kwnames(py, &KW_LOOP_NAME_CONTEXT, &["loop", "name", "context"])?
+        }
+    };
+    unsafe { vectorcall_raw(py, cls, &args[..n], 1, kw) }
 }
 
 /// `asyncio.Task(coro, loop=owner[, name=..., context=...])`.
@@ -100,28 +160,8 @@ pub(crate) fn create_task(
     name: Option<&Bound<'_, PyAny>>,
     context: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
-    let cls = asyncio_attr(py, &TASK_CLS, "Task")?;
-    let mut args: [*mut ffi::PyObject; 4] =
-        [coro.as_ptr(), owner.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut()];
-    let mut n = 2;
-    let kw = match (name, context) {
-        (None, None) => kwnames(py, &KW_LOOP, &["loop"])?,
-        (Some(nm), None) => {
-            args[n] = nm.as_ptr();
-            n += 1;
-            kwnames(py, &KW_LOOP_NAME, &["loop", "name"])?
-        }
-        (None, Some(ctx)) => {
-            args[n] = ctx.as_ptr();
-            n += 1;
-            kwnames(py, &KW_LOOP_CONTEXT, &["loop", "context"])?
-        }
-        (Some(nm), Some(ctx)) => {
-            args[n] = nm.as_ptr();
-            args[n + 1] = ctx.as_ptr();
-            n += 2;
-            kwnames(py, &KW_LOOP_NAME_CONTEXT, &["loop", "name", "context"])?
-        }
+    let res = unsafe {
+        create_task_raw(py, owner, coro.as_ptr(), name.map(Bound::as_ptr), context.map(Bound::as_ptr))?
     };
-    unsafe { vectorcall(py, cls, &args[..n], 1, kw) }
+    Ok(unsafe { Bound::from_owned_ptr(py, res) }.unbind())
 }

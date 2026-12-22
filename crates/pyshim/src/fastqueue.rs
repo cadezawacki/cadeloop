@@ -77,6 +77,16 @@ fn raise_empty(py: Python<'_>) -> PyErr {
     }
 }
 
+/// Reclaim excess backing capacity once a deque drains empty past this warm
+/// threshold (avoids thrashing small bounded queues like `maxsize=64`).
+const DEQUE_SHRINK_MIN_CAP: usize = 256;
+
+#[cold]
+#[inline(never)]
+fn shrink_deque<T>(dq: &mut VecDeque<T>) {
+    dq.shrink_to(DEQUE_SHRINK_MIN_CAP);
+}
+
 /// Resolve the first still-pending waiter with None. Pops before calling
 /// into Python (set_result can run arbitrary code re-entering the queue).
 ///
@@ -85,14 +95,68 @@ fn raise_empty(py: Python<'_>) -> PyErr {
 /// closed") -- a getter left parked by an earlier loop the queue outlived
 /// -- and treating that as delivered handed the wake to a dead future
 /// while the live waiter behind it hung with an item in the queue.
-fn wake_next(py: Python<'_>, waiters: &RefCell<VecDeque<Py<PyAny>>>) {
+#[cold]
+#[inline(never)]
+fn wake_next(py: Python<'_>, waiters: &RefCell<VecDeque<Py<PyAny>>>, has_flag: &Cell<bool>) {
+    let done_name = intern!(py, "done").as_ptr();
+    let set_result_name = intern!(py, "set_result").as_ptr();
+    let none_ptr = py.None().as_ptr();
     loop {
-        let fut = waiters.borrow_mut().pop_front();
+        let fut = {
+            let mut w = waiters.borrow_mut();
+            let fut = w.pop_front();
+            if w.is_empty() {
+                has_flag.set(false);
+                if w.capacity() > DEQUE_SHRINK_MIN_CAP {
+                    shrink_deque(&mut w);
+                }
+            }
+            fut
+        };
         let Some(fut) = fut else { return };
-        let done: bool =
-            fut.bind(py).call_method0(intern!(py, "done")).and_then(|v| v.extract()).unwrap_or(true);
-        if !done && fut.bind(py).call_method1(intern!(py, "set_result"), (py.None(),)).is_ok() {
-            return;
+        let fptr = fut.as_ptr();
+        let done = unsafe {
+            let mut args = [fptr];
+            let res = pyo3::ffi::PyObject_VectorcallMethod(
+                done_name,
+                args.as_mut_ptr(),
+                1 | pyo3::ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
+                std::ptr::null_mut(),
+            );
+            if res.is_null() {
+                pyo3::ffi::PyErr_Clear();
+                true
+            } else {
+                let truthy = pyo3::ffi::PyObject_IsTrue(res);
+                pyo3::ffi::Py_DECREF(res);
+                if truthy < 0 {
+                    pyo3::ffi::PyErr_Clear();
+                    true
+                } else {
+                    truthy != 0
+                }
+            }
+        };
+        if !done {
+            let ok = unsafe {
+                let mut args = [fptr, none_ptr];
+                let res = pyo3::ffi::PyObject_VectorcallMethod(
+                    set_result_name,
+                    args.as_mut_ptr(),
+                    2 | pyo3::ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
+                    std::ptr::null_mut(),
+                );
+                if res.is_null() {
+                    pyo3::ffi::PyErr_Clear();
+                    false
+                } else {
+                    pyo3::ffi::Py_DECREF(res);
+                    true
+                }
+            };
+            if ok {
+                return;
+            }
         }
     }
 }
@@ -103,6 +167,8 @@ pub struct FastQueue {
     items: RefCell<VecDeque<Py<PyAny>>>,
     getters: RefCell<VecDeque<Py<PyAny>>>,
     putters: RefCell<VecDeque<Py<PyAny>>>,
+    has_getters: Cell<bool>,
+    has_putters: Cell<bool>,
     unfinished: Cell<i64>,
     join_waiters: RefCell<Vec<Py<PyAny>>>,
 }
@@ -118,22 +184,34 @@ pub struct FastQueue {
 unsafe impl Sync for FastQueue {}
 
 impl FastQueue {
+    #[inline]
     fn is_full(&self) -> bool {
         self.maxsize > 0 && self.items.borrow().len() as i64 >= self.maxsize
     }
 
     /// The shared put fast path: append + accounting + getter wake.
+    #[inline]
     fn put_now(&self, py: Python<'_>, item: Py<PyAny>) {
         self.items.borrow_mut().push_back(item);
         self.unfinished.set(self.unfinished.get() + 1);
-        wake_next(py, &self.getters);
+        if self.has_getters.get() {
+            wake_next(py, &self.getters, &self.has_getters);
+        }
     }
 
     /// The shared get fast path: pop + putter wake.
+    #[inline]
     fn get_now(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        let item = self.items.borrow_mut().pop_front();
-        if item.is_some() {
-            wake_next(py, &self.putters);
+        let item = {
+            let mut q = self.items.borrow_mut();
+            let item = q.pop_front();
+            if q.is_empty() && q.capacity() > DEQUE_SHRINK_MIN_CAP {
+                shrink_deque(&mut q);
+            }
+            item
+        };
+        if item.is_some() && self.has_putters.get() {
+            wake_next(py, &self.putters, &self.has_putters);
         }
         item
     }
@@ -149,6 +227,8 @@ impl FastQueue {
             items: RefCell::new(VecDeque::new()),
             getters: RefCell::new(VecDeque::new()),
             putters: RefCell::new(VecDeque::new()),
+            has_getters: Cell::new(false),
+            has_putters: Cell::new(false),
             unfinished: Cell::new(0),
             join_waiters: RefCell::new(Vec::new()),
         }
@@ -209,10 +289,12 @@ impl FastQueue {
     /// Park a waiter future created by the wrapper's slow path.
     fn park_getter(&self, fut: Py<PyAny>) {
         self.getters.borrow_mut().push_back(fut);
+        self.has_getters.set(true);
     }
 
     fn park_putter(&self, fut: Py<PyAny>) {
         self.putters.borrow_mut().push_back(fut);
+        self.has_putters.set(true);
     }
 
     /// CPython 3.11 queues.py `except:` recovery for a parked get: cancel
@@ -227,11 +309,14 @@ impl FastQueue {
             if let Some(pos) = w.iter().position(|f| f.bind(py).is(fut)) {
                 w.remove(pos);
             }
+            if w.is_empty() {
+                self.has_getters.set(false);
+            }
         }
         let cancelled: bool =
             fut.call_method0(intern!(py, "cancelled")).and_then(|v| v.extract()).unwrap_or(true);
-        if !self.items.borrow().is_empty() && !cancelled {
-            wake_next(py, &self.getters);
+        if !self.items.borrow().is_empty() && !cancelled && self.has_getters.get() {
+            wake_next(py, &self.getters, &self.has_getters);
         }
     }
 
@@ -244,11 +329,14 @@ impl FastQueue {
             if let Some(pos) = w.iter().position(|f| f.bind(py).is(fut)) {
                 w.remove(pos);
             }
+            if w.is_empty() {
+                self.has_putters.set(false);
+            }
         }
         let cancelled: bool =
             fut.call_method0(intern!(py, "cancelled")).and_then(|v| v.extract()).unwrap_or(true);
-        if !self.is_full() && !cancelled {
-            wake_next(py, &self.putters);
+        if !self.is_full() && !cancelled && self.has_putters.get() {
+            wake_next(py, &self.putters, &self.has_putters);
         }
     }
 
@@ -329,6 +417,8 @@ impl FastQueue {
         let getters = std::mem::take(&mut *self.getters.borrow_mut());
         let putters = std::mem::take(&mut *self.putters.borrow_mut());
         let join_waiters = std::mem::take(&mut *self.join_waiters.borrow_mut());
+        self.has_getters.set(false);
+        self.has_putters.set(false);
         self.unfinished.set(0);
         drop((items, getters, putters, join_waiters));
     }

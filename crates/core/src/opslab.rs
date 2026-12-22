@@ -87,9 +87,9 @@ const CHUNK: usize = 256;
 /// a reaped-but-unreleased (Completed) slot is no longer in flight.
 pub struct OpSlab<D> {
     chunks: Vec<Box<[OpSlot<D>; CHUNK]>>,
-    /// (base address, chunk index) for every chunk, sorted by address: the
-    /// pointer screen's binary search (`contains_data_ptr`).
-    by_addr: Vec<(usize, usize)>,
+    /// Sorted base addresses for every chunk: the pointer screen's binary
+    /// search (`contains_data_ptr`).
+    by_addr: Vec<usize>,
     freelist: Vec<u32>,
     in_flight: usize,
     make_default: fn() -> D,
@@ -117,8 +117,8 @@ impl<D> OpSlab<D> {
         let chunk: Box<[OpSlot<D>; CHUNK]> =
             chunk.into_boxed_slice().try_into().unwrap_or_else(|_| unreachable!());
         let addr = chunk.as_ptr() as usize;
-        let at = self.by_addr.partition_point(|&(a, _)| a < addr);
-        self.by_addr.insert(at, (addr, self.chunks.len()));
+        let at = self.by_addr.partition_point(|&a| a < addr);
+        self.by_addr.insert(at, addr);
         self.chunks.push(chunk);
         // Push in reverse so low indices are handed out first.
         for i in (0..CHUNK as u32).rev() {
@@ -146,8 +146,10 @@ impl<D> OpSlab<D> {
         self.chunks.get_mut(index as usize / CHUNK).map(|c| &mut c[index as usize % CHUNK])
     }
 
-    /// Allocate a slot and transition Free -> Posted.
-    pub fn post(&mut self, kind: OpKind) -> OpId {
+    /// Allocate a slot, transition Free -> Posted, and return both its id and
+    /// mutable reference in a single lookup.
+    #[inline]
+    pub fn post_with(&mut self, kind: OpKind) -> (OpId, &mut OpSlot<D>) {
         if self.freelist.is_empty() {
             self.grow();
         }
@@ -158,12 +160,20 @@ impl<D> OpSlab<D> {
         debug_assert_eq!(slot.state, OpState::Free, "post() on non-free slot");
         slot.state = OpState::Posted;
         slot.kind = kind;
-        OpId { index, generation: slot.generation }
+        let id = OpId { index, generation: slot.generation };
+        (id, slot)
+    }
+
+    /// Allocate a slot and transition Free -> Posted.
+    #[inline]
+    pub fn post(&mut self, kind: OpKind) -> OpId {
+        self.post_with(kind).0
     }
 
     /// Access payload of a live (Posted/Cancelled/Completed) op.
     /// Returns None for stale ids (slot recycled) — callers MUST treat that
     /// as "completion already processed", never as an error to retry.
+    #[inline]
     pub fn get(&self, id: OpId) -> Option<&OpSlot<D>> {
         let slot = self.slot(id.index)?;
         (slot.generation == id.generation && slot.state != OpState::Free).then_some(slot)
@@ -186,15 +196,28 @@ impl<D> OpSlab<D> {
     /// dequeued completion, so it binary-searches the chunks by address
     /// rather than scanning them: a scan cost O(chunks) per completion, ~400
     /// comparisons each at 100k ops in flight.
+    #[inline]
     pub fn contains_data_ptr(&self, ptr: *const u8) -> bool {
         let stride = core::mem::size_of::<OpSlot<D>>();
         if stride == 0 {
             return false;
         }
         let addr = ptr as usize;
-        // The last chunk starting at or below `addr` is the only candidate.
-        let at = self.by_addr.partition_point(|&(base, _)| base <= addr);
-        let Some(&(base, ci)) = at.checked_sub(1).and_then(|i| self.by_addr.get(i)) else { return false };
+        let base = match self.by_addr.as_slice() {
+            [] => return false,
+            [only] => {
+                if addr < *only {
+                    return false;
+                }
+                *only
+            }
+            addrs => {
+                // The last chunk starting at or below `addr` is the only candidate.
+                let at = addrs.partition_point(|&b| b <= addr);
+                let Some(&b) = at.checked_sub(1).and_then(|i| addrs.get(i)) else { return false };
+                b
+            }
+        };
         let offset = addr - base;
         if offset >= stride * CHUNK {
             return false;
@@ -202,12 +225,11 @@ impl<D> OpSlab<D> {
         // Must land exactly on a slot's `data`, not merely inside the
         // chunk: a pointer to any other field (or mid-struct) is not
         // something we ever handed out.
-        let chunk = &self.chunks[ci];
-        let idx = offset / stride;
-        let data_off = (&chunk[idx].data as *const D as usize) - (&chunk[idx] as *const OpSlot<D> as usize);
+        let data_off = core::mem::offset_of!(OpSlot<D>, data);
         offset % stride == data_off
     }
 
+    #[inline]
     pub fn get_mut(&mut self, id: OpId) -> Option<&mut OpSlot<D>> {
         let slot = self.slot_mut(id.index)?;
         (slot.generation == id.generation && slot.state != OpState::Free).then_some(slot)
@@ -508,11 +530,11 @@ mod adr25_ptr_screen {
             assert!(!s.contains_data_ptr(unsafe { p.add(1) }), "mid-slot");
         }
         // One past the end of each chunk is never a slot.
-        for (base, _) in s.by_addr.clone() {
+        for base in s.by_addr.clone() {
             let end = base + core::mem::size_of::<OpSlot<u64>>() * CHUNK;
-            assert!(!s.contains_data_ptr(end as *const u8) || s.by_addr.iter().any(|&(b, _)| b == end));
+            assert!(!s.contains_data_ptr(end as *const u8) || s.by_addr.contains(&end));
         }
-        assert!(s.by_addr.windows(2).all(|w| w[0].0 < w[1].0), "index sorted by address");
+        assert!(s.by_addr.windows(2).all(|w| w[0] < w[1]), "index sorted by address");
     }
 
     #[test]
@@ -527,5 +549,34 @@ mod adr25_ptr_screen {
             let p = (&mut s.get_mut(id).unwrap().data) as *mut u64 as *const u8;
             assert!(s.contains_data_ptr(p));
         }
+    }
+
+    #[test]
+    fn post_with_initializes_and_screens_single_and_multi_chunk() {
+        let mut s = slab();
+        let (id, slot) = s.post_with(OpKind::Recv);
+        slot.data = 0xDEAD_BEEF;
+        let ptr = (&slot.data) as *const u64 as *const u8;
+        assert_eq!(s.by_addr.len(), 1, "single-chunk fast path");
+        assert!(s.contains_data_ptr(ptr));
+        assert!(!s.contains_data_ptr(unsafe { ptr.add(1) }));
+        assert_eq!(s.get(id).unwrap().data, 0xDEAD_BEEF);
+        // Push past one chunk to verify transition into multi-chunk binary search.
+        let extra: Vec<OpId> = (0..CHUNK + 2)
+            .map(|i| {
+                let (eid, eslot) = s.post_with(OpKind::Send);
+                eslot.data = i as u64;
+                eid
+            })
+            .collect();
+        assert!(s.by_addr.len() >= 2);
+        assert!(s.contains_data_ptr(ptr));
+        for (i, eid) in extra.into_iter().enumerate() {
+            assert_eq!(s.get(eid).unwrap().data, i as u64);
+            assert!(s.complete(eid).is_some());
+            s.release(eid);
+        }
+        assert!(s.complete(id).is_some());
+        s.release(id);
     }
 }

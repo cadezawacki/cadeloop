@@ -121,7 +121,21 @@ impl Default for Limits {
     }
 }
 
+/// Byte-offset span into [`Request::header_buf`] for one lower-cased header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeaderSpan {
+    pub name_start: u32,
+    pub name_end: u32,
+    pub val_start: u32,
+    pub val_end: u32,
+}
+
 /// One fully parsed request, ready for ASGI scope construction.
+///
+/// Header names and values live in a single contiguous byte arena
+/// (`header_buf`) indexed by `header_spans`, eliminating 2N heap allocations
+/// per request and enabling keep-alive buffer recycling via
+/// [`HttpParser::recycle_request`].
 #[derive(Debug)]
 pub struct Request {
     pub method: &'static str,
@@ -133,19 +147,39 @@ pub struct Request {
     /// Raw request-target bytes (R-081 raw_path; percent-decoding is the
     /// scope builder's job).
     pub url: Vec<u8>,
-    /// Names already lower-cased (R-081).
-    pub headers: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Contiguous storage for all lower-cased header names and values (R-081).
+    pub header_buf: Vec<u8>,
+    /// Spans into `header_buf` in wire order.
+    pub header_spans: Vec<HeaderSpan>,
     pub body: Vec<u8>,
 }
 
 impl Request {
+    /// Iterate over `(lowercased_name, value)` byte slices without allocating.
+    #[inline]
+    pub fn headers_iter(&self) -> impl ExactSizeIterator<Item = (&[u8], &[u8])> + '_ {
+        let buf = self.header_buf.as_slice();
+        self.header_spans.iter().map(move |s| {
+            (&buf[s.name_start as usize..s.name_end as usize], &buf[s.val_start as usize..s.val_end as usize])
+        })
+    }
+
+    #[inline]
+    pub fn headers_len(&self) -> usize {
+        self.header_spans.len()
+    }
+
+    /// Materialize headers as owned `(Vec<u8>, Vec<u8>)` pairs (tests/debug).
+    pub fn headers_vec(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.headers_iter().map(|(n, v)| (n.to_vec(), v.to_vec())).collect()
+    }
+
     /// Bytes this parsed request retains, for the pipeline queue budget.
     /// Approximate by design: the point is bounding memory, not exact
     /// accounting.
+    #[inline]
     pub fn queued_size(&self) -> usize {
-        self.url.len()
-            + self.body.len()
-            + self.headers.iter().map(|(n, v)| n.len() + v.len() + 4).sum::<usize>()
+        self.url.len() + self.body.len() + self.header_buf.len() + self.header_spans.len() * 4
     }
 }
 
@@ -156,21 +190,46 @@ pub struct ParseError {
     pub reason: &'static str,
 }
 
+/// Cap on capacities retained by [`HttpParser::recycle_request`] so a single
+/// unusually large request never pins megabytes on a keep-alive connection.
+const RECYCLE_MAX_CAP: usize = 16 * 1024;
+const RECYCLE_MAX_SPANS: usize = 64;
+
+struct RecycledBufs {
+    url: Vec<u8>,
+    header_buf: Vec<u8>,
+    header_spans: Vec<HeaderSpan>,
+    body: Vec<u8>,
+}
+
 struct Acc {
     limits: Limits,
     url: Vec<u8>,
-    headers: Vec<(Vec<u8>, Vec<u8>)>,
-    /// How many headers the connection's previous request had: what the
-    /// list is sized for up front. A client repeats its header set, and a
-    /// list grown from nothing was reallocated (and its entries moved)
-    /// three or four times on the way to a browser's eighteen.
+    header_buf: Vec<u8>,
+    header_spans: Vec<HeaderSpan>,
+    /// How many headers / header bytes the connection's previous request had:
+    /// what the arena is sized for up front when no recycled buffer is ready.
     last_headers: usize,
-    field: Vec<u8>,
-    value: Vec<u8>,
+    last_header_bytes: usize,
+    /// Span offsets of the header currently being accumulated in `header_buf`.
+    cur_name_start: u32,
+    cur_name_end: u32,
+    cur_val_start: u32,
+    in_field: bool,
     in_value: bool,
+    /// Single-pass header validation flags maintained in `commit_header`,
+    /// avoiding 5 linear scans over all headers in `on_headers_complete`.
+    host_count: u16,
+    te_count: u16,
+    te_first_chunked: bool,
+    upgrade_ws: bool,
+    expect_continue: bool,
     header_bytes: usize,
     body: Vec<u8>,
     completed: VecDeque<Request>,
+    /// 1-slot buffer cache returned by the caller after scope construction
+    /// (`HttpParser::recycle_request`), eliminating allocations on keep-alive.
+    spare: Option<RecycledBufs>,
     error: Option<ParseError>,
     /// A request head (request line + headers) is mid-receipt — drives
     /// the R-080 request-line/header timeout, which anchors at head
@@ -203,31 +262,27 @@ impl Acc {
         -1
     }
 
-    /// `Content-Length` as declared by the head, if it parses. llhttp has
-    /// already rejected conflicting or malformed ones by this point.
-    fn declared_content_length(&self) -> Option<u64> {
-        let (_, v) = self.headers.iter().find(|(n, _)| n.as_slice() == b"content-length")?;
-        std::str::from_utf8(v).ok()?.trim().parse::<u64>().ok()
+    #[inline]
+    fn reset_head_flags(&mut self) {
+        self.cur_name_start = 0;
+        self.cur_name_end = 0;
+        self.cur_val_start = 0;
+        self.in_field = false;
+        self.in_value = false;
+        self.host_count = 0;
+        self.te_count = 0;
+        self.te_first_chunked = false;
+        self.upgrade_ws = false;
+        self.expect_continue = false;
     }
 
-    /// `Expect: 100-continue`. The field is a comma-separated list of
-    /// expectations and the token is case-insensitive (RFC 7231 5.1.1);
-    /// any other expectation is one we do not understand, and the spec's
-    /// answer to that is 417 -- which we do not send, because refusing an
-    /// otherwise valid request over an unknown expectation is worse for
-    /// interoperability than ignoring it, and every mainstream server
-    /// ignores it too.
-    fn expects_continue(&self) -> bool {
-        self.headers.iter().any(|(n, v)| n.as_slice() == b"expect" && has_token(v, b"100-continue"))
-    }
-
+    #[inline]
     fn commit_header(&mut self) {
         if !self.in_value {
             return;
         }
         self.in_value = false;
-        let mut field = std::mem::take(&mut self.field);
-        let value = std::mem::take(&mut self.value);
+        self.in_field = false;
         // llhttp drives these same callbacks for the TRAILER section of a
         // chunked request, and `on_headers_complete` -- with it the
         // one-Host check -- has already run by then. Committing a trailer
@@ -241,8 +296,41 @@ impl Acc {
         if !self.in_head {
             return;
         }
-        field.make_ascii_lowercase();
-        self.headers.push((field, value));
+        let val_end = self.header_buf.len() as u32;
+        let span = HeaderSpan {
+            name_start: self.cur_name_start,
+            name_end: self.cur_name_end,
+            val_start: self.cur_val_start,
+            val_end,
+        };
+        let name = &self.header_buf[span.name_start as usize..span.name_end as usize];
+        let val = &self.header_buf[span.val_start as usize..span.val_end as usize];
+        // Track the four headers `on_headers_complete` inspects while the
+        // bytes are hot in L1 cache (dispatch on length first to keep the
+        // common-case branch footprint tiny).
+        match name.len() {
+            4 if name == b"host" => {
+                self.host_count = self.host_count.saturating_add(1);
+            }
+            6 if name == b"expect" => {
+                if has_token(val, b"100-continue") {
+                    self.expect_continue = true;
+                }
+            }
+            7 if name == b"upgrade" => {
+                if has_token(val, b"websocket") {
+                    self.upgrade_ws = true;
+                }
+            }
+            17 if name == b"transfer-encoding" => {
+                if self.te_count == 0 {
+                    self.te_first_chunked = val.trim_ascii().eq_ignore_ascii_case(b"chunked");
+                }
+                self.te_count = self.te_count.saturating_add(1);
+            }
+            _ => {}
+        }
+        self.header_spans.push(span);
     }
 }
 
@@ -270,41 +358,72 @@ unsafe extern "C" fn on_header_field(p: *mut Llhttp, at: *const c_char, len: usi
     // the byte limit above, and dropped (see `commit_header`), so it is not
     // one more header. Counting it here refused a request whose head was
     // exactly full for carrying a trailer, and no other.
-    if a.in_head && a.headers.len() >= a.limits.max_headers {
+    if !a.in_head {
+        return 0;
+    }
+    if a.header_spans.len() >= a.limits.max_headers {
         return a.fail(431, "too many headers");
     }
-    push_piece(&mut a.field, unsafe { std::slice::from_raw_parts(at.cast::<u8>(), len) });
-    0
-}
-
-/// Append a piece of a header's name or value. llhttp nearly always
-/// delivers each whole, so the first piece is given exactly its size --
-/// one allocation of the right length, instead of the generic growth path
-/// starting from nothing.
-#[inline]
-fn push_piece(buf: &mut Vec<u8>, piece: &[u8]) {
-    if buf.capacity() == 0 {
-        *buf = Vec::with_capacity(piece.len());
+    if a.header_buf.len() + len > u32::MAX as usize {
+        return a.fail(431, "headers too large");
     }
-    buf.extend_from_slice(piece);
+    if !a.in_field {
+        a.in_field = true;
+        a.cur_name_start = a.header_buf.len() as u32;
+    }
+    let start = a.header_buf.len();
+    a.header_buf.extend_from_slice(unsafe { std::slice::from_raw_parts(at.cast::<u8>(), len) });
+    a.header_buf[start..].make_ascii_lowercase();
+    0
 }
 
 unsafe extern "C" fn on_header_value(p: *mut Llhttp, at: *const c_char, len: usize) -> c_int {
     let a = unsafe { acc(p) };
-    a.in_value = true;
     a.header_bytes += len;
     if a.header_bytes > a.limits.max_header_bytes {
         return a.fail(431, "headers too large");
     }
-    push_piece(&mut a.value, unsafe { std::slice::from_raw_parts(at.cast::<u8>(), len) });
+    if !a.in_head {
+        a.in_value = true;
+        return 0;
+    }
+    if a.header_buf.len() + len > u32::MAX as usize {
+        return a.fail(431, "headers too large");
+    }
+    if !a.in_value {
+        a.in_value = true;
+        a.in_field = false;
+        let end = a.header_buf.len() as u32;
+        a.cur_name_end = end;
+        a.cur_val_start = end;
+    }
+    a.header_buf.extend_from_slice(unsafe { std::slice::from_raw_parts(at.cast::<u8>(), len) });
     0
 }
 
 unsafe extern "C" fn on_message_begin(p: *mut Llhttp) -> c_int {
     let a = unsafe { acc(p) };
     a.in_head = true;
-    if a.headers.capacity() == 0 {
-        a.headers.reserve_exact(a.last_headers.clamp(8, 64));
+    a.reset_head_flags();
+    if let Some(spare) = a.spare.take() {
+        if a.url.capacity() == 0 {
+            a.url = spare.url;
+        }
+        if a.header_buf.capacity() == 0 {
+            a.header_buf = spare.header_buf;
+        }
+        if a.header_spans.capacity() == 0 {
+            a.header_spans = spare.header_spans;
+        }
+        if a.body.capacity() == 0 {
+            a.body = spare.body;
+        }
+    }
+    if a.header_spans.capacity() == 0 {
+        a.header_spans.reserve_exact(a.last_headers.clamp(8, 64));
+    }
+    if a.header_buf.capacity() == 0 {
+        a.header_buf.reserve(a.last_header_bytes.clamp(256, 4096));
     }
     0
 }
@@ -315,10 +434,13 @@ pub fn has_token(value: &[u8], token: &[u8]) -> bool {
 }
 
 unsafe extern "C" fn on_headers_complete(p: *mut Llhttp) -> c_int {
-    let (major, minor) = unsafe { ((*p).http_major, (*p).http_minor) };
+    let (major, minor, flags, remaining, upgrade, method) = unsafe {
+        ((*p).http_major, (*p).http_minor, (*p).flags, (*p).content_length, (*p).upgrade, (*p).method)
+    };
     let a = unsafe { acc(p) };
     a.commit_header();
     a.in_head = false;
+    a.in_field = false;
     // llhttp takes HTTP/0.9 and HTTP/2.0 request lines as well as 1.x, and
     // the request was then served as HTTP/1.0 (or 1.1): an HTTP/2 client
     // that sent a prior-knowledge request line got a 1.x answer it cannot
@@ -337,13 +459,11 @@ unsafe extern "C" fn on_headers_complete(p: *mut Llhttp) -> c_int {
     // And of the codings only chunked is implemented. llhttp requires it
     // to be the last one; "gzip, chunked" was un-chunked and handed to the
     // application still compressed. That is a 501 (same section).
-    let mut codings =
-        a.headers.iter().filter(|(n, _)| n.as_slice() == b"transfer-encoding").map(|(_, v)| v.as_slice());
-    if let Some(first) = codings.next() {
+    if a.te_count > 0 {
         if major != 1 || minor == 0 {
             return a.fail(400, "Transfer-Encoding in a request that is not HTTP/1.1");
         }
-        if codings.next().is_some() || !first.trim_ascii().eq_ignore_ascii_case(b"chunked") {
+        if a.te_count > 1 || !a.te_first_chunked {
             return a.fail(501, "transfer coding not implemented");
         }
     }
@@ -355,22 +475,15 @@ unsafe extern "C" fn on_headers_complete(p: *mut Llhttp) -> c_int {
     // with the connection instead of stopping after the head for a
     // protocol nobody is going to speak. (Such a request was answered
     // 400: those clients could not use the server at all.)
-    if unsafe { (*p).upgrade } != 0 {
-        let websocket =
-            a.headers.iter().any(|(n, v)| n.as_slice() == b"upgrade" && has_token(v, b"websocket"));
-        if !websocket && unsafe { (*p).method } != HTTP_CONNECT {
-            unsafe { (*p).upgrade = 0 };
-        }
+    if upgrade != 0 && !a.upgrade_ws && method != HTTP_CONNECT {
+        unsafe { (*p).upgrade = 0 };
     }
     // RFC 7230 5.4: an HTTP/1.1 request MUST carry exactly one Host.
     // llhttp validates syntax only, so without this a request with none
     // (or two disagreeing ones) reaches the application and the authority
     // it routes on can differ from what an intermediary saw.
-    if minor >= 1 {
-        let hosts = a.headers.iter().filter(|(n, _)| n.as_slice() == b"host").count();
-        if hosts != 1 {
-            return a.fail(400, "HTTP/1.1 requires exactly one Host header");
-        }
+    if minor >= 1 && a.host_count != 1 {
+        return a.fail(400, "HTTP/1.1 requires exactly one Host header");
     }
     // RFC 7230 3.3.2 / 7231 5.1.1. A declared length over the cap is
     // known here, before a byte of the body has been read: refusing now
@@ -379,22 +492,19 @@ unsafe extern "C" fn on_headers_complete(p: *mut Llhttp) -> c_int {
     // the whole point of the expectation, since the client has not sent
     // the body yet and never will.
     if let Some(cap) = a.limits.max_body {
-        if let Some(declared) = a.declared_content_length() {
-            if declared > cap as u64 {
-                return a.fail(413, "body too large");
-            }
+        if flags & F_CONTENT_LENGTH != 0 && remaining > cap as u64 {
+            return a.fail(413, "body too large");
         }
     }
     // Otherwise the expectation is honored: the caller writes the
     // interim response, because it owns the wire.
-    if minor >= 1 && a.expects_continue() {
+    if minor >= 1 && a.expect_continue {
         a.owes_continue = true;
         a.expecting_body = true;
     }
     // A bodyless message completes within this same execute, so the flag
     // is never seen set for one; set by the declaration, it also stays
     // clear for an upgrade, whose bytes past the head are not a body.
-    let (flags, remaining) = unsafe { ((*p).flags, (*p).content_length) };
     a.in_body = flags & F_CHUNKED != 0 || (flags & F_CONTENT_LENGTH != 0 && remaining > 0);
     0
 }
@@ -404,6 +514,15 @@ unsafe extern "C" fn on_body(p: *mut Llhttp, at: *const c_char, len: usize) -> c
     if let Some(cap) = a.limits.max_body {
         if a.body.len() + len > cap {
             return a.fail(413, "body too large");
+        }
+    }
+    if a.body.is_empty() {
+        let (flags, rem) = unsafe { ((*p).flags, (*p).content_length) };
+        if flags & F_CONTENT_LENGTH != 0 && rem > len as u64 {
+            // Pre-size up to 64 KiB from the declared Content-Length (capped
+            // so a spoofed header without body bytes cannot pre-allocate RAM).
+            let want = (rem.min(64 * 1024) as usize).max(len);
+            a.body.reserve(want);
         }
     }
     a.body.extend_from_slice(unsafe { std::slice::from_raw_parts(at.cast::<u8>(), len) });
@@ -421,28 +540,21 @@ unsafe extern "C" fn on_message_complete(p: *mut Llhttp) -> c_int {
     a.owes_continue = false;
     a.expecting_body = false;
     a.in_body = false;
-    a.last_headers = a.headers.len();
+    a.last_headers = a.header_spans.len();
+    a.last_header_bytes = a.header_buf.len();
     a.completed.push_back(Request {
         method: method_name,
         upgrade,
         http_minor: minor,
         keep_alive,
         url: std::mem::take(&mut a.url),
-        headers: std::mem::take(&mut a.headers),
+        header_buf: std::mem::take(&mut a.header_buf),
+        header_spans: std::mem::take(&mut a.header_spans),
         body: std::mem::take(&mut a.body),
     });
     a.header_bytes = 0;
-    // The trailer section's LAST field/value pair is still sitting in the
-    // accumulator: nothing calls commit_header() after it, because the
-    // message ended instead of another header starting. Leaving it there
-    // let the next PIPELINED request commit it as its own first header --
-    // `Authorization: Bearer stolen` from one request arriving as request
-    // two's opening field, verified on a keep-alive connection. Round 10
-    // stopped trailers being committed to their OWN request; this is the
-    // same injection crossing a request boundary instead.
-    a.field.clear();
-    a.value.clear();
-    a.in_value = false;
+    // Clear any lingering trailer state so nothing leaks across pipelined requests.
+    a.reset_head_flags();
     0
 }
 
@@ -506,14 +618,24 @@ impl HttpParser {
         let mut acc = Box::new(Acc {
             limits,
             url: Vec::new(),
-            headers: Vec::new(),
+            header_buf: Vec::new(),
+            header_spans: Vec::new(),
             last_headers: 0,
-            field: Vec::new(),
-            value: Vec::new(),
+            last_header_bytes: 0,
+            cur_name_start: 0,
+            cur_name_end: 0,
+            cur_val_start: 0,
+            in_field: false,
             in_value: false,
+            host_count: 0,
+            te_count: 0,
+            te_first_chunked: false,
+            upgrade_ws: false,
+            expect_continue: false,
             header_bytes: 0,
             body: Vec::new(),
             completed: VecDeque::new(),
+            spare: None,
             error: None,
             in_head: false,
             owes_continue: false,
@@ -526,6 +648,27 @@ impl HttpParser {
             raw.data = (&mut *acc as *mut Acc).cast();
         }
         HttpParser { raw, acc, upgraded: false }
+    }
+
+    /// Return a consumed [`Request`]'s buffers so the next request on this
+    /// keep-alive connection reuses them with zero heap allocations. Buffers
+    /// that grew beyond [`RECYCLE_MAX_CAP`] are dropped instead of pinned.
+    #[inline]
+    pub fn recycle_request(&mut self, mut req: Request) {
+        if self.acc.spare.is_some() {
+            return;
+        }
+        req.url.clear();
+        req.header_buf.clear();
+        req.header_spans.clear();
+        req.body.clear();
+        let url = if req.url.capacity() <= RECYCLE_MAX_CAP { req.url } else { Vec::new() };
+        let header_buf =
+            if req.header_buf.capacity() <= RECYCLE_MAX_CAP { req.header_buf } else { Vec::new() };
+        let header_spans =
+            if req.header_spans.capacity() <= RECYCLE_MAX_SPANS { req.header_spans } else { Vec::new() };
+        let body = if req.body.capacity() <= RECYCLE_MAX_CAP { req.body } else { Vec::new() };
+        self.acc.spare = Some(RecycledBufs { url, header_buf, header_spans, body });
     }
 
     /// Feed bytes; completed requests become available via `next_request`.
@@ -715,7 +858,7 @@ mod tests {
         assert!(r.keep_alive);
         assert_eq!(r.url, b"/path?x=1");
         assert_eq!(
-            r.headers,
+            r.headers_vec(),
             vec![(b"host".to_vec(), b"h".to_vec()), (b"user-agent".to_vec(), b"t".to_vec())]
         );
         assert!(r.body.is_empty());
@@ -914,7 +1057,7 @@ mod tests {
         )
         .unwrap();
         let r = p.next_request().unwrap();
-        assert_eq!(r.headers.len(), 2);
+        assert_eq!(r.headers_len(), 2);
         assert_eq!(r.body, b"x");
         // A third header in the head is still one too many.
         let mut p = HttpParser::new(limits);
@@ -1085,13 +1228,14 @@ mod tests {
             for &stop in cuts.iter().chain([&wire.len()]) {
                 let fed = parser.feed(&wire[at..stop]);
                 while let Some(r) = parser.next_request() {
+                    let headers = r.headers_vec();
                     seen.push(Seen {
                         method: r.method,
                         minor: r.http_minor,
                         keep_alive: r.keep_alive,
                         upgrade: r.upgrade,
                         url: r.url,
-                        headers: r.headers,
+                        headers,
                         body: r.body,
                     });
                 }
@@ -1351,5 +1495,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn flat_header_arena_and_request_recycling() {
+        let mut p = HttpParser::new(Limits::default());
+        p.feed(
+            b"POST /items?a=1&b=2 HTTP/1.1\r\nHost: example.com\r\nX-Empty:\r\nX-Multi: one\r\n\
+              X-Multi: two\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trailer: ok\r\n\r\n",
+        )
+        .unwrap();
+        let req = p.next_request().unwrap();
+        assert_eq!(req.headers_len(), 5);
+        assert_eq!(
+            req.headers_vec(),
+            vec![
+                (b"host".to_vec(), b"example.com".to_vec()),
+                (b"x-empty".to_vec(), b"".to_vec()),
+                (b"x-multi".to_vec(), b"one".to_vec()),
+                (b"x-multi".to_vec(), b"two".to_vec()),
+                (b"transfer-encoding".to_vec(), b"chunked".to_vec()),
+            ]
+        );
+        let expected_size = req.url.len()
+            + req.body.len()
+            + req.headers_iter().map(|(n, v)| n.len() + v.len()).sum::<usize>()
+            + req.headers_len() * 4;
+        assert_eq!(req.queued_size(), expected_size);
+
+        // Small request is recycled and reused for the next parse.
+        let url_cap = req.url.capacity();
+        let hdr_cap = req.header_buf.capacity();
+        p.recycle_request(req);
+        p.feed(b"GET /next HTTP/1.1\r\nHost: h\r\n\r\n").unwrap();
+        let req2 = p.next_request().unwrap();
+        assert_eq!(req2.url, b"/next");
+        assert!(req2.url.capacity() >= url_cap);
+        assert!(req2.header_buf.capacity() >= hdr_cap);
+        assert_eq!(req2.headers_vec(), vec![(b"host".to_vec(), b"h".to_vec())]);
+
+        // Oversized request is NOT retained in the recycle slot (bounded memory).
+        let big = Request {
+            method: "GET",
+            http_minor: 1,
+            keep_alive: true,
+            upgrade: false,
+            url: vec![b'a'; 32 * 1024],
+            header_buf: Vec::new(),
+            header_spans: Vec::new(),
+            body: Vec::new(),
+        };
+        p.recycle_request(big);
+        p.feed(b"GET /small HTTP/1.1\r\nHost: h\r\n\r\n").unwrap();
+        let req3 = p.next_request().unwrap();
+        assert!(req3.url.capacity() < 32 * 1024, "oversized url buffer must not be recycled");
     }
 }

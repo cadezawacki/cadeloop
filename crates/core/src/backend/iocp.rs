@@ -280,6 +280,38 @@ struct AfdPollInfo {
     handles: [AfdPollHandleInfo; 1],
 }
 
+const SOCKADDR_BUF_LEN: usize = size_of::<SOCKADDR_STORAGE>();
+
+/// Mutually exclusive per-op kernel payload inside [`IocpOp`].
+/// Grouping op-specific buffers cuts each slab slot from ~664 B to ~360 B
+/// (~46% less slab memory per chunk and tighter cache footprint).
+enum IocpOpPayload {
+    None,
+    /// Poll only: AFD_POLL_INFO request (METHOD_BUFFERED), pinned until reaped.
+    Poll(AfdPollInfo),
+    /// Recv only: single WSABUF pinned until completion.
+    Recv(WSABUF),
+    /// Send only: gather list (R-035), pinned until completion.
+    Send([WSABUF; MAX_GATHER]),
+    /// Accept only: pre-created accept socket + local/remote address block.
+    Accept {
+        accept_socket: SOCKET,
+        addr_buf: [u8; ACCEPT_BUF_LEN],
+    },
+    /// RecvFrom only: single WSABUF + sender address buffer + kernel-written length.
+    RecvFrom {
+        wsabuf: WSABUF,
+        from_len: i32,
+        addr_buf: [u8; SOCKADDR_BUF_LEN],
+    },
+    /// SendTo only: single WSABUF + copied-in datagram + destination sockaddr.
+    SendTo {
+        wsabuf: WSABUF,
+        dgram: Vec<u8>,
+        addr_buf: [u8; SOCKADDR_BUF_LEN],
+    },
+}
+
 /// Per-op native payload. `overlapped` MUST stay the first field
 /// (`repr(C)`): completions hand back `*OVERLAPPED`, which we cast back to
 /// `*IocpOp` to recover the `OpId` (the generation check in the slab
@@ -289,45 +321,24 @@ pub struct IocpOp {
     overlapped: OVERLAPPED,
     id: OpId,
     socket: SOCKET,
-    /// Accept only: the pre-created accept socket.
-    accept_socket: SOCKET,
-    /// RecvFrom only: length the kernel wrote into `addr_buf` (R-058).
-    from_len: i32,
     /// The op finished without a port completion (inline success under
     /// skip mode, or a synchronous failure): its slot is retired through
     /// the quarantine, never straight to the freelist.
     inline: bool,
-    /// Poll only: the AFD_POLL_INFO request, which the I/O manager also
-    /// copies the result back into at completion (METHOD_BUFFERED), so it
-    /// is pinned until the completion is reaped like the OVERLAPPED.
-    afd: AfdPollInfo,
-    /// SendTo only: the copied-in datagram (kernel reads it until the
-    /// completion is reaped).
-    dgram: Vec<u8>,
-    /// Send only: gather list (R-035). Kernel reads these until completion;
-    /// pinned because slab slots never move (R-037).
-    wsabufs: [WSABUF; MAX_GATHER],
-    /// Accept only: local+remote address block for GetAcceptExSockaddrs.
-    addr_buf: [u8; ACCEPT_BUF_LEN],
+    payload: IocpOpPayload,
 }
 
 fn empty_op() -> IocpOp {
     IocpOp {
-        // SAFETY: all-zero is a valid representation for these C structs
-        // (the Vec below is NOT zeroable and is constructed normally).
+        // SAFETY: all-zero is a valid representation for OVERLAPPED.
         overlapped: unsafe { zeroed() },
         // No slot's: a stray packet pointing into a slot never posted
         // since its chunk was allocated resolves to nothing, rather than to
         // slot 0 -- which, at its own generation 0, may be live.
         id: OpId { index: u32::MAX, generation: 0 },
         socket: 0,
-        accept_socket: 0,
-        from_len: 0,
         inline: false,
-        afd: unsafe { zeroed() },
-        dgram: Vec::new(),
-        wsabufs: unsafe { zeroed() },
-        addr_buf: [0; ACCEPT_BUF_LEN],
+        payload: IocpOpPayload::None,
     }
 }
 
@@ -842,19 +853,19 @@ impl IocpBackend {
         let (base, read, write) = (w.base, w.read, w.write);
         let events = afd_poll_events(read, write);
         let Some(helper) = self.afd.as_ref().map(|a| a.base) else { return };
-        let id = self.new_op(OpKind::Poll, socket);
-        let op = &mut self.slab.get_mut(id).expect("fresh id resolves").data;
-        op.afd = AfdPollInfo {
+        let (id, op) = self.new_op(OpKind::Poll, socket);
+        op.payload = IocpOpPayload::Poll(AfdPollInfo {
             timeout: i64::MAX,
             number_of_handles: 1,
             exclusive: 0,
             handles: [AfdPollHandleInfo { handle: base as HANDLE, events, status: 0 }],
-        };
+        });
         // IO_STATUS_BLOCK overlays OVERLAPPED.Internal/InternalHigh: the same
         // aliasing ReadFile and WSARecv rely on underneath.
         op.overlapped.Internal = STATUS_PENDING as u32 as usize;
         let ov = &mut op.overlapped as *mut OVERLAPPED;
-        let info = &mut op.afd as *mut AfdPollInfo;
+        let IocpOpPayload::Poll(afd) = &mut op.payload else { unreachable!() };
+        let info = afd as *mut AfdPollInfo;
         let status = unsafe {
             NtDeviceIoControlFile(
                 helper as HANDLE,
@@ -1114,16 +1125,17 @@ impl IocpBackend {
 
     // ---- op slots ---------------------------------------------------------
 
-    /// Allocate + initialize an op slot.
-    fn new_op(&mut self, kind: OpKind, socket: SOCKET) -> OpId {
-        let id = self.slab.post(kind);
-        let op = &mut self.slab.get_mut(id).expect("fresh id resolves").data;
+    /// Allocate + initialize an op slot in a single slab lookup.
+    #[inline]
+    fn new_op(&mut self, kind: OpKind, socket: SOCKET) -> (OpId, &mut IocpOp) {
+        let (id, slot) = self.slab.post_with(kind);
+        let op = &mut slot.data;
         op.overlapped = unsafe { zeroed() };
         op.id = id;
         op.socket = socket;
-        op.accept_socket = INVALID_SOCKET;
         op.inline = false;
-        id
+        op.payload = IocpOpPayload::None;
+        (id, op)
     }
 
     /// Retire a slot whose op ended WITHOUT a port completion: completed
@@ -1131,7 +1143,7 @@ impl IocpBackend {
     fn retire_unreaped(&mut self, id: OpId) {
         if let Some(slot) = self.slab.get_mut(id) {
             slot.data.inline = true;
-            slot.data.dgram = Vec::new();
+            slot.data.payload = IocpOpPayload::None;
         }
         self.slab.complete(id);
         self.quarantine.hold(id);
@@ -1178,6 +1190,7 @@ impl IocpBackend {
         for id in self.quarantine.drained(mark, dequeued, POLL_BATCH) {
             slab.release(id);
         }
+        self.quarantine.trim_excess();
         // A full batch proves nothing; under sustained load every batch is
         // full, and without this the quarantine (and the slab under it)
         // grew for as long as the load lasted.
@@ -1325,6 +1338,7 @@ impl IocpBackend {
             for id in self.quarantine.sentinel_arrived(entry.dwNumberOfBytesTransferred) {
                 slab.release(id);
             }
+            self.quarantine.trim_excess();
             return;
         }
         if entry.lpOverlapped.is_null() {
@@ -1360,8 +1374,12 @@ impl IocpBackend {
             unsafe { ((*op_ptr).socket, overlapped_status((*op_ptr).overlapped.Internal)) };
         if kind == OpKind::Poll {
             let events = unsafe {
-                let info = &(*op_ptr).afd;
-                afd_reported_events(info.number_of_handles, info.handles[0].events)
+                match &(*op_ptr).payload {
+                    IocpOpPayload::Poll(info) => {
+                        afd_reported_events(info.number_of_handles, info.handles[0].events)
+                    }
+                    _ => 0,
+                }
             };
             self.slab.release(id);
             self.on_poll_done(socket, id, status, events, was_cancelled, out);
@@ -1376,7 +1394,12 @@ impl IocpBackend {
         match kind {
             OpKind::Accept => {
                 if os_error != 0 {
-                    let s = unsafe { (*op_ptr).accept_socket };
+                    let s = unsafe {
+                        match (*op_ptr).payload {
+                            IocpOpPayload::Accept { accept_socket, .. } => accept_socket,
+                            _ => INVALID_SOCKET,
+                        }
+                    };
                     if s != INVALID_SOCKET {
                         self.close_owned(s);
                     }
@@ -1417,7 +1440,7 @@ impl IocpBackend {
             }
             OpKind::SendTo => {
                 // Free the copied-in datagram with the slot.
-                unsafe { (*op_ptr).dgram = Vec::new() };
+                unsafe { (*op_ptr).payload = IocpOpPayload::None };
                 self.slab.release(id);
             }
             _ => {
@@ -1505,9 +1528,10 @@ impl Drop for IocpBackend {
         // sockets parked for reuse: ours alone, so close them.
         for id in self.untaken_accepts.drain() {
             if let Some(slot) = self.slab.get(id) {
-                let s = slot.data.accept_socket;
-                if s != INVALID_SOCKET {
-                    unsafe { closesocket(s) };
+                if let IocpOpPayload::Accept { accept_socket: s, .. } = slot.data.payload {
+                    if s != INVALID_SOCKET {
+                        unsafe { closesocket(s) };
+                    }
                 }
             }
         }
@@ -1640,8 +1664,8 @@ impl IoBackend for IocpBackend {
     // story is identical either way.
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     fn post_pipe_read(&mut self, handle: RawSocket, buf: *mut u8, len: u32) -> io::Result<OpId> {
-        let id = self.new_op(OpKind::PipeRead, handle);
-        let ov = &mut self.slab.get_mut(id).expect("fresh id resolves").data.overlapped as *mut OVERLAPPED;
+        let (id, op) = self.new_op(OpKind::PipeRead, handle);
+        let ov = &mut op.overlapped as *mut OVERLAPPED;
         let mut read: u32 = 0;
         let ok = unsafe { ReadFile(handle as HANDLE, buf, len, &mut read, ov) };
         if ok == 0 {
@@ -1661,8 +1685,8 @@ impl IoBackend for IocpBackend {
     }
 
     fn post_pipe_write(&mut self, handle: RawSocket, data: &[u8]) -> io::Result<OpId> {
-        let id = self.new_op(OpKind::PipeWrite, handle);
-        let ov = &mut self.slab.get_mut(id).expect("fresh id resolves").data.overlapped as *mut OVERLAPPED;
+        let (id, op) = self.new_op(OpKind::PipeWrite, handle);
+        let ov = &mut op.overlapped as *mut OVERLAPPED;
         let len = data.len().min(MAX_PIPE_WRITE) as u32;
         let mut written: u32 = 0;
         let ok = unsafe { WriteFile(handle as HANDLE, data.as_ptr(), len, &mut written, ov) };
@@ -1678,11 +1702,13 @@ impl IoBackend for IocpBackend {
     fn post_accept(&mut self, listener: RawSocket) -> io::Result<OpId> {
         let fns = ext_fns()?;
         let accept_socket = self.accept_socket_for(listener)?;
-        let id = self.new_op(OpKind::Accept, listener);
-        let op = &mut self.slab.get_mut(id).expect("fresh id resolves").data;
-        op.accept_socket = accept_socket;
+        let (id, op) = self.new_op(OpKind::Accept, listener);
+        op.payload = IocpOpPayload::Accept { accept_socket, addr_buf: [0; ACCEPT_BUF_LEN] };
         let ov = &mut op.overlapped as *mut OVERLAPPED;
-        let addr = op.addr_buf.as_mut_ptr();
+        let addr = match &mut op.payload {
+            IocpOpPayload::Accept { addr_buf, .. } => addr_buf.as_mut_ptr(),
+            _ => unreachable!(),
+        };
         let mut received: u32 = 0;
         let ok = unsafe {
             (fns.accept_ex.unwrap())(
@@ -1720,10 +1746,12 @@ impl IoBackend for IocpBackend {
     }
 
     fn post_recv(&mut self, socket: RawSocket, buf: *mut u8, len: u32) -> io::Result<OpId> {
-        let id = self.new_op(OpKind::Recv, socket);
-        let op = &mut self.slab.get_mut(id).unwrap().data;
-        op.wsabufs[0] = WSABUF { len, buf };
-        let wsabuf_ptr = &mut op.wsabufs[0] as *mut WSABUF;
+        let (id, op) = self.new_op(OpKind::Recv, socket);
+        op.payload = IocpOpPayload::Recv(WSABUF { len, buf });
+        let wsabuf_ptr = match &mut op.payload {
+            IocpOpPayload::Recv(w) => w as *mut WSABUF,
+            _ => unreachable!(),
+        };
         let ov = &mut op.overlapped as *mut OVERLAPPED;
         let mut bytes: u32 = 0;
         let mut flags: u32 = 0;
@@ -1745,13 +1773,18 @@ impl IoBackend for IocpBackend {
     }
 
     fn post_recv_from(&mut self, socket: RawSocket, buf: *mut u8, len: u32) -> io::Result<OpId> {
-        let id = self.new_op(OpKind::RecvFrom, socket);
-        let op = &mut self.slab.get_mut(id).unwrap().data;
-        op.wsabufs[0] = WSABUF { len, buf };
-        op.from_len = ACCEPT_BUF_LEN as i32;
-        let wsabuf_ptr = &mut op.wsabufs[0] as *mut WSABUF;
-        let from_ptr = op.addr_buf.as_mut_ptr().cast();
-        let from_len_ptr = &mut op.from_len as *mut i32;
+        let (id, op) = self.new_op(OpKind::RecvFrom, socket);
+        op.payload = IocpOpPayload::RecvFrom {
+            wsabuf: WSABUF { len, buf },
+            from_len: SOCKADDR_BUF_LEN as i32,
+            addr_buf: [0; SOCKADDR_BUF_LEN],
+        };
+        let (wsabuf_ptr, from_ptr, from_len_ptr) = match &mut op.payload {
+            IocpOpPayload::RecvFrom { wsabuf, from_len, addr_buf } => {
+                (wsabuf as *mut WSABUF, addr_buf.as_mut_ptr().cast(), from_len as *mut i32)
+            }
+            _ => unreachable!(),
+        };
         let ov = &mut op.overlapped as *mut OVERLAPPED;
         let mut bytes: u32 = 0;
         let mut flags: u32 = 0;
@@ -1782,9 +1815,12 @@ impl IoBackend for IocpBackend {
         if self.slab.state(op) != Some(OpState::Completed) {
             return None;
         }
-        let addr = self.slab.get(op).and_then(|s| {
-            let n = s.data.from_len.clamp(0, ACCEPT_BUF_LEN as i32) as usize;
-            netsys::parse_any_sockaddr(&s.data.addr_buf[..n])
+        let addr = self.slab.get(op).and_then(|s| match &s.data.payload {
+            IocpOpPayload::RecvFrom { from_len, addr_buf, .. } => {
+                let n = (*from_len).clamp(0, SOCKADDR_BUF_LEN as i32) as usize;
+                netsys::parse_any_sockaddr(&addr_buf[..n])
+            }
+            _ => None,
         });
         self.retire(op);
         addr
@@ -1803,19 +1839,27 @@ impl IoBackend for IocpBackend {
         if u32::try_from(data.len()).is_err() {
             return Err(io::Error::from_raw_os_error(WSAEMSGSIZE));
         }
-        let id = self.new_op(OpKind::SendTo, socket);
-        let op = &mut self.slab.get_mut(id).unwrap().data;
-        op.dgram = data.to_vec();
-        let (to_ptr, to_len): (*const _, i32) = match addr {
-            Some(a) => {
-                let sa = netsys::build_sockaddr(*a);
-                op.addr_buf[..sa.len].copy_from_slice(&sa.buf[..sa.len]);
-                (op.addr_buf.as_ptr().cast(), sa.len as i32)
-            }
-            None => (std::ptr::null(), 0), // connected-mode send()
+        let (id, op) = self.new_op(OpKind::SendTo, socket);
+        op.payload = IocpOpPayload::SendTo {
+            wsabuf: WSABUF { len: 0, buf: std::ptr::null_mut() },
+            dgram: data.to_vec(),
+            addr_buf: [0; SOCKADDR_BUF_LEN],
         };
-        op.wsabufs[0] = WSABUF { len: op.dgram.len() as u32, buf: op.dgram.as_mut_ptr() };
-        let wsabuf_ptr = &mut op.wsabufs[0] as *mut WSABUF;
+        let (wsabuf_ptr, to_ptr, to_len): (*mut WSABUF, *const _, i32) = match &mut op.payload {
+            IocpOpPayload::SendTo { wsabuf, dgram, addr_buf } => {
+                let (to_ptr, to_len) = match addr {
+                    Some(a) => {
+                        let sa = netsys::build_sockaddr(*a);
+                        addr_buf[..sa.len].copy_from_slice(&sa.buf[..sa.len]);
+                        (addr_buf.as_ptr().cast(), sa.len as i32)
+                    }
+                    None => (std::ptr::null(), 0), // connected-mode send()
+                };
+                *wsabuf = WSABUF { len: dgram.len() as u32, buf: dgram.as_mut_ptr() };
+                (wsabuf as *mut WSABUF, to_ptr, to_len)
+            }
+            _ => unreachable!(),
+        };
         let ov = &mut op.overlapped as *mut OVERLAPPED;
         let mut bytes: u32 = 0;
         let rc = unsafe { WSASendTo(socket, wsabuf_ptr, 1, &mut bytes, 0, to_ptr, to_len, ov, None) };
@@ -1834,8 +1878,12 @@ impl IoBackend for IocpBackend {
 
     fn post_send(&mut self, socket: RawSocket, bufs: &[IoSlice]) -> io::Result<OpId> {
         debug_assert!(!bufs.is_empty() && bufs.len() <= MAX_GATHER, "R-035: 1..=16 WSABUFs");
-        let id = self.new_op(OpKind::Send, socket);
-        let op = &mut self.slab.get_mut(id).unwrap().data;
+        let (id, op) = self.new_op(OpKind::Send, socket);
+        op.payload = IocpOpPayload::Send([WSABUF { len: 0, buf: std::ptr::null_mut() }; MAX_GATHER]);
+        let wsabufs = match &mut op.payload {
+            IocpOpPayload::Send(w) => w,
+            _ => unreachable!(),
+        };
         // The completion's byte count is a DWORD: a gather past 4 GiB would
         // wrap it, and the transport would then advance its queue by the
         // wrong amount. Trailing slices that would overflow it wait for the
@@ -1846,11 +1894,11 @@ impl IoBackend for IocpBackend {
             if n > 0 && total + b.len as u64 > u32::MAX as u64 {
                 break;
             }
-            op.wsabufs[n] = WSABUF { len: b.len, buf: b.ptr as *mut u8 };
+            wsabufs[n] = WSABUF { len: b.len, buf: b.ptr as *mut u8 };
             total += b.len as u64;
             n += 1;
         }
-        let wsabuf_ptr = op.wsabufs.as_mut_ptr();
+        let wsabuf_ptr = wsabufs.as_mut_ptr();
         let ov = &mut op.overlapped as *mut OVERLAPPED;
         let mut bytes: u32 = 0;
         let rc = unsafe { WSASend(socket, wsabuf_ptr, n as u32, &mut bytes, 0, ov, None) };
@@ -1900,8 +1948,8 @@ impl IoBackend for IocpBackend {
                 return Err(io::Error::from_raw_os_error(err));
             }
         }
-        let id = self.new_op(OpKind::Connect, socket);
-        let ov = &mut self.slab.get_mut(id).expect("fresh id resolves").data.overlapped as *mut OVERLAPPED;
+        let (id, op) = self.new_op(OpKind::Connect, socket);
+        let ov = &mut op.overlapped as *mut OVERLAPPED;
         let mut sent: u32 = 0;
         let ok = unsafe {
             (fns.connect_ex.unwrap())(
@@ -1938,8 +1986,8 @@ impl IoBackend for IocpBackend {
 
     fn post_disconnect_reuse(&mut self, socket: RawSocket) -> io::Result<OpId> {
         let fns = ext_fns()?;
-        let id = self.new_op(OpKind::Disconnect, socket);
-        let ov = &mut self.slab.get_mut(id).expect("fresh id resolves").data.overlapped as *mut OVERLAPPED;
+        let (id, op) = self.new_op(OpKind::Disconnect, socket);
+        let ov = &mut op.overlapped as *mut OVERLAPPED;
         let ok = unsafe { (fns.disconnect_ex.unwrap())(socket, ov, TF_REUSE_SOCKET, 0) };
         if ok != 0 {
             if self.inline_ok(socket) {
@@ -2120,7 +2168,11 @@ impl IoBackend for IocpBackend {
         }
         let (accepted, listener) = {
             let slot = self.slab.get(op).expect("completed op is live");
-            (slot.data.accept_socket, slot.data.socket)
+            let s = match slot.data.payload {
+                IocpOpPayload::Accept { accept_socket, .. } => accept_socket,
+                _ => INVALID_SOCKET,
+            };
+            (s, slot.data.socket)
         };
         // R-032: inherit listener properties.
         let rc = unsafe {

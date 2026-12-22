@@ -499,18 +499,35 @@ impl CoreLoop {
         Handle::new(py, callback.clone().unbind(), args, context, debug, source_tb)
     }
 
-    /// Flush transports whose writes were corked (R-035), and move the net
-    /// events the flush produced (teardowns) into `out`, which must be
-    /// empty: it trades buffers with the queue, as the tick does.
-    fn flush_corked(&self, py: Python<'_>, out: &mut Vec<NetEvent>) -> PyResult<()> {
+    /// Flush transports whose writes were corked (R-035), move any net events
+    /// produced (teardowns) into `out`, and take non-empty graveyards in the
+    /// same `StateCell` entry (avoiding a separate `drain_graveyards` cell
+    /// claim on every event tick).
+    fn flush_corked_and_drain(&self, py: Python<'_>, out: &mut Vec<NetEvent>) -> PyResult<()> {
         debug_assert!(out.is_empty());
-        self.state.with(|st| {
-            let list = std::mem::take(&mut st.net.flush_list);
-            for tid in list {
-                net::flush_pending(py, &mut st.net, st.reactor.backend_mut(), tid);
+        let (graveyard, special) = self.state.with(|st| {
+            if !st.net.flush_list.is_empty() {
+                let mut list = std::mem::take(&mut st.net.flush_list);
+                for tid in list.drain(..) {
+                    net::flush_pending(py, &mut st.net, st.reactor.backend_mut(), tid);
+                }
+                if st.net.flush_list.is_empty() {
+                    st.net.flush_list = list;
+                }
             }
             std::mem::swap(&mut st.net.events, out);
-        })
+            let graveyard = if st.net.has_graveyards() || st.reactor.has_graveyard() {
+                Some(take_graveyards(st))
+            } else {
+                None
+            };
+            (graveyard, st.net.has_special_graveyards())
+        })?;
+        drop(graveyard);
+        if special {
+            self.drain_graveyards(py)?;
+        }
+        Ok(())
     }
 
     /// One full tick — see module docs for the phase ordering.
@@ -538,9 +555,12 @@ impl CoreLoop {
         let (poll_result, parked, graveyard, special, timers): TickOut = self.state.with(|st| {
             // Phase 1: flush corked writes from last tick's callbacks.
             if !st.net.flush_list.is_empty() {
-                let list = std::mem::take(&mut st.net.flush_list);
-                for tid in list {
+                let mut list = std::mem::take(&mut st.net.flush_list);
+                for tid in list.drain(..) {
                     net::flush_pending(py, &mut st.net, st.reactor.backend_mut(), tid);
+                }
+                if st.net.flush_list.is_empty() {
+                    st.net.flush_list = list;
                 }
             }
             // ...and hand the access-log lines of the requests it finished
@@ -678,7 +698,7 @@ impl CoreLoop {
         // they schedule runs next tick, as in asyncio.
         let had_events = !events.is_empty();
         if had_events {
-            if let Err(err) = net::dispatch_events(py, slf, events) {
+            if let Err(err) = net::dispatch_events(py, slf, events, scratch) {
                 self.hand_back(batch, timers)?;
                 return Err(err);
             }
@@ -691,10 +711,9 @@ impl CoreLoop {
         self.snaps.trim(py);
         scratch.trim();
         if had_events {
-            self.flush_corked(py, events)?;
-            self.drain_graveyards(py)?;
+            self.flush_corked_and_drain(py, events)?;
             if !events.is_empty() {
-                net::dispatch_events(py, slf, events)?;
+                net::dispatch_events(py, slf, events, scratch)?;
             }
         }
         Ok(())
@@ -735,14 +754,15 @@ impl CoreLoop {
         for _ in 0..n {
             let Some(token) = batch.pop_front() else { break };
             let started = debug.then(std::time::Instant::now);
-            let fatal = match run_handle(py, token.get(), scratch) {
-                Ok(DispatchOutcome::Done) => None,
+            let (fatal, already_released) = match run_handle(py, &token, debug, scratch) {
+                Ok(DispatchOutcome::DoneReleased) => (None, true),
+                Ok(DispatchOutcome::Done) => (None, false),
                 // A fatal raise from the hook unwinds exactly like one from
                 // the callback itself.
                 Ok(DispatchOutcome::Failed(err)) => {
-                    self.report_failure(py, token.0.bind(py).as_any(), err).err()
+                    (self.report_failure(py, token.0.bind(py).as_any(), err).err(), false)
                 }
-                Err(e) => Some(e),
+                Err(e) => (Some(e), false),
             };
             if let Some(err) = fatal {
                 // This callback ran (and raised).
@@ -776,7 +796,13 @@ impl CoreLoop {
             // and draining it afterwards, is also the cheaper walk for the
             // one-callback ticks a coroutine chain runs on. (After the hooks
             // above: the slow-callback report formats the callback.)
-            release_token(py, token);
+            if already_released {
+                // SAFETY: attached on loop thread; `run_handle` already
+                // moved out and decref'd all refs on this unique handle.
+                unsafe { ffi::Py_DECREF(token.into_ptr()) };
+            } else {
+                release_token(py, token);
+            }
         }
         Ok(())
     }
@@ -1628,14 +1654,78 @@ impl CoreLoop {
         &self,
         py: Python<'_>,
         did: u64,
-        data: &[u8],
+        data: &Bound<'_, PyAny>,
         addr: Option<Bound<'_, PyAny>>,
     ) -> PyResult<()> {
         self.check_closed()?;
         let addr = addr.filter(|a| !a.is_none()).map(parse_addr_tuple).transpose()?;
-        self.with_net(|net, reactor| net::udp_sendto(py, net, reactor.backend_mut(), did, data, addr))?
-            .map_err(net::io_error)?;
-        self.drain_graveyards(py)
+        let ptr = data.as_ptr();
+        let (res, dirty) = if unsafe { ffi::PyBytes_CheckExact(ptr) != 0 } {
+            let slice = unsafe {
+                std::slice::from_raw_parts(
+                    ffi::PyBytes_AS_STRING(ptr).cast::<u8>(),
+                    ffi::Py_SIZE(ptr) as usize,
+                )
+            };
+            self.with_net(|net, reactor| {
+                let r = net::udp_sendto(py, net, reactor.backend_mut(), did, slice, addr);
+                (r, net.has_graveyards() || net.has_special_graveyards())
+            })?
+        } else if unsafe { ffi::PyByteArray_CheckExact(ptr) != 0 } {
+            // SAFETY: exact `bytearray` and GIL held with no Python execution
+            // inside `with_net`.
+            let slice = unsafe {
+                std::slice::from_raw_parts(
+                    ffi::PyByteArray_AS_STRING(ptr).cast::<u8>(),
+                    ffi::PyByteArray_GET_SIZE(ptr) as usize,
+                )
+            };
+            self.with_net(|net, reactor| {
+                let r = net::udp_sendto(py, net, reactor.backend_mut(), did, slice, addr);
+                (r, net.has_graveyards() || net.has_special_graveyards())
+            })?
+        } else {
+            let mut view: ffi::Py_buffer = unsafe { std::mem::zeroed() };
+            if unsafe { ffi::PyObject_GetBuffer(ptr, &mut view, ffi::PyBUF_SIMPLE) } == 0 {
+                let slice = unsafe {
+                    if view.len == 0 {
+                        &[]
+                    } else {
+                        std::slice::from_raw_parts(view.buf.cast::<u8>(), view.len as usize)
+                    }
+                };
+                let out = self.with_net(|net, reactor| {
+                    let r = net::udp_sendto(py, net, reactor.backend_mut(), did, slice, addr);
+                    (r, net.has_graveyards() || net.has_special_graveyards())
+                });
+                unsafe { ffi::PyBuffer_Release(&mut view) };
+                out?
+            } else {
+                // Non-contiguous memoryview or bytes subclass fallback.
+                unsafe { ffi::PyErr_Clear() };
+                let bytes_obj = unsafe { Bound::from_owned_ptr_or_err(py, ffi::PyBytes_FromObject(ptr))? };
+                let slice = unsafe {
+                    std::slice::from_raw_parts(
+                        ffi::PyBytes_AS_STRING(bytes_obj.as_ptr()).cast::<u8>(),
+                        ffi::Py_SIZE(bytes_obj.as_ptr()) as usize,
+                    )
+                };
+                self.with_net(|net, reactor| {
+                    let r = net::udp_sendto(py, net, reactor.backend_mut(), did, slice, addr);
+                    (r, net.has_graveyards() || net.has_special_graveyards())
+                })?
+            }
+        };
+        if dirty {
+            self.drain_graveyards(py)?;
+        }
+        res.map_err(|e| {
+            if e.raw_os_error().is_none() && e.kind() == std::io::ErrorKind::InvalidInput {
+                PyValueError::new_err(e.to_string())
+            } else {
+                net::io_error(e)
+            }
+        })
     }
 
     /// R-058 close/abort. close flushes queued sends; abort drops them.
@@ -2368,29 +2458,100 @@ impl CoreLoop {
     }
 
     /// The cycle collector found this loop garbage: give up every pending
-    /// handle's references, which is what breaks a cycle running through
-    /// them (see `__traverse__`).
+    /// handle and tear down every live transport, listener, datagram endpoint,
+    /// standalone op, watch, detached task, event, and graveyard so unclosed
+    /// loops break cycles cleanly without leaking socket FDs or memory.
     fn __clear__(&self, py: Python<'_>) {
         if self.state.is_claimed() {
             return;
         }
+        self.closed.store(true, Ordering::Release);
         self.snaps.clear(py);
-        if let Ok((access, sink)) = self.state.with(|st| (st.net.access.take(), st.net.access_sink.take())) {
-            drop(sink);
-            self.retire_access_log(py, access);
-        }
-        let Ok(handles) = self.state.with(|st| {
-            let mut out: Vec<HandleRef> = st.reactor.clear_pending();
-            out.extend(st.net.readers.drain().map(|(_, h)| HandleRef(h)));
-            out.extend(st.net.writers.drain().map(|(_, h)| HandleRef(h)));
-            out
-        }) else {
+        let Ok((
+            handles,
+            py_refs,
+            net_events,
+            access,
+            access_sink,
+            graveyard,
+            graveyard_socks,
+            graveyard_handles,
+        )) = self.state.with(|st| {
+            let tids: Vec<u64> = st.net.transports.keys().copied().collect();
+            for tid in tids {
+                net::teardown(&mut st.net, st.reactor.backend_mut(), tid, None);
+            }
+            let lids: Vec<u64> = st.net.listeners.keys().copied().collect();
+            for lid in lids {
+                net::listener_teardown(&mut st.net, st.reactor.backend_mut(), lid);
+            }
+            let dids: Vec<u64> = st.net.datagrams.keys().copied().collect();
+            for did in dids {
+                net::udp_teardown_at_close(&mut st.net, st.reactor.backend_mut(), did);
+            }
+            let mut dropped_py: Vec<Py<PyAny>> =
+                net::cancel_standalone_ops(&mut st.net, st.reactor.backend_mut());
+            dropped_py
+                .extend(std::mem::take(&mut st.net.detached).into_values().map(net::Detached::into_any));
+            st.net.ws_orphans.clear();
+            net::reap_at_close(py, &mut st.net, st.reactor.backend_mut());
+            let mut dropped = st.reactor.clear_pending();
+            dropped.extend(std::mem::take(&mut st.net.ready_scratch).into_iter().map(HandleRef));
+            for (fd, h) in st.net.readers.drain() {
+                let _ = st.reactor.backend_mut().set_watch(fd, false, false);
+                dropped.push(HandleRef(h));
+            }
+            for (fd, h) in st.net.writers.drain() {
+                let _ = st.reactor.backend_mut().set_watch(fd, false, false);
+                dropped.push(HandleRef(h));
+            }
+            for ev in &st.net.events {
+                match *ev {
+                    NetEvent::Accepted { sock, .. } => netsys::close(sock),
+                    NetEvent::ConnectDone { sock, .. } => {
+                        st.reactor.backend_mut().detach_socket(sock);
+                        netsys::close(sock);
+                    }
+                    _ => {}
+                }
+            }
+            st.reactor.backend_mut().release_poller();
+            let graveyard = take_graveyards(st);
+            let graveyard_socks = std::mem::take(&mut st.net.graveyard_sockets);
+            let graveyard_handles = std::mem::take(&mut st.net.graveyard_handles);
+            (
+                dropped,
+                dropped_py,
+                std::mem::take(&mut st.net.events),
+                st.net.access.take(),
+                st.net.access_sink.take(),
+                graveyard,
+                graveyard_socks,
+                graveyard_handles,
+            )
+        })
+        else {
             return;
         };
         for h in &handles {
             h.get().release(py);
         }
+        for h in &graveyard_handles {
+            let h = h.get();
+            h.do_cancel();
+            h.release(py);
+        }
+        for sock in &graveyard_socks {
+            let _ = sock.call_method0(py, intern!(py, "close"));
+        }
         drop(handles);
+        drop(py_refs);
+        drop(net_events);
+        drop(access_sink);
+        drop(graveyard);
+        drop(graveyard_socks);
+        drop(graveyard_handles);
+        self.retire_access_log(py, access);
     }
 
     // ---- hooks / config ----------------------------------------------------
@@ -2692,6 +2853,59 @@ impl CoreLoop {
 
 /// `(host, port)` or `(host, port, flowinfo, scope_id)` -> `SocketAddr`.
 fn parse_addr_tuple(addr: Bound<'_, PyAny>) -> PyResult<std::net::SocketAddr> {
+    let py = addr.py();
+    let ptr = addr.as_ptr();
+    // Fast path for the overwhelming `(ip_literal_str, int_port)` tuple case:
+    // borrows UTF-8 directly from the Python str (zero `String` heap alloc)
+    // and extracts `u16` directly from exact `PyLong`.
+    if unsafe { ffi::PyTuple_CheckExact(ptr) != 0 } {
+        let n = unsafe { ffi::PyTuple_GET_SIZE(ptr) } as usize;
+        if n != 2 && n != 4 {
+            return Err(PyValueError::new_err(format!(
+                "address must have 2 elements (IPv4) or 4 (IPv6), got {n}"
+            )));
+        }
+        let host_ptr = unsafe { ffi::PyTuple_GET_ITEM(ptr, 0) };
+        let port_ptr = unsafe { ffi::PyTuple_GET_ITEM(ptr, 1) };
+        let ip: std::net::IpAddr = if unsafe { ffi::PyUnicode_Check(host_ptr) != 0 } {
+            let mut hlen: ffi::Py_ssize_t = 0;
+            let cptr = unsafe { ffi::PyUnicode_AsUTF8AndSize(host_ptr, &mut hlen) };
+            if cptr.is_null() {
+                return Err(PyErr::fetch(py));
+            }
+            let host = unsafe {
+                std::str::from_utf8_unchecked(std::slice::from_raw_parts(cptr.cast::<u8>(), hlen as usize))
+            };
+            host.parse().map_err(|_| PyValueError::new_err(format!("invalid IP address: {host:?}")))?
+        } else {
+            let host: String = unsafe { Borrowed::from_ptr(py, host_ptr) }.extract()?;
+            host.parse().map_err(|_| PyValueError::new_err(format!("invalid IP address: {host:?}")))?
+        };
+        let port: u16 = if unsafe { ffi::PyLong_CheckExact(port_ptr) != 0 } {
+            let mut overflow: std::os::raw::c_int = 0;
+            let v = unsafe { ffi::PyLong_AsLongAndOverflow(port_ptr, &mut overflow) };
+            if overflow == 0 && (0..=i64::from(u16::MAX)).contains(&(v as i64)) {
+                v as u16
+            } else {
+                unsafe { Borrowed::from_ptr(py, port_ptr) }.extract()?
+            }
+        } else {
+            unsafe { Borrowed::from_ptr(py, port_ptr) }.extract()?
+        };
+        if n == 2 {
+            return Ok(std::net::SocketAddr::new(ip, port));
+        }
+        let flowinfo: u32 = unsafe { Borrowed::from_ptr(py, ffi::PyTuple_GET_ITEM(ptr, 2)) }.extract()?;
+        let scope_id: u32 = unsafe { Borrowed::from_ptr(py, ffi::PyTuple_GET_ITEM(ptr, 3)) }.extract()?;
+        return match ip {
+            std::net::IpAddr::V6(v6) => {
+                Ok(std::net::SocketAddr::V6(std::net::SocketAddrV6::new(v6, port, flowinfo, scope_id)))
+            }
+            std::net::IpAddr::V4(_) => {
+                Err(PyValueError::new_err("a 4-element address is IPv6-only; got an IPv4 host"))
+            }
+        };
+    }
     let n = addr.len().map_err(|_| {
         PyTypeError::new_err("address must be a (host, port) or (host, port, flowinfo, scope_id) tuple")
     })?;
@@ -2864,6 +3078,8 @@ fn bind_listen_socket(ip: &str, port: u16, spec: &ListenSpec) -> Result<RawSocke
 /// kwnames tuple whose item is the interned string, so the common case is
 /// a pointer compare.
 static CONTEXT_KW: PyOnceLock<Py<PyString>> = PyOnceLock::new();
+/// `"name"`, interned once for `fast_create_task`.
+static NAME_KW: PyOnceLock<Py<PyString>> = PyOnceLock::new();
 
 /// The single keyword every scheduling call takes: `context=`.
 ///
@@ -2919,8 +3135,8 @@ unsafe fn raw_handle(
     unsafe {
         let callback = Borrowed::from_ptr(py, *args);
         let rest = CallArgs::from_slice(py, args.add(1), n - 1)?;
-        let ctx = if context.is_null() { None } else { Some(Borrowed::from_ptr(py, context).to_owned()) };
-        core.make_handle(py, &callback, rest, ctx.as_ref(), method)
+        let ctx = if context.is_null() { None } else { Some(Borrowed::from_ptr(py, context)) };
+        core.make_handle(py, &callback, rest, ctx.as_deref(), method)
     }
 }
 
@@ -3044,9 +3260,85 @@ unsafe fn fast_call_at(
     }
 }
 
-/// `PyMethodDef`s for the FASTCALL entry points. In a static: CPython keeps
-/// the pointer for the life of every function object made from it.
-struct FastDefs([ffi::PyMethodDef; 4]);
+unsafe fn fast_create_future(py: Python<'_>, slf: *mut ffi::PyObject) -> PyResult<*mut ffi::PyObject> {
+    unsafe {
+        let core = Borrowed::from_ptr(py, slf).cast_unchecked::<CoreLoop>();
+        let owner = core.get().require_owner()?;
+        taskfast::create_future_raw(py, owner)
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn create_task_via_facade_raw(
+    py: Python<'_>,
+    owner: &Py<PyAny>,
+    args: *const *mut ffi::PyObject,
+    nargs: usize,
+    kwnames: *mut ffi::PyObject,
+) -> PyResult<*mut ffi::PyObject> {
+    let slow = owner.bind(py).get_type().getattr(intern!(py, "create_task"))?;
+    unsafe {
+        let nkw = if kwnames.is_null() { 0 } else { ffi::PyTuple_GET_SIZE(kwnames) as usize };
+        let mut call_args = Vec::with_capacity(1 + nargs + nkw);
+        call_args.push(owner.as_ptr());
+        for i in 0..(nargs + nkw) {
+            call_args.push(*args.add(i));
+        }
+        let res = ffi::PyObject_Vectorcall(slow.as_ptr(), call_args.as_ptr(), 1 + nargs, kwnames);
+        if res.is_null() {
+            return Err(PyErr::fetch(py));
+        }
+        Ok(res)
+    }
+}
+
+unsafe fn fast_create_task(
+    py: Python<'_>,
+    slf: *mut ffi::PyObject,
+    args: *const *mut ffi::PyObject,
+    nargs: ffi::Py_ssize_t,
+    kwnames: *mut ffi::PyObject,
+) -> PyResult<*mut ffi::PyObject> {
+    let nargs = nargs as usize;
+    unsafe {
+        let core = Borrowed::from_ptr(py, slf).cast_unchecked::<CoreLoop>();
+        let this = core.get();
+        this.check_closed()?;
+        let owner = this.require_owner()?;
+        if nargs != 1 || this.debug.load(Ordering::Relaxed) {
+            return create_task_via_facade_raw(py, owner, args, nargs, kwnames);
+        }
+        let mut name: Option<*mut ffi::PyObject> = None;
+        let mut context: Option<*mut ffi::PyObject> = None;
+        if !kwnames.is_null() {
+            let name_kw = NAME_KW.get_or_init(py, || PyString::intern(py, "name").unbind()).as_ptr();
+            let ctx_kw = CONTEXT_KW.get_or_init(py, || PyString::intern(py, "context").unbind()).as_ptr();
+            let none_ptr = ffi::Py_None();
+            let nkw = ffi::PyTuple_GET_SIZE(kwnames);
+            for i in 0..nkw {
+                let key = ffi::PyTuple_GET_ITEM(kwnames, i);
+                let val = *args.add(nargs + i as usize);
+                if key == name_kw || ffi::PyUnicode_Compare(key, name_kw) == 0 {
+                    if val != none_ptr {
+                        name = Some(val);
+                    }
+                } else if key == ctx_kw || ffi::PyUnicode_Compare(key, ctx_kw) == 0 {
+                    if val != none_ptr {
+                        context = Some(val);
+                    }
+                } else {
+                    return create_task_via_facade_raw(py, owner, args, nargs, kwnames);
+                }
+            }
+        }
+        taskfast::create_task_raw(py, owner, *args, name, context)
+    }
+}
+
+/// `PyMethodDef`s for the FASTCALL / NOARGS entry points. In a static: CPython
+/// keeps the pointer for the life of every function object made from it.
+struct FastDefs([ffi::PyMethodDef; 6]);
 
 // SAFETY: immutable after construction; the raw pointers are to 'static
 // C strings and functions.
@@ -3072,6 +3364,19 @@ macro_rules! fast_def {
     };
 }
 
+macro_rules! noargs_def {
+    ($name:literal, $f:path, $doc:literal) => {
+        ffi::PyMethodDef {
+            ml_name: $name.as_ptr(),
+            ml_meth: ffi::PyMethodDefPointer {
+                PyCFunction: pyo3::impl_::trampoline::get_trampoline_function!(noargs, $f),
+            },
+            ml_flags: ffi::METH_NOARGS,
+            ml_doc: $doc.as_ptr(),
+        }
+    };
+}
+
 static FAST_DEFS: FastDefs = FastDefs([
     fast_def!(c"call_soon", fast_call_soon, c"call_soon(callback, *args, context=None)"),
     fast_def!(
@@ -3081,4 +3386,6 @@ static FAST_DEFS: FastDefs = FastDefs([
     ),
     fast_def!(c"call_later", fast_call_later, c"call_later(delay, callback, *args, context=None)"),
     fast_def!(c"call_at", fast_call_at, c"call_at(when, callback, *args, context=None)"),
+    noargs_def!(c"create_future", fast_create_future, c"create_future()"),
+    fast_def!(c"create_task", fast_create_task, c"create_task(coro, *, name=None, context=None, **kwargs)"),
 ]);

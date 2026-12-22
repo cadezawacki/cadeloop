@@ -309,14 +309,37 @@ impl ProtoRefs {
 /// `__del__`, which closes it, never run. Under-reporting is what is
 /// safe here, so this reports each plainly owned reference once and
 /// leaves the native HTTP engine's (driver, waiters) out.
+fn visit_proto_kind(proto: &ProtoKind, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
+    match proto {
+        ProtoKind::Py(refs) => refs.visit(visit),
+        ProtoKind::Http(conn) => {
+            visit.call(&conn.app)?;
+            visit.call(&conn.pyloop)?;
+            visit.call(&conn.state)?;
+            visit.call(&conn.driver)?;
+            visit.call(&conn.task)?;
+            for fut in &conn.recv_waiters {
+                visit.call(fut)?;
+            }
+            for fut in &conn.drain_waiters {
+                visit.call(fut)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn visit_transport_entry(entry: &TransportEntry, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
+    visit.call(&entry.pyobj)?;
+    visit.call(&entry.owner)?;
+    visit.call(&entry.server)?;
+    visit.call(&entry.extra_sock)?;
+    visit_proto_kind(&entry.proto, visit)
+}
+
 pub(crate) fn visit_owned_refs(net: &NetState, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
     for entry in net.transports.values() {
-        visit.call(&entry.pyobj)?;
-        visit.call(&entry.owner)?;
-        visit.call(&entry.server)?;
-        if let ProtoKind::Py(refs) = &entry.proto {
-            refs.visit(visit)?;
-        }
+        visit_transport_entry(entry, visit)?;
     }
     for listener in net.listeners.values() {
         visit.call(&listener.owner)?;
@@ -336,6 +359,66 @@ pub(crate) fn visit_owned_refs(net: &NetState, visit: &PyVisit<'_>) -> Result<()
         visit.call(&endpoint.datagram_received)?;
         visit.call(&endpoint.error_received)?;
         visit.call(&endpoint.connection_lost)?;
+    }
+    for detached in net.detached.values() {
+        match &detached.run {
+            DetachedRun::Driver(d) => visit.call(d)?,
+            DetachedRun::Task(t) => visit.call(t)?,
+        }
+    }
+    for op in net.ops.values() {
+        match op {
+            OpTarget::Connect { fut, .. }
+            | OpTarget::PipeRead { fut, .. }
+            | OpTarget::PipeWrite { fut, .. } => visit.call(fut)?,
+            _ => {}
+        }
+    }
+    for h in &net.ready_scratch {
+        h.get().visit_refs(visit)?;
+    }
+    for ev in &net.events {
+        match ev {
+            NetEvent::Data { payload, .. } | NetEvent::DgramData { payload, .. } => visit.call(payload)?,
+            NetEvent::DgramError { callback: Some(cb), .. } => visit.call(&cb.error_received)?,
+            NetEvent::DgramLost { connection_lost, close_after, .. } => {
+                visit.call(connection_lost)?;
+                visit.call(&close_after.0)?;
+            }
+            NetEvent::HttpDrained { fut }
+            | NetEvent::WsWake { fut, .. }
+            | NetEvent::ConnectDone { fut, .. }
+            | NetEvent::HttpDisconnect { fut, .. }
+            | NetEvent::PipeReadDone { fut, .. }
+            | NetEvent::PipeWriteDone { fut, .. } => visit.call(fut)?,
+            NetEvent::ConnLost(lost) => {
+                visit.call(&lost.connection_lost)?;
+                if let LostReason::Exc(exc) = &lost.err {
+                    visit.call(exc)?;
+                }
+                visit.call(&lost.transport)?;
+                visit.call(&lost.protocol)?;
+                visit.call(&lost.close_after.0)?;
+                visit.call(&lost.server)?;
+            }
+            NetEvent::ResumeWriting { resume_writing, .. } => visit.call(resume_writing)?,
+            _ => {}
+        }
+    }
+    for entry in &net.graveyard_entries {
+        visit_transport_entry(entry, visit)?;
+    }
+    for obj in &net.graveyard_py {
+        visit.call(obj)?;
+    }
+    for proto in &net.graveyard_protos {
+        visit_proto_kind(proto, visit)?;
+    }
+    for sock in &net.graveyard_sockets {
+        visit.call(sock)?;
+    }
+    for h in &net.graveyard_handles {
+        h.get().visit_refs(visit)?;
     }
     Ok(())
 }
@@ -366,10 +449,10 @@ pub(crate) struct TransportEntry {
     /// buffer past them.
     inflight: usize,
     wq: VecDeque<WriteBuf>,
-    queued_bytes: usize,
-    high_water: usize,
-    low_water: usize,
-    reading_paused: bool,
+    pub(crate) queued_bytes: usize,
+    pub(crate) high_water: usize,
+    pub(crate) low_water: usize,
+    pub(crate) reading_paused: bool,
     proto_paused: bool,
     /// A `ResumeWriting` event for this transport is queued and not yet
     /// dispatched. asyncio calls resume_writing from the write that
@@ -509,6 +592,10 @@ pub(crate) struct DatagramEntry {
     /// Not an Internet socket (AF_UNIX): receives into an owned
     /// `DGRAM_LOCAL_RECV_MAX` buffer rather than a 64 KiB pool slot.
     pub local: bool,
+    /// `Some(true)` for IPv6 sockets, `Some(false)` for IPv4 sockets, `None`
+    /// for non-inet or unknown family (used to catch family mismatches in
+    /// `udp_sendto` without Python `_ipaddr_info` on every packet).
+    pub inet_v6: Option<bool>,
     /// `pause_reading()`: no receive is posted, and what one already in
     /// flight brings is held (`held`) until `resume_reading()`.
     pub reading_paused: bool,
@@ -772,9 +859,18 @@ pub(crate) struct NetState {
     /// HTTP `Date:` header cache (R-084): rebuilt when the unix second ticks.
     pub http_date_secs: u64,
     pub http_date_line: Vec<u8>,
+    /// Reusable pure-Rust write/scratch buffers (`Vec<u8>`, capacity <= 64 KiB)
+    /// recycled from completed `WriteBuf::Owned` sends instead of bouncing
+    /// through `graveyard_bufs` and malloc/free on every response or write.
+    pub write_buf_pool: Vec<Vec<u8>>,
+    /// Reusable scratch buffer for `ws::WsRx::parse_all` in `http::ws_ingest`.
+    pub ws_ev_scratch: Vec<cadeloop_core::ws::WsEvent>,
     /// unix wall time from the monotonic clock (see `WallClock`).
     wall_clock: cadeloop_core::http::WallClock,
 }
+
+const WRITE_BUF_POOL_MAX: usize = 64;
+const WRITE_BUF_POOL_MAX_CAP: usize = 64 * 1024;
 
 // SAFETY: thread-affine by the gil_boundary protocol — only the owner
 // thread touches NetState (raw pointers into retained buffers / pool slabs
@@ -785,6 +881,45 @@ impl NetState {
     pub(crate) fn next_id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
+    }
+
+    /// Borrow a pooled pure-Rust byte buffer with at least `min_cap` capacity,
+    /// avoiding allocator traffic on hot HTTP/TLS/TCP write paths.
+    #[inline]
+    pub(crate) fn take_write_buf(&mut self, min_cap: usize) -> Vec<u8> {
+        if min_cap <= WRITE_BUF_POOL_MAX_CAP {
+            if let Some(mut buf) = self.write_buf_pool.pop() {
+                buf.clear();
+                if buf.capacity() < min_cap {
+                    buf.reserve(min_cap);
+                }
+                return buf;
+            }
+        }
+        Vec::with_capacity(min_cap)
+    }
+
+    /// Return a pure-Rust `Vec<u8>` to the pool (bounded by count and size).
+    #[inline]
+    pub(crate) fn put_write_buf(&mut self, mut buf: Vec<u8>) {
+        if buf.capacity() > 0
+            && buf.capacity() <= WRITE_BUF_POOL_MAX_CAP
+            && self.write_buf_pool.len() < WRITE_BUF_POOL_MAX
+        {
+            buf.clear();
+            self.write_buf_pool.push(buf);
+        }
+    }
+
+    /// Retire a completed `WriteBuf`: pure-Rust `Owned` buffers recycle right
+    /// here without touching `graveyard_bufs` (zero Python refs!), while
+    /// retained `Bytes` go to `graveyard_bufs` for out-of-cell decref (ADR-5).
+    #[inline]
+    pub(crate) fn retire_write_buf(&mut self, buf: WriteBuf) {
+        match buf {
+            WriteBuf::Owned { data, .. } => self.put_write_buf(data),
+            bytes @ WriteBuf::Bytes { .. } => self.graveyard_bufs.push(bytes),
+        }
     }
 
     /// Anything in the graveyards the tick drops in bulk? Lets it skip four
@@ -831,16 +966,6 @@ impl NetState {
         match self.transports.get_mut(&tid) {
             Some(TransportEntry { proto: ProtoKind::Http(conn), .. }) => Some(conn),
             _ => None,
-        }
-    }
-
-    /// (peername, sockname) for ASGI scope construction.
-    pub(crate) fn peer_local(&self, py: Python<'_>, tid: u64) -> (Option<Py<PyAny>>, Option<Py<PyAny>>) {
-        match self.transports.get(&tid) {
-            Some(e) => {
-                (e.peername.as_ref().map(|p| p.clone_ref(py)), e.sockname.as_ref().map(|p| p.clone_ref(py)))
-            }
-            None => (None, None),
         }
     }
 }
@@ -1731,20 +1856,38 @@ pub(crate) fn http_enqueue(
     data: Vec<u8>,
 ) {
     if data.is_empty() {
+        net.put_write_buf(data);
         return;
     }
     // R-059: TLS connections stage plaintext; a TlsFlush event encrypts
     // it (OpenSSL needs _ssl, so phase 2) and re-enters via
     // http_enqueue_raw. A rustls session encrypts it here, in the cell,
     // unless its handshake is still going (ADR-51).
-    if let Some(ProtoKind::Http(conn)) = net.transports.get_mut(&tid).map(|e| &mut e.proto) {
+    let Some(entry) = net.transports.get_mut(&tid) else {
+        net.put_write_buf(data);
+        return;
+    };
+    if let ProtoKind::Http(conn) = &mut entry.proto {
         if let Some(tls) = conn.tls.as_mut() {
             #[cfg(feature = "rustls")]
-            if let Some((out, rest_staged)) = tls.encrypt_now(&data) {
-                if rest_staged {
-                    net.events.push(NetEvent::TlsFlush { tid });
+            if tls.can_encrypt_now() {
+                let cap = data.len() + data.len() / 256 + 64;
+                let mut out = net.take_write_buf(cap);
+                let rest_staged = match net.transports.get_mut(&tid).map(|e| &mut e.proto) {
+                    Some(ProtoKind::Http(c)) => {
+                        c.tls.as_mut().and_then(|t| t.encrypt_now_into(&data, &mut out))
+                    }
+                    _ => None,
+                };
+                if let Some(rest_staged) = rest_staged {
+                    net.put_write_buf(data);
+                    if rest_staged {
+                        net.events.push(NetEvent::TlsFlush { tid });
+                    }
+                    return http_enqueue_raw(py, net, backend, tid, out);
                 }
-                return http_enqueue_raw(py, net, backend, tid, out);
+                net.put_write_buf(out);
+                return;
             }
             if tls.staged.is_empty() {
                 // The first write already owns its plaintext. Later writes
@@ -1753,11 +1896,34 @@ pub(crate) fn http_enqueue(
                 net.events.push(NetEvent::TlsFlush { tid });
             } else {
                 tls.staged.extend_from_slice(&data);
+                net.put_write_buf(data);
             }
             return;
         }
     }
-    http_enqueue_raw(py, net, backend, tid, data)
+    if entry.conn_lost || entry.closing {
+        net.put_write_buf(data);
+        return;
+    }
+    entry.queued_bytes += data.len();
+    let coalesced = coalesce_tail(entry, &data);
+    let no_send = entry.send_op.is_none();
+    let big = entry.queued_bytes >= CORK_FLUSH_BYTES;
+    let flush_now = no_send && (big || net.flush_immediately);
+    let schedule = no_send && !flush_now && !entry.flush_scheduled;
+    if schedule {
+        entry.flush_scheduled = true;
+    }
+    if !coalesced {
+        entry.wq.push_back(WriteBuf::Owned { data, off: 0 });
+    } else {
+        net.put_write_buf(data);
+    }
+    if flush_now {
+        flush_pending(py, net, backend, tid);
+    } else if schedule {
+        net.flush_list.push(tid);
+    }
 }
 
 /// Bypass TLS staging: wire-ready bytes (ciphertext, or plaintext conns).
@@ -1769,17 +1935,36 @@ pub(crate) fn http_enqueue_raw(
     data: Vec<u8>,
 ) {
     if data.is_empty() {
+        net.put_write_buf(data);
         return;
     }
-    let Some(entry) = net.transports.get_mut(&tid) else { return };
+    let Some(entry) = net.transports.get_mut(&tid) else {
+        net.put_write_buf(data);
+        return;
+    };
     if entry.conn_lost || entry.closing {
+        net.put_write_buf(data);
         return;
     }
     entry.queued_bytes += data.len();
-    if !coalesce_tail(entry, &data) {
-        entry.wq.push_back(WriteBuf::Owned { data, off: 0 });
+    let coalesced = coalesce_tail(entry, &data);
+    let no_send = entry.send_op.is_none();
+    let big = entry.queued_bytes >= CORK_FLUSH_BYTES;
+    let flush_now = no_send && (big || net.flush_immediately);
+    let schedule = no_send && !flush_now && !entry.flush_scheduled;
+    if schedule {
+        entry.flush_scheduled = true;
     }
-    http_flush_or_cork(py, net, backend, tid);
+    if !coalesced {
+        entry.wq.push_back(WriteBuf::Owned { data, off: 0 });
+    } else {
+        net.put_write_buf(data);
+    }
+    if flush_now {
+        flush_pending(py, net, backend, tid);
+    } else if schedule {
+        net.flush_list.push(tid);
+    }
 }
 
 /// Send what an HTTP connection just queued, or leave it corked for the
@@ -1840,18 +2025,34 @@ pub(crate) fn http_enqueue_retained(
     let body = WriteBuf::Bytes { _keep: keep, ptr, len, off: 0 };
     let Some(entry) = net.transports.get_mut(&tid).filter(|e| !e.conn_lost && !e.closing) else {
         net.graveyard_bufs.push(body); // ADR-5: not dropped in the cell
+        net.put_write_buf(pre);
         return;
     };
     debug_assert!(matches!(&entry.proto, ProtoKind::Http(c) if c.tls.is_none()));
     entry.queued_bytes += pre.len() + len + post.len();
-    if !pre.is_empty() && !coalesce_tail(entry, &pre) {
+    let pre_recycled = if pre.is_empty() || coalesce_tail(entry, &pre) {
+        Some(pre)
+    } else {
         entry.wq.push_back(WriteBuf::Owned { data: pre, off: 0 });
-    }
+        None
+    };
     entry.wq.push_back(body);
-    if !post.is_empty() {
-        // A buffer of its own, which the next chunk's size line then
-        // coalesces onto: two queue entries a chunk, not three.
-        entry.wq.push_back(WriteBuf::Owned { data: post.to_vec(), off: 0 });
+    let post_buf = if !post.is_empty() {
+        let mut v = net.take_write_buf(post.len());
+        v.extend_from_slice(post);
+        Some(v)
+    } else {
+        None
+    };
+    if let Some(v) = post_buf {
+        if let Some(entry) = net.transports.get_mut(&tid) {
+            // A buffer of its own, which the next chunk's size line then
+            // coalesces onto: two queue entries a chunk, not three.
+            entry.wq.push_back(WriteBuf::Owned { data: v, off: 0 });
+        }
+    }
+    if let Some(pre) = pre_recycled {
+        net.put_write_buf(pre);
     }
     http_flush_or_cork(py, net, backend, tid);
 }
@@ -1886,7 +2087,13 @@ pub(crate) fn udp_wire(
     net.fd_users.insert(sock, FdUser::Datagram(did));
     // Windows has no AF_UNIX datagram sockets; elsewhere, anything that is
     // not an Internet socket gets the large receive (`DgramBuf::Owned`).
-    let local = cfg!(not(windows)) && !matches!(netsys::sockname_any(sock), Ok(netsys::Addr::Inet(_)));
+    let sockname = netsys::sockname_any(sock).ok();
+    let local = cfg!(not(windows)) && !matches!(sockname, Some(netsys::Addr::Inet(_)));
+    let inet_v6 = match sockname {
+        Some(netsys::Addr::Inet(std::net::SocketAddr::V4(_))) => Some(false),
+        Some(netsys::Addr::Inet(std::net::SocketAddr::V6(_))) => Some(true),
+        _ => None,
+    };
     net.datagrams.insert(
         did,
         DatagramEntry {
@@ -1898,6 +2105,7 @@ pub(crate) fn udp_wire(
             recv_op: None,
             recv_buf: None,
             local,
+            inet_v6,
             reading_paused: false,
             held: VecDeque::new(),
             send_op: None,
@@ -2227,6 +2435,14 @@ pub(crate) fn udp_sendto(
     };
     if entry.closing || entry.conn_lost {
         return Err(io::Error::new(io::ErrorKind::NotFound, "datagram endpoint closing"));
+    }
+    if let (Some(is_v6), Some(sa)) = (entry.inet_v6, addr) {
+        if sa.is_ipv6() != is_v6 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "address family does not match datagram socket",
+            ));
+        }
     }
     if entry.send_op.is_some() {
         // Charged per datagram as well as per byte: zero-length sends are
@@ -2926,9 +3142,11 @@ pub(crate) fn http_close_after_write(py: Python<'_>, net: &mut NetState, backend
     //      the peer sees the TCP connection end mid-session and a strict
     //      client reports SSLEOFError even though the response that came
     //      before it was complete.
-    // Both are handled by the same TlsFlush round trip, which runs
-    // outside the state cell where the SSLObject can actually be called;
-    // it comes back here with `shutdown_sent` set and falls through.
+    // OpenSSL uses a TlsFlush round trip so SSLObject runs outside the cell;
+    // an established rustls session emits its `close_notify` alert right here
+    // in-cell and avoids the extra phase-2 event.
+    #[cfg(feature = "rustls")]
+    let mut rustls_alert: Option<Vec<u8>> = None;
     if let ProtoKind::Http(conn) = &mut entry.proto {
         if let Some(tls) = conn.tls.as_mut() {
             if !tls.staged.is_empty() {
@@ -2936,13 +3154,38 @@ pub(crate) fn http_close_after_write(py: Python<'_>, net: &mut NetState, backend
                 return;
             }
             if healthy && !tls.shutdown_sent {
-                tls.close_after = true;
-                net.events.push(NetEvent::TlsFlush { tid });
-                return;
+                #[cfg(feature = "rustls")]
+                if !tls.handshaking {
+                    if let crate::http::TlsSession::Rustls(sess) = &mut tls.session {
+                        tls.shutdown_sent = true;
+                        let mut out = if let Some(mut buf) = net.write_buf_pool.pop() {
+                            buf.clear();
+                            buf
+                        } else {
+                            Vec::with_capacity(64)
+                        };
+                        crate::rustls_tls::close_notify(sess, &mut out);
+                        rustls_alert = Some(out);
+                    }
+                }
+                #[cfg(feature = "rustls")]
+                let sent_inline = rustls_alert.is_some();
+                #[cfg(not(feature = "rustls"))]
+                let sent_inline = false;
+                if !sent_inline {
+                    tls.close_after = true;
+                    net.events.push(NetEvent::TlsFlush { tid });
+                    return;
+                }
             }
         }
     }
-    if !healthy {
+    #[cfg(feature = "rustls")]
+    if let Some(alert) = rustls_alert {
+        http_enqueue_raw(py, net, backend, tid, alert);
+    }
+    let Some(entry) = net.transports.get_mut(&tid) else { return };
+    if entry.conn_lost || entry.closing {
         return;
     }
     entry.closing = true;
@@ -3349,8 +3592,12 @@ pub(crate) fn translate(
                         }
                         ReapGuard::Owned(buf) => drop(buf),
                         // ADR-5: a `WriteBuf::Bytes` decref must not run
-                        // inside the cell.
-                        ReapGuard::Writes(bufs) => net.graveyard_bufs.extend(bufs),
+                        // inside the cell; pure-Rust `Owned` buffers recycle.
+                        ReapGuard::Writes(bufs) => {
+                            for b in bufs {
+                                net.retire_write_buf(b);
+                            }
+                        }
                     }
                 }
                 let Some(target) = net.ops.remove(&op) else { continue };
@@ -3380,6 +3627,127 @@ pub(crate) fn translate(
             }
         }
     }
+}
+
+/// In-cell rustls record ingest directly from the receive buffer slot:
+/// eliminates the `data.to_vec()` copy, `NetEvent::TlsData` round trip,
+/// and three extra `StateCell` claims per HTTPS/WSS packet.
+#[cfg(feature = "rustls")]
+#[allow(clippy::too_many_arguments)]
+fn on_rustls_recv(
+    py: Python<'_>,
+    net: &mut NetState,
+    backend: Backend<'_>,
+    tid: u64,
+    slot: SlotId,
+    bytes: u32,
+    parse_err: &mut Option<cadeloop_core::http::ParseError>,
+    oversize_ws: &mut bool,
+    continue_owed: &mut bool,
+    pipeline_pause: &mut bool,
+    paused_now: &mut bool,
+) -> Option<bool> {
+    use crate::rustls_tls::Ingested;
+    let ptr = net.buffers.slot_ptr(slot);
+    // SAFETY: `slot` is held by this recv completion until `on_recv_done`
+    // returns, and `rustls_tls::ingest` copies decrypted bytes into `plaintext`.
+    let data = unsafe { std::slice::from_raw_parts(ptr, bytes as usize) };
+    let mut plaintext = net.take_write_buf(bytes as usize);
+    let mut out = net.take_write_buf(0);
+    let mut staged_recycle: Option<Vec<u8>> = None;
+    let mut staged_failed = false;
+    let mut close_after = false;
+    let was_handshaking;
+    let result = {
+        let Some(tls) = net.http_conn_mut(tid).and_then(|c| c.tls.as_mut()) else {
+            net.put_write_buf(plaintext);
+            net.put_write_buf(out);
+            return None;
+        };
+        let crate::http::TlsSession::Rustls(sess) = &mut tls.session else {
+            net.put_write_buf(plaintext);
+            net.put_write_buf(out);
+            return None;
+        };
+        let res = crate::rustls_tls::ingest(sess, data, &mut plaintext, &mut out);
+        was_handshaking = tls.handshaking;
+        tls.handshaking = sess.is_handshaking();
+        if matches!(res, Ingested::Ok { .. }) && was_handshaking && !tls.handshaking {
+            if !tls.staged.is_empty() {
+                let staged = std::mem::take(&mut tls.staged);
+                out.reserve(staged.len() + staged.len() / 256 + 64);
+                let taken =
+                    if tls.shutdown_sent { 0 } else { crate::rustls_tls::encrypt(sess, &staged, &mut out) };
+                staged_failed = taken < staged.len();
+                staged_recycle = Some(staged);
+            }
+            if !staged_failed && tls.close_after {
+                tls.close_after = false;
+                if !tls.shutdown_sent {
+                    tls.shutdown_sent = true;
+                    crate::rustls_tls::close_notify(sess, &mut out);
+                }
+                close_after = true;
+            }
+        }
+        res
+    };
+    if let Some(staged) = staged_recycle {
+        net.put_write_buf(staged);
+    }
+    let has_out = !out.is_empty();
+    let empty_plain = plaintext.is_empty();
+    if has_out {
+        http_enqueue_raw(py, net, backend, tid, out);
+        if matches!(result, Ingested::Ok { .. }) && !staged_failed && (was_handshaking || empty_plain) {
+            flush_pending(py, net, backend, tid);
+        }
+    } else {
+        net.put_write_buf(out);
+    }
+    if staged_failed || matches!(result, Ingested::Failed) {
+        net.put_write_buf(plaintext);
+        teardown_with(py, net, backend, tid, None);
+        return None;
+    }
+    let Ingested::Ok { peer_closed } = result else { unreachable!() };
+    if close_after {
+        http_close_after_write(py, net, backend, tid);
+    }
+    if !plaintext.is_empty() {
+        let is_ws = net.http_conn_mut(tid).is_some_and(|c| c.ws.is_some());
+        if is_ws {
+            crate::http::ws_ingest(py, net, backend, tid, &plaintext);
+        } else {
+            let mut pump = false;
+            if let Some(conn) = net.http_conn_mut(tid) {
+                if conn.deferred_error.is_none() {
+                    match crate::http::conn_feed(conn, &plaintext) {
+                        Ok(outcome) => {
+                            *oversize_ws = outcome.oversize_ws_trailing;
+                            if outcome.pause_reading && !conn.pipeline_paused {
+                                conn.pipeline_paused = true;
+                                *pipeline_pause = true;
+                                *paused_now = true;
+                            } else if outcome.pause_reading {
+                                *pipeline_pause = true;
+                            }
+                            if outcome.owes_continue && crate::http::continue_now_or_later(conn) {
+                                *continue_owed = true;
+                            }
+                            pump = outcome.pump;
+                        }
+                        Err(e) => *parse_err = Some(e),
+                    }
+                }
+            }
+            if pump {
+                net.events.push(NetEvent::HttpPump { tid });
+            }
+        }
+    }
+    net.put_write_buf(plaintext);
+    Some(peer_closed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3465,6 +3833,10 @@ fn on_recv_done(
     let mut parse_err = None;
     let mut oversize_ws = false;
     let mut continue_owed = false;
+    #[cfg(feature = "rustls")]
+    let mut rustls_in_cell = false;
+    #[cfg(feature = "rustls")]
+    let mut tls_peer_closed = false;
     if entry.reading_paused && matches!(entry.proto, ProtoKind::Py(_)) {
         // A protocol that called pause_reading() did so to stop consuming;
         // the read already in flight when it paused must not be delivered
@@ -3541,9 +3913,19 @@ fn on_recv_done(
         ProtoKind::Http(conn) => {
             let ptr = net.buffers.slot_ptr(slot);
             let data = unsafe { std::slice::from_raw_parts(ptr, bytes as usize) };
-            if conn.tls.is_some() {
-                // R-059: ciphertext — record processing needs _ssl (phase 2).
-                net.events.push(NetEvent::TlsData { tid, data: data.to_vec() });
+            if let Some(tls) = &conn.tls {
+                #[cfg(feature = "rustls")]
+                if matches!(tls.session, crate::http::TlsSession::Rustls(_)) {
+                    rustls_in_cell = true;
+                } else {
+                    // R-059: OpenSSL ciphertext — record processing needs _ssl (phase 2).
+                    net.events.push(NetEvent::TlsData { tid, data: data.to_vec() });
+                }
+                #[cfg(not(feature = "rustls"))]
+                {
+                    let _ = tls;
+                    net.events.push(NetEvent::TlsData { tid, data: data.to_vec() });
+                }
             } else if conn.ws.is_some() {
                 // R-087: WS mode — bytes go to the frame parser, not llhttp,
                 // straight from the receive slot: ws_ingest reads them only
@@ -3591,6 +3973,25 @@ fn on_recv_done(
             }
         }
     }
+    #[cfg(feature = "rustls")]
+    if rustls_in_cell {
+        match on_rustls_recv(
+            py,
+            net,
+            backend,
+            tid,
+            slot,
+            bytes,
+            &mut parse_err,
+            &mut oversize_ws,
+            &mut continue_owed,
+            &mut pipeline_pause,
+            &mut paused_now,
+        ) {
+            Some(peer_closed) => tls_peer_closed = peer_closed,
+            None => return,
+        }
+    }
     if oversize_ws {
         // R-087: a client flooded ws_trailing past WS_MAX_MESSAGE before
         // its upgrade was even dispatched. A 413 cannot be injected safely
@@ -3618,6 +4019,11 @@ fn on_recv_done(
         // headers-complete instead, which is the other half of what the
         // expectation is for.
         http_enqueue(py, net, backend, tid, crate::http::CONTINUE_RESPONSE.to_vec());
+    }
+    #[cfg(feature = "rustls")]
+    if tls_peer_closed {
+        // Peer's TLS close_notify arrived after the plaintext handled above.
+        http_peer_finished(py, net, backend, tid);
     }
     if paused_now {
         net.stats_pipeline_pauses += 1;
@@ -3667,16 +4073,8 @@ fn flush_paused_recv(net: &mut NetState, tid: u64) -> bool {
     eof
 }
 
-/// Stop reading on a transport for engine-level backpressure (R-085/
-/// R-087). Distinct from the user-facing `pause_reading()`: the engine
-/// owns this flag and releases it itself.
-pub(crate) fn pause_reading_for_backpressure(net: &mut NetState, tid: u64) {
-    if let Some(e) = net.transports.get_mut(&tid) {
-        e.reading_paused = true;
-    }
-}
-
-/// The matching release: re-post the recv if nothing else is holding it.
+/// Release engine-level read backpressure: re-post the recv if nothing else
+/// is holding it.
 pub(crate) fn resume_reading_after_backpressure(
     py: Python<'_>,
     net: &mut NetState,
@@ -3757,7 +4155,8 @@ fn on_send_done(
         return;
     }
     net.stats_bytes_tx += bytes as u64;
-    // Pop consumed buffers into the graveyard (Py refs drop out-of-cell).
+    // Recycle pure-Rust WriteBuf::Owned buffers directly into `write_buf_pool`;
+    // only retained Python `bytes` go to `graveyard_bufs` (ADR-5).
     let mut consumed = bytes as usize;
     entry.queued_bytes -= consumed.min(entry.queued_bytes);
     if let Some(t) = &entry.pyobj {
@@ -3769,7 +4168,18 @@ fn on_send_done(
         if consumed >= rem {
             consumed -= rem;
             let buf = entry.wq.pop_front().unwrap();
-            net.graveyard_bufs.push(buf);
+            match buf {
+                WriteBuf::Owned { mut data, .. } => {
+                    if data.capacity() > 0
+                        && data.capacity() <= WRITE_BUF_POOL_MAX_CAP
+                        && net.write_buf_pool.len() < WRITE_BUF_POOL_MAX
+                    {
+                        data.clear();
+                        net.write_buf_pool.push(data);
+                    }
+                }
+                bytes @ WriteBuf::Bytes { .. } => net.graveyard_bufs.push(bytes),
+            }
         } else {
             front.advance(consumed);
             consumed = 0;
@@ -3780,7 +4190,9 @@ fn on_send_done(
     // resumes every drain() waiter -- counting staged plaintext, exactly as
     // write_pressure does, so none is woken while the TLS staging buffer
     // is still full.
+    let mut is_ws = false;
     if let ProtoKind::Http(conn) = &mut entry.proto {
+        is_ws = conn.ws.is_some();
         let staged = conn.tls.as_ref().map(|t| t.staged.len()).unwrap_or(0);
         if entry.queued_bytes + staged <= entry.low_water {
             for fut in conn.take_drain_waiters() {
@@ -3798,16 +4210,11 @@ fn on_send_done(
             resuming = true;
         }
     }
-    // Not `unwrap()`. It was safe only while nothing between the lookup
-    // above and here could remove the entry, and the WebSocket read-pause
-    // re-check below breaks that: resuming a read posts a recv, and a
-    // failing post tears the transport down. An invariant that holds by
-    // accident of ordering is one edit from a panic -- and a panic here
-    // unwinds through FFI, taking the worker with it.
-    let Some(entry) = net.transports.get_mut(&tid) else { return };
-    if !entry.wq.is_empty() {
+    let wq_empty = entry.wq.is_empty();
+    let needs_shutdown = entry.closing || (entry.eof_wanted && !entry.eof_sent);
+    if !wq_empty {
         flush_pending(py, net, backend, tid);
-    } else if !resuming {
+    } else if !resuming && needs_shutdown {
         maybe_finish_shutdown(py, net, backend, tid, true);
     }
     // else: asyncio calls resume_writing BEFORE deciding the queue has
@@ -3820,7 +4227,9 @@ fn on_send_done(
     // inbox message for it to consume. Without this the pause added for
     // the ping-flood bound was permanent. Last, so nothing after it
     // depends on the transport still existing.
-    crate::http::ws_sync_read_pause(py, net, backend, tid);
+    if is_ws {
+        crate::http::ws_sync_read_pause(py, net, backend, tid);
+    }
 }
 
 fn on_accept_done(net: &mut NetState, backend: Backend<'_>, lid: u64, op: OpId, os_error: u32) {
@@ -3944,6 +4353,62 @@ fn route_inbound(
     (to, rejoined)
 }
 
+/// Call a Python callable with 1 positional argument via CPython fast path
+/// (avoids allocating a 1-tuple on every TCP/UDP delivery).
+#[inline]
+pub(crate) fn call_one_arg(
+    py: Python<'_>,
+    callable: *mut ffi::PyObject,
+    arg: *mut ffi::PyObject,
+) -> PyResult<Py<PyAny>> {
+    // SAFETY: GIL held; `callable` and `arg` are valid borrowed PyObject pointers.
+    let res = unsafe { ffi::PyObject_CallOneArg(callable, arg) };
+    if res.is_null() {
+        Err(PyErr::fetch(py))
+    } else {
+        Ok(unsafe { Bound::from_owned_ptr(py, res) }.unbind())
+    }
+}
+
+/// Call a Python callable with 2 positional arguments via CPython vectorcall
+/// (avoids allocating a 2-tuple on every datagram / ASGI hook call).
+#[inline]
+pub(crate) fn call_two_args(
+    py: Python<'_>,
+    callable: *mut ffi::PyObject,
+    arg0: *mut ffi::PyObject,
+    arg1: *mut ffi::PyObject,
+) -> PyResult<Py<PyAny>> {
+    let args = [arg0, arg1];
+    // SAFETY: GIL held; `callable` and `args` are valid borrowed PyObject pointers.
+    let res = unsafe { ffi::PyObject_Vectorcall(callable, args.as_ptr(), 2, std::ptr::null_mut()) };
+    if res.is_null() {
+        Err(PyErr::fetch(py))
+    } else {
+        Ok(unsafe { Bound::from_owned_ptr(py, res) }.unbind())
+    }
+}
+
+/// Call a Python callable with 3 positional arguments via CPython vectorcall
+/// (avoids allocating a 3-tuple on every ASGI app(scope, receive, send) call).
+#[inline]
+pub(crate) fn call_three_args(
+    py: Python<'_>,
+    callable: *mut ffi::PyObject,
+    arg0: *mut ffi::PyObject,
+    arg1: *mut ffi::PyObject,
+    arg2: *mut ffi::PyObject,
+) -> PyResult<Py<PyAny>> {
+    let args = [arg0, arg1, arg2];
+    // SAFETY: GIL held; `callable` and `args` are valid borrowed PyObject pointers.
+    let res = unsafe { ffi::PyObject_Vectorcall(callable, args.as_ptr(), 3, std::ptr::null_mut()) };
+    if res.is_null() {
+        Err(PyErr::fetch(py))
+    } else {
+        Ok(unsafe { Bound::from_owned_ptr(py, res) }.unbind())
+    }
+}
+
 /// Hand routed bytes to the protocol: `payload` when they are already a
 /// bytes object, else a new one for a plain protocol (held bytes, or a
 /// buffered protocol's slot after set_protocol swapped in a plain one).
@@ -3961,11 +4426,12 @@ fn deliver_inbound(
         Inbound::Discard | Inbound::Held => Ok(()),
         Inbound::Plain(data_received) => {
             let res = match payload {
-                Some(payload) => data_received.call1(py, (payload,)),
+                Some(payload) => call_one_arg(py, data_received.as_ptr(), payload.as_ptr()),
                 None => {
                     // SAFETY: the caller's event owns the bytes for this call.
                     let data = unsafe { std::slice::from_raw_parts(src, len) };
-                    data_received.call1(py, (pyo3::types::PyBytes::new(py, data),))
+                    let bytes = pyo3::types::PyBytes::new(py, data);
+                    call_one_arg(py, data_received.as_ptr(), bytes.as_ptr())
                 }
             };
             fatal_protocol_error(py, core, tid, res, DATA_RECEIVED_FAILED)
@@ -4063,13 +4529,14 @@ pub(crate) fn dispatch_events(
     py: Python<'_>,
     slf: &Bound<'_, CoreLoop>,
     events: &mut Vec<NetEvent>,
+    scratch: &mut crate::ctxsnap::Scratch,
 ) -> PyResult<()> {
     let slow_ns = slf.get().slow_event_threshold_ns();
     let mut events = events.drain(..);
     while let Some(event) = events.next() {
         let res = match slow_ns {
-            None => dispatch_one_event(py, slf, event),
-            Some(limit) => dispatch_timed(py, slf, event, limit),
+            None => dispatch_one_event(py, slf, event, scratch),
+            Some(limit) => dispatch_timed(py, slf, event, limit, scratch),
         };
         if let Err(e) = res {
             let rest: Vec<NetEvent> = events.collect();
@@ -4209,11 +4676,17 @@ fn describe_event(py: Python<'_>, label: EventLabel) -> String {
 
 #[cold]
 #[inline(never)]
-fn dispatch_timed(py: Python<'_>, slf: &Bound<'_, CoreLoop>, event: NetEvent, limit_ns: u64) -> PyResult<()> {
+fn dispatch_timed(
+    py: Python<'_>,
+    slf: &Bound<'_, CoreLoop>,
+    event: NetEvent,
+    limit_ns: u64,
+    scratch: &mut crate::ctxsnap::Scratch,
+) -> PyResult<()> {
     let core = slf.get();
     let label = core.try_with_net(|net, _| event_label(py, net, &event));
     let started = Instant::now();
-    dispatch_one_event(py, slf, event)?;
+    dispatch_one_event(py, slf, event, scratch)?;
     let elapsed = started.elapsed();
     if elapsed.as_nanos() >= u128::from(limit_ns) {
         if let Some(label) = label {
@@ -4224,7 +4697,12 @@ fn dispatch_timed(py: Python<'_>, slf: &Bound<'_, CoreLoop>, event: NetEvent, li
     Ok(())
 }
 
-fn dispatch_one_event(py: Python<'_>, slf: &Bound<'_, CoreLoop>, event: NetEvent) -> PyResult<()> {
+fn dispatch_one_event(
+    py: Python<'_>,
+    slf: &Bound<'_, CoreLoop>,
+    event: NetEvent,
+    scratch: &mut crate::ctxsnap::Scratch,
+) -> PyResult<()> {
     let core = slf.get();
     {
         match event {
@@ -4438,7 +4916,7 @@ fn dispatch_one_event(py: Python<'_>, slf: &Bound<'_, CoreLoop>, event: NetEvent
                 }
             }
             NetEvent::HttpPump { tid } => {
-                crate::http::pump_requests(py, slf, tid)?;
+                crate::http::pump_requests_with_scratch(py, slf, tid, scratch)?;
             }
             NetEvent::HttpRelease { tid, epoch } => {
                 crate::http::release_request(py, slf, tid, epoch)?;
@@ -4615,9 +5093,12 @@ fn dispatch_dgram_recv(
         let res = match item {
             HeldDgram::Data(payload, addr) => {
                 let addr_obj = any_addr_tuple(py, addr).unwrap_or_else(|| py.None());
-                callback.call1(py, (payload, addr_obj))
+                call_two_args(py, callback.as_ptr(), payload.as_ptr(), addr_obj.as_ptr())
             }
-            HeldDgram::Error(err) => callback.call1(py, (os_err(py, err),)),
+            HeldDgram::Error(err) => {
+                let exc = os_err(py, err);
+                call_one_arg(py, callback.as_ptr(), exc.as_ptr())
+            }
         };
         if let Err(e) = core.guard_protocol_call(py, res) {
             // Unwinding (KeyboardInterrupt, SystemExit): what is still held
@@ -4768,6 +5249,34 @@ impl LostCall {
     fn __repr__(&self) -> &'static str {
         "Transport._call_connection_lost"
     }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        let Ok(slot) = self.lost.try_lock() else { return Ok(()) };
+        if let Some(lost) = slot.as_ref() {
+            match lost {
+                Lost::Stream(l) => {
+                    visit.call(&l.connection_lost)?;
+                    if let LostReason::Exc(exc) = &l.err {
+                        visit.call(exc)?;
+                    }
+                    visit.call(&l.transport)?;
+                    visit.call(&l.protocol)?;
+                    visit.call(&l.close_after.0)?;
+                    visit.call(&l.server)?;
+                }
+                Lost::Datagram { connection_lost, close_after, .. } => {
+                    visit.call(connection_lost)?;
+                    visit.call(&close_after.0)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn __clear__(&self) {
+        let pending = self.lost.try_lock().ok().and_then(|mut g| g.take());
+        drop(pending);
+    }
 }
 
 /// Win32 ERROR_BROKEN_PIPE: ReadFile on a pipe whose write end closed can
@@ -4889,17 +5398,137 @@ fn any_addr_tuple(py: Python<'_>, addr: Option<netsys::Addr>) -> Option<Py<PyAny
     }
 }
 
-fn addr_tuple(py: Python<'_>, addr: Option<std::net::SocketAddr>) -> Option<Py<PyAny>> {
-    addr.map(|a| match a {
-        std::net::SocketAddr::V4(v4) => {
-            (v4.ip().to_string(), v4.port()).into_pyobject(py).unwrap().into_any().unbind()
+/// Format an IPv4 address directly into a 15-byte stack buffer (zero heap
+/// allocation on every UDP packet and accept).
+#[inline]
+fn fmt_ipv4(octets: [u8; 4], buf: &mut [u8; 16]) -> usize {
+    let mut i = 0usize;
+    for (idx, &oct) in octets.iter().enumerate() {
+        if idx > 0 {
+            buf[i] = b'.';
+            i += 1;
         }
-        std::net::SocketAddr::V6(v6) => (v6.ip().to_string(), v6.port(), v6.flowinfo(), v6.scope_id())
-            .into_pyobject(py)
-            .unwrap()
-            .into_any()
-            .unbind(),
+        if oct >= 100 {
+            buf[i] = b'0' + (oct / 100);
+            buf[i + 1] = b'0' + ((oct / 10) % 10);
+            buf[i + 2] = b'0' + (oct % 10);
+            i += 3;
+        } else if oct >= 10 {
+            buf[i] = b'0' + (oct / 10);
+            buf[i + 1] = b'0' + (oct % 10);
+            i += 2;
+        } else {
+            buf[i] = b'0' + oct;
+            i += 1;
+        }
+    }
+    i
+}
+
+#[inline]
+fn ipv4_py_str(py: Python<'_>, ip: std::net::Ipv4Addr) -> *mut ffi::PyObject {
+    let octets = ip.octets();
+    if octets == [127, 0, 0, 1] {
+        return intern!(py, "127.0.0.1").clone().into_ptr();
+    }
+    if octets == [0, 0, 0, 0] {
+        return intern!(py, "0.0.0.0").clone().into_ptr();
+    }
+    let mut buf = [0u8; 16];
+    let n = fmt_ipv4(octets, &mut buf);
+    unsafe { ffi::PyUnicode_FromStringAndSize(buf.as_ptr().cast(), n as ffi::Py_ssize_t) }
+}
+
+#[inline]
+fn ipv6_py_str(py: Python<'_>, ip: std::net::Ipv6Addr) -> *mut ffi::PyObject {
+    if ip.is_loopback() {
+        return intern!(py, "::1").clone().into_ptr();
+    }
+    if ip.is_unspecified() {
+        return intern!(py, "::").clone().into_ptr();
+    }
+    let s = ip.to_string();
+    unsafe { ffi::PyUnicode_FromStringAndSize(s.as_ptr().cast(), s.len() as ffi::Py_ssize_t) }
+}
+
+#[inline]
+fn py_tuple2(py: Python<'_>, a: *mut ffi::PyObject, b: *mut ffi::PyObject) -> Option<Py<PyAny>> {
+    unsafe {
+        if a.is_null() || b.is_null() {
+            ffi::Py_XDECREF(a);
+            ffi::Py_XDECREF(b);
+            ffi::PyErr_Clear();
+            return None;
+        }
+        let tup = ffi::PyTuple_New(2);
+        if tup.is_null() {
+            ffi::Py_DECREF(a);
+            ffi::Py_DECREF(b);
+            ffi::PyErr_Clear();
+            return None;
+        }
+        ffi::PyTuple_SET_ITEM(tup, 0, a);
+        ffi::PyTuple_SET_ITEM(tup, 1, b);
+        Some(Bound::from_owned_ptr(py, tup).unbind())
+    }
+}
+
+fn addr_tuple(py: Python<'_>, addr: Option<std::net::SocketAddr>) -> Option<Py<PyAny>> {
+    addr.and_then(|a| match a {
+        std::net::SocketAddr::V4(v4) => {
+            let host = ipv4_py_str(py, *v4.ip());
+            let port = unsafe { ffi::PyLong_FromUnsignedLong(v4.port() as std::ffi::c_ulong) };
+            py_tuple2(py, host, port)
+        }
+        std::net::SocketAddr::V6(v6) => {
+            let host = ipv6_py_str(py, *v6.ip());
+            let port = unsafe { ffi::PyLong_FromUnsignedLong(v6.port() as std::ffi::c_ulong) };
+            let flow = unsafe { ffi::PyLong_FromUnsignedLong(v6.flowinfo() as std::ffi::c_ulong) };
+            let scope = unsafe { ffi::PyLong_FromUnsignedLong(v6.scope_id() as std::ffi::c_ulong) };
+            unsafe {
+                if host.is_null() || port.is_null() || flow.is_null() || scope.is_null() {
+                    ffi::Py_XDECREF(host);
+                    ffi::Py_XDECREF(port);
+                    ffi::Py_XDECREF(flow);
+                    ffi::Py_XDECREF(scope);
+                    ffi::PyErr_Clear();
+                    return None;
+                }
+                let tup = ffi::PyTuple_New(4);
+                if tup.is_null() {
+                    ffi::Py_DECREF(host);
+                    ffi::Py_DECREF(port);
+                    ffi::Py_DECREF(flow);
+                    ffi::Py_DECREF(scope);
+                    ffi::PyErr_Clear();
+                    return None;
+                }
+                ffi::PyTuple_SET_ITEM(tup, 0, host);
+                ffi::PyTuple_SET_ITEM(tup, 1, port);
+                ffi::PyTuple_SET_ITEM(tup, 2, flow);
+                ffi::PyTuple_SET_ITEM(tup, 3, scope);
+                Some(Bound::from_owned_ptr(py, tup).unbind())
+            }
+        }
     })
+}
+
+/// Pre-trimmed 2-element `(host, port)` form for ASGI `scope["client"]` /
+/// `scope["server"]` (avoids per-request IPv6 4-tuple slicing in `build_scope`).
+fn asgi_addr_tuple(py: Python<'_>, addr: Option<netsys::Addr>) -> Option<Py<PyAny>> {
+    match addr {
+        Some(netsys::Addr::Inet(std::net::SocketAddr::V4(v4))) => {
+            let host = ipv4_py_str(py, *v4.ip());
+            let port = unsafe { ffi::PyLong_FromUnsignedLong(v4.port() as std::ffi::c_ulong) };
+            py_tuple2(py, host, port)
+        }
+        Some(netsys::Addr::Inet(std::net::SocketAddr::V6(v6))) => {
+            let host = ipv6_py_str(py, *v6.ip());
+            let port = unsafe { ffi::PyLong_FromUnsignedLong(v6.port() as std::ffi::c_ulong) };
+            py_tuple2(py, host, port)
+        }
+        other => any_addr_tuple(py, other),
+    }
 }
 
 /// Wire an accepted/connected socket into a live transport. Phase-2.
@@ -5064,8 +5693,8 @@ pub(crate) fn wire_http(
 ) -> PyResult<()> {
     let core = slf.get();
     let _ = netsys::set_nodelay(sock, true); // R-038
-    let peer = any_addr_tuple(py, netsys::peername_any(sock).ok());
-    let name = any_addr_tuple(py, netsys::sockname_any(sock).ok());
+    let peer = asgi_addr_tuple(py, netsys::peername_any(sock).ok());
+    let name = asgi_addr_tuple(py, netsys::sockname_any(sock).ok());
     let (high, low) = core.water_marks();
     // OWNERSHIP: the CALLER owns `sock` until this returns Ok. Closing it
     // here as well as in the caller's error path meant a failed adoption
@@ -5081,11 +5710,11 @@ pub(crate) fn wire_http(
         Some(ctx) => Some(Box::new(crate::http::tls_wrap(py, ctx)?)),
         None => None,
     };
-    let reg = core.with_net(|_net, reactor| reactor.backend_mut().register_socket(sock))?;
-    if let Err(e) = reg {
-        return Err(e.into());
-    }
-    core.with_net(|net, reactor| {
+    let res = core.with_net(|net, reactor| {
+        if let Err(e) = reactor.backend_mut().register_socket(sock) {
+            // Return owned Py refs out of the cell so none drop in-cell (ADR-5).
+            return Err((e, app, pyloop, state, tls_state, peer, name));
+        }
         let tid = net.next_id();
         let mut conn = HttpConn::new(app, pyloop, state, limits, eager, tuning);
         conn.tls = tls_state;
@@ -5125,7 +5754,12 @@ pub(crate) fn wire_http(
             },
         );
         post_recv(py, net, reactor.backend_mut(), tid);
+        Ok(())
     })?;
+    if let Err((e, app, pyloop, state, tls_state, peer, name)) = res {
+        drop((app, pyloop, state, tls_state, peer, name));
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -5217,6 +5851,23 @@ impl HandedOver {
 
     fn __repr__(&self) -> String {
         format!("<cadeloop {}() handed to the loop thread>", self.name)
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.core)?;
+        if let Ok(slot) = self.command.try_lock() {
+            match slot.as_ref() {
+                Some(Command::Write(data)) => visit.call(data)?,
+                Some(Command::ForceClose(exc)) => visit.call(exc)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn __clear__(&self) {
+        let cmd = self.command.try_lock().ok().and_then(|mut g| g.take());
+        drop(cmd);
     }
 }
 
@@ -5601,20 +6252,16 @@ fn build_transport_socket(py: Python<'_>, raw: RawSocket) -> PyResult<Py<PyAny>>
     Ok(socket_mod.getattr(intern!(py, "socket"))?.call((), Some(&kwargs))?.unbind())
 }
 
-#[pymethods]
 impl Transport {
-    /// Its loop: the edge back that makes loop -> transport -> loop a
-    /// cycle the collector can see (`net::visit_owned_refs`).
-    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
-        visit.call(&self.core)
-    }
-
-    // ---- write path ---------------------------------------------------
-
-    fn write(&self, py: Python<'_>, data: Bound<'_, PyAny>) -> PyResult<()> {
+    /// Rust-to-Rust write entry point shared by `Transport::write` and
+    /// `tls::SslProtocol::process_outgoing` (avoids Python bound-method
+    /// lookup and 1-tuple allocation when writing ciphertext to a native
+    /// transport).
+    pub(crate) fn write_bound(&self, py: Python<'_>, data: Bound<'_, PyAny>) -> PyResult<()> {
         let core = self.core_ref(py);
         let bytes = data.cast::<PyBytes>().ok();
-        if bytes.is_none() {
+        let is_bytearray = bytes.is_none() && unsafe { ffi::PyByteArray_CheckExact(data.as_ptr()) != 0 };
+        if bytes.is_none() && !is_bytearray {
             check_write_type(&data)?;
         }
         // asyncio's order: the type, then these, then the empty-write and
@@ -5648,20 +6295,30 @@ impl Transport {
         // the cell instead, onto the tail buffer where they can be
         // (`coalesce_tail`).
         let queued: Queued<'_> = if let Some(b) = bytes.as_ref() {
-            let len = b.as_bytes().len();
+            let slice = b.as_bytes();
+            let len = slice.len();
             if len == 0 {
                 return Ok(());
             }
             if len <= COALESCE_MAX {
-                Queued::Small(b.as_bytes())
+                Queued::Small(slice)
             } else {
                 Queued::Buf(WriteBuf::Bytes {
-                    ptr: b.as_bytes().as_ptr(),
+                    ptr: slice.as_ptr(),
                     len,
                     off: 0,
                     _keep: b.as_any().clone().unbind(),
                 })
             }
+        } else if is_bytearray {
+            // SAFETY: exact `bytearray` and GIL held with no Python code running
+            // before `with_net` copies the slice out.
+            let len = unsafe { ffi::PyByteArray_GET_SIZE(data.as_ptr()) as usize };
+            if len == 0 {
+                return Ok(());
+            }
+            let ptr = unsafe { ffi::PyByteArray_AS_STRING(data.as_ptr()).cast::<u8>() };
+            Queued::Small(unsafe { std::slice::from_raw_parts(ptr, len) })
         } else {
             let mut view: ffi::Py_buffer = unsafe { std::mem::zeroed() };
             let rc = unsafe { ffi::PyObject_GetBuffer(data.as_ptr(), &mut view, ffi::PyBUF_SIMPLE) };
@@ -5689,8 +6346,8 @@ impl Transport {
                 // Write after connection_lost: silently dropped (a retained
                 // `bytes` via the graveyard, never in-cell).
                 if let Queued::Buf(buf) = queued {
-                    net.graveyard_bufs.push(buf);
-                    dirty = true;
+                    net.retire_write_buf(buf);
+                    dirty |= !net.graveyard_bufs.is_empty();
                 }
                 return;
             };
@@ -5702,10 +6359,24 @@ impl Transport {
             // app closed. Dropping it ended TLS sessions under
             // backpressure with a bare FIN.
             match queued {
-                Queued::Small(data) => {
-                    entry.queued_bytes += data.len();
-                    if !coalesce_tail(entry, data) {
-                        entry.wq.push_back(WriteBuf::Owned { data: data.to_vec(), off: 0 });
+                Queued::Small(slice) => {
+                    entry.queued_bytes += slice.len();
+                    if !coalesce_tail(entry, slice) {
+                        let mut buf = if slice.len() <= WRITE_BUF_POOL_MAX_CAP {
+                            if let Some(mut v) = net.write_buf_pool.pop() {
+                                v.clear();
+                                if v.capacity() < slice.len() {
+                                    v.reserve(slice.len());
+                                }
+                                v
+                            } else {
+                                Vec::with_capacity(slice.len())
+                            }
+                        } else {
+                            Vec::with_capacity(slice.len())
+                        };
+                        buf.extend_from_slice(slice);
+                        entry.wq.push_back(WriteBuf::Owned { data: buf, off: 0 });
                     }
                 }
                 Queued::Buf(buf) => {
@@ -5713,6 +6384,14 @@ impl Transport {
                     let merged = matches!(&buf, WriteBuf::Owned { data, .. } if coalesce_tail(entry, data));
                     if !merged {
                         entry.wq.push_back(buf);
+                    } else if let WriteBuf::Owned { mut data, .. } = buf {
+                        if data.capacity() > 0
+                            && data.capacity() <= WRITE_BUF_POOL_MAX_CAP
+                            && net.write_buf_pool.len() < WRITE_BUF_POOL_MAX
+                        {
+                            data.clear();
+                            net.write_buf_pool.push(data);
+                        }
                     }
                 }
             }
@@ -5722,20 +6401,20 @@ impl Transport {
             self.queued.store(entry.queued_bytes, Ordering::Relaxed);
             let no_send = entry.send_op.is_none();
             let big = entry.queued_bytes >= CORK_FLUSH_BYTES;
-            let scheduled = entry.flush_scheduled;
+            let over_high = !entry.proto_paused && entry.queued_bytes > entry.high_water;
             if no_send {
                 if big {
                     flush_pending(py, net, reactor.backend_mut(), tid); // R-035 early flush
                     settle_own_send(py, net, reactor.backend_mut(), tid);
-                } else if !scheduled {
+                } else if !entry.flush_scheduled {
                     // R-035 corking: coalesce writes within the tick.
-                    if let Some(e) = net.transports.get_mut(&tid) {
-                        e.flush_scheduled = true;
-                    }
+                    entry.flush_scheduled = true;
                     net.flush_list.push(tid);
                 }
             }
-            pause = maybe_pause(py, net, reactor.backend_mut(), tid);
+            if over_high {
+                pause = maybe_pause(py, net, reactor.backend_mut(), tid);
+            }
             dirty |= !net.graveyard_bufs.is_empty() || !net.graveyard_entries.is_empty();
         })?;
         if dirty {
@@ -5747,6 +6426,177 @@ impl Transport {
             report_flow_control_error(py, core, tid, pause_writing.call0(py), PAUSE_WRITING_FAILED)?;
         }
         Ok(())
+    }
+
+    /// Batch-enqueue already-validated items in a single StateCell entry for
+    /// `writelines()` on the loop thread.
+    fn write_batch(&self, py: Python<'_>, items: Vec<Bound<'_, PyAny>>) -> PyResult<()> {
+        let core = self.core_ref(py);
+        if core.belongs_on_loop_thread() {
+            for item in items {
+                self.write_bound(py, item)?;
+            }
+            return Ok(());
+        }
+        let mut queued_items: Vec<Queued<'_>> = Vec::with_capacity(items.len());
+        for item in &items {
+            if let Ok(b) = item.cast::<PyBytes>() {
+                let slice = b.as_bytes();
+                let len = slice.len();
+                if len == 0 {
+                    continue;
+                }
+                if len <= COALESCE_MAX {
+                    queued_items.push(Queued::Small(slice));
+                } else {
+                    queued_items.push(Queued::Buf(WriteBuf::Bytes {
+                        ptr: slice.as_ptr(),
+                        len,
+                        off: 0,
+                        _keep: b.as_any().clone().unbind(),
+                    }));
+                }
+            } else if unsafe { ffi::PyByteArray_CheckExact(item.as_ptr()) != 0 } {
+                let len = unsafe { ffi::PyByteArray_GET_SIZE(item.as_ptr()) as usize };
+                if len == 0 {
+                    continue;
+                }
+                let ptr = unsafe { ffi::PyByteArray_AS_STRING(item.as_ptr()).cast::<u8>() };
+                queued_items.push(Queued::Small(unsafe { std::slice::from_raw_parts(ptr, len) }));
+            } else {
+                let mut view: ffi::Py_buffer = unsafe { std::mem::zeroed() };
+                let rc = unsafe { ffi::PyObject_GetBuffer(item.as_ptr(), &mut view, ffi::PyBUF_SIMPLE) };
+                if rc != 0 {
+                    return Err(PyErr::fetch(py));
+                }
+                let len = view.len as usize;
+                if len == 0 {
+                    unsafe { ffi::PyBuffer_Release(&mut view) };
+                    continue;
+                }
+                let mut owned = vec![0u8; len];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(view.buf.cast::<u8>(), owned.as_mut_ptr(), len);
+                    ffi::PyBuffer_Release(&mut view);
+                }
+                queued_items.push(Queued::Buf(WriteBuf::Owned { data: owned, off: 0 }));
+            }
+        }
+        if queued_items.is_empty() {
+            return Ok(());
+        }
+        let tid = self.tid;
+        let mut pause: Option<Py<PyAny>> = None;
+        let mut dirty = false;
+        core.with_net(|net, reactor| {
+            let alive = net.transports.get(&tid).is_some_and(|e| !e.conn_lost);
+            if !alive {
+                for q in queued_items {
+                    if let Queued::Buf(buf) = q {
+                        net.retire_write_buf(buf);
+                    }
+                }
+                dirty |= !net.graveyard_bufs.is_empty();
+                return;
+            }
+            for q in queued_items {
+                let Some(entry) = net.transports.get_mut(&tid).filter(|e| !e.conn_lost) else {
+                    if let Queued::Buf(buf) = q {
+                        net.retire_write_buf(buf);
+                    }
+                    continue;
+                };
+                match q {
+                    Queued::Small(slice) => {
+                        entry.queued_bytes += slice.len();
+                        if !coalesce_tail(entry, slice) {
+                            let mut buf = if slice.len() <= WRITE_BUF_POOL_MAX_CAP {
+                                if let Some(mut v) = net.write_buf_pool.pop() {
+                                    v.clear();
+                                    if v.capacity() < slice.len() {
+                                        v.reserve(slice.len());
+                                    }
+                                    v
+                                } else {
+                                    Vec::with_capacity(slice.len())
+                                }
+                            } else {
+                                Vec::with_capacity(slice.len())
+                            };
+                            buf.extend_from_slice(slice);
+                            entry.wq.push_back(WriteBuf::Owned { data: buf, off: 0 });
+                        }
+                    }
+                    Queued::Buf(buf) => {
+                        entry.queued_bytes += buf.remaining();
+                        let merged =
+                            matches!(&buf, WriteBuf::Owned { data, .. } if coalesce_tail(entry, data));
+                        if !merged {
+                            entry.wq.push_back(buf);
+                        } else if let WriteBuf::Owned { mut data, .. } = buf {
+                            if data.capacity() > 0
+                                && data.capacity() <= WRITE_BUF_POOL_MAX_CAP
+                                && net.write_buf_pool.len() < WRITE_BUF_POOL_MAX
+                            {
+                                data.clear();
+                                net.write_buf_pool.push(data);
+                            }
+                        }
+                    }
+                }
+                self.queued.store(entry.queued_bytes, Ordering::Relaxed);
+                if entry.send_op.is_none() && entry.queued_bytes >= CORK_FLUSH_BYTES {
+                    flush_pending(py, net, reactor.backend_mut(), tid);
+                    settle_own_send(py, net, reactor.backend_mut(), tid);
+                }
+            }
+            if let Some(entry) = net.transports.get_mut(&tid).filter(|e| !e.conn_lost) {
+                if entry.send_op.is_none() && !entry.wq.is_empty() && !entry.flush_scheduled {
+                    entry.flush_scheduled = true;
+                    net.flush_list.push(tid);
+                }
+                if !entry.proto_paused && entry.queued_bytes > entry.high_water {
+                    pause = maybe_pause(py, net, reactor.backend_mut(), tid);
+                }
+            }
+            dirty |= !net.graveyard_bufs.is_empty() || !net.graveyard_entries.is_empty();
+        })?;
+        if dirty {
+            core.drain_graveyards(py)?;
+            schedule_pending_lost(py, core)?;
+        }
+        if let Some(pause_writing) = pause {
+            report_flow_control_error(py, core, tid, pause_writing.call0(py), PAUSE_WRITING_FAILED)?;
+        }
+        Ok(())
+    }
+}
+
+#[pymethods]
+impl Transport {
+    /// Its loop: the edge back that makes loop -> transport -> loop a
+    /// cycle the collector can see (`net::visit_owned_refs`).
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.core)?;
+        // SAFETY: CPython only invokes tp_traverse while attached to the interpreter.
+        if let Some(trsock) = self.trsock.get(unsafe { Python::assume_attached() }) {
+            visit.call(trsock)?;
+        }
+        if let Ok(slot) = self.losing.try_lock() {
+            visit.call(&*slot)?;
+        }
+        Ok(())
+    }
+
+    fn __clear__(&self) {
+        let losing = self.losing.try_lock().ok().and_then(|mut g| g.take());
+        drop(losing);
+    }
+
+    // ---- write path ---------------------------------------------------
+
+    fn write(&self, py: Python<'_>, data: Bound<'_, PyAny>) -> PyResult<()> {
+        self.write_bound(py, data)
     }
 
     /// asyncio's `writelines()` from 3.12, where it stopped being
@@ -5780,7 +6630,8 @@ impl Transport {
         let mut items = Vec::new();
         for item in list_of_data.try_iter()? {
             let item = item?;
-            if item.is_instance_of::<PyBytes>() {
+            if item.is_instance_of::<PyBytes>() || unsafe { ffi::PyByteArray_CheckExact(item.as_ptr()) != 0 }
+            {
                 items.push(item);
             } else {
                 // memoryview(item): asyncio's own conversion, and its
@@ -5790,10 +6641,7 @@ impl Transport {
                 });
             }
         }
-        for item in items {
-            self.write(py, item)?;
-        }
-        Ok(())
+        self.write_batch(py, items)
     }
 
     #[cfg(not(Py_3_12))]
@@ -5809,12 +6657,15 @@ impl Transport {
         if items.is_empty() {
             // asyncio's writelines is write(b"".join(...)): its checks
             // still apply when there is nothing to write.
-            return self.write(py, PyBytes::new(py, b"").into_any());
+            return self.write_bound(py, PyBytes::new(py, b"").into_any());
         }
-        for item in items {
-            self.write(py, item)?;
+        if self.eof.load(Ordering::Relaxed) {
+            return Err(PyRuntimeError::new_err("Cannot call write() after write_eof()"));
         }
-        Ok(())
+        if self.sendfile.load(Ordering::Relaxed) {
+            return Err(PyRuntimeError::new_err("unable to write; sendfile is in progress"));
+        }
+        self.write_batch(py, items)
     }
 
     /// loop.sendfile()'s claim on the socket (see `Transport::sendfile`).

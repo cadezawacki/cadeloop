@@ -302,6 +302,10 @@ impl FdTable {
     }
 }
 
+/// Reserved OpId index for inline-completed ops that never needed a slab slot.
+/// Never collides with real slab indices (0..capacity) and leaves +1 safe.
+const INLINE_OP_INDEX: u32 = u32::MAX - 1;
+
 pub struct EpollBackend {
     epfd: RawFd,
     wake: Arc<WakeShared>,
@@ -310,6 +314,7 @@ pub struct EpollBackend {
     /// Ops completed inline or cancelled, delivered on the next poll.
     inline_completions: Vec<Completion>,
     events: Vec<libc::epoll_event>,
+    next_inline_gen: u32,
     pub syscalls_saved_inline: u64,
     /// Probes after a full read that found nothing (`FdEntry::probe_misses`).
     pub recv_probe_misses: u64,
@@ -320,6 +325,13 @@ pub struct EpollBackend {
 unsafe impl Send for EpollBackend {}
 
 impl EpollBackend {
+    #[inline]
+    fn next_inline_id(&mut self) -> OpId {
+        let generation = self.next_inline_gen;
+        self.next_inline_gen = self.next_inline_gen.wrapping_add(1);
+        OpId { index: INLINE_OP_INDEX, generation }
+    }
+
     pub fn new() -> io::Result<Self> {
         // Own each successful descriptor before the next fallible syscall.
         let epfd = unsafe { OwnedFd::from_raw_fd(cvt(libc::epoll_create1(libc::EPOLL_CLOEXEC))?) };
@@ -334,6 +346,7 @@ impl EpollBackend {
             fds: FdTable::default(),
             inline_completions: Vec::with_capacity(32),
             events: vec![unsafe { zeroed() }; 1024],
+            next_inline_gen: 0,
             syscalls_saved_inline: 0,
             recv_probe_misses: 0,
         })
@@ -763,21 +776,24 @@ impl IoBackend for EpollBackend {
 
     fn post_recv(&mut self, socket: RawSocket, buf: *mut u8, len: u32) -> io::Result<OpId> {
         let fd = socket as RawFd;
-        let id = self.slab.post(OpKind::Recv);
-        {
-            let s = self.slab.get_mut(id).unwrap();
-            s.data = EpollOp { fd, pending: Pending::Recv { buf, len }, accepted: -1 };
-        }
         // Drained socket (last recv came up short): the speculative inline
         // recv would EAGAIN — park directly. Level-triggered epoll covers
         // the race where data arrived in between: the next poll reports it
         // immediately (ADR-20). The same goes for a socket whose reads
         // fill the buffer exactly and leave nothing behind (`probe_misses`).
-        if self.fds.get_mut(fd).is_some_and(FdEntry::skip_probe) {
-            return self.park(id, fd, false);
-        }
-        match self.attempt(id) {
-            Some((bytes, err)) => {
+        if !self.fds.get_mut(fd).is_some_and(FdEntry::skip_probe) {
+            let res = loop {
+                let rc = unsafe { libc::recv(fd, buf.cast(), len as usize, 0) };
+                if rc >= 0 {
+                    break Some((rc as u32, 0u32));
+                }
+                match errno() {
+                    libc::EINTR => continue,
+                    libc::EAGAIN => break None,
+                    e => break Some((0, e as u32)),
+                }
+            };
+            if let Some((bytes, err)) = res {
                 self.syscalls_saved_inline += 1;
                 if err == 0 {
                     let entry = self.fds.entry(fd);
@@ -785,57 +801,111 @@ impl IoBackend for EpollBackend {
                     entry.filled = bytes >= len;
                     entry.probe_misses = 0;
                 }
-                self.slab.complete(id);
-                self.slab.release(id);
+                let id = self.next_inline_id();
                 self.inline_completions.push(Completion::Io { op: id, bytes, os_error: err });
-                Ok(id)
+                return Ok(id);
             }
-            None => {
-                if let Some(entry) = self.fds.get_mut(fd) {
-                    if entry.filled {
-                        entry.probe_misses = entry.probe_misses.saturating_add(1);
-                        self.recv_probe_misses += 1;
-                    }
+            if let Some(entry) = self.fds.get_mut(fd) {
+                if entry.filled {
+                    entry.probe_misses = entry.probe_misses.saturating_add(1);
+                    self.recv_probe_misses += 1;
                 }
-                self.park(id, fd, false)
             }
         }
+        let (id, s) = self.slab.post_with(OpKind::Recv);
+        s.data = EpollOp { fd, pending: Pending::Recv { buf, len }, accepted: -1 };
+        self.park(id, fd, false)
     }
 
     fn post_send(&mut self, socket: RawSocket, bufs: &[IoSlice]) -> io::Result<OpId> {
         debug_assert!(!bufs.is_empty() && bufs.len() <= MAX_GATHER);
         let fd = socket as RawFd;
-        let id = self.slab.post(OpKind::Send);
-        {
-            let s = self.slab.get_mut(id).unwrap();
-            let mut arr: [IoSlice; MAX_GATHER] = [IoSlice { ptr: std::ptr::null(), len: 0 }; MAX_GATHER];
-            let n = bufs.len().min(MAX_GATHER);
-            arr[..n].copy_from_slice(&bufs[..n]);
-            s.data = EpollOp { fd, pending: Pending::Send { bufs: arr, n: n as u8, done: 0 }, accepted: -1 };
-        }
-        match self.attempt(id) {
-            Some((bytes, err)) => {
-                self.syscalls_saved_inline += 1;
-                self.slab.complete(id);
-                self.slab.release(id);
-                self.inline_completions.push(Completion::Io { op: id, bytes, os_error: err });
-                Ok(id)
+        let n = bufs.len().min(MAX_GATHER);
+        // Try the send inline before allocating a slab slot or zeroing a
+        // 256-byte gather array. One slice (99%+ of sends) goes straight to
+        // send(MSG_NOSIGNAL); multi-slice gathers use an uninitialized stack
+        // iovec array and sendmsg(MSG_NOSIGNAL).
+        let res = if n == 1 {
+            let b = bufs[0];
+            if b.len == 0 {
+                Some((0u32, 0u32))
+            } else {
+                loop {
+                    let rc = unsafe { libc::send(fd, b.ptr.cast(), b.len as usize, libc::MSG_NOSIGNAL) };
+                    if rc >= 0 {
+                        break if rc > 0 { Some((rc as u32, 0)) } else { None };
+                    }
+                    match errno() {
+                        libc::EINTR => continue,
+                        libc::EAGAIN => break None,
+                        e => break Some((0, e as u32)),
+                    }
+                }
             }
-            None => self.park(id, fd, true),
+        } else {
+            let mut iov: [std::mem::MaybeUninit<libc::iovec>; MAX_GATHER] =
+                unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+            let mut cnt = 0usize;
+            for b in &bufs[..n] {
+                if b.len == 0 {
+                    continue;
+                }
+                iov[cnt].write(libc::iovec { iov_base: b.ptr as *mut libc::c_void, iov_len: b.len as usize });
+                cnt += 1;
+            }
+            if cnt == 0 {
+                Some((0u32, 0u32))
+            } else if cnt == 1 {
+                let first = unsafe { iov[0].assume_init_ref() };
+                loop {
+                    let rc = unsafe { libc::send(fd, first.iov_base, first.iov_len, libc::MSG_NOSIGNAL) };
+                    if rc >= 0 {
+                        break if rc > 0 { Some((rc as u32, 0)) } else { None };
+                    }
+                    match errno() {
+                        libc::EINTR => continue,
+                        libc::EAGAIN => break None,
+                        e => break Some((0, e as u32)),
+                    }
+                }
+            } else {
+                let mut msg: libc::msghdr = unsafe { zeroed() };
+                msg.msg_iov = iov.as_mut_ptr().cast();
+                msg.msg_iovlen = cnt as _;
+                loop {
+                    let rc = unsafe { libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL) };
+                    if rc >= 0 {
+                        break if rc > 0 { Some((rc as u32, 0)) } else { None };
+                    }
+                    match errno() {
+                        libc::EINTR => continue,
+                        libc::EAGAIN => break None,
+                        e => break Some((0, e as u32)),
+                    }
+                }
+            }
+        };
+        if let Some((bytes, err)) = res {
+            self.syscalls_saved_inline += 1;
+            let id = self.next_inline_id();
+            self.inline_completions.push(Completion::Io { op: id, bytes, os_error: err });
+            return Ok(id);
         }
+        let (id, s) = self.slab.post_with(OpKind::Send);
+        let mut arr: [IoSlice; MAX_GATHER] = [IoSlice { ptr: std::ptr::null(), len: 0 }; MAX_GATHER];
+        arr[..n].copy_from_slice(&bufs[..n]);
+        s.data = EpollOp { fd, pending: Pending::Send { bufs: arr, n: n as u8, done: 0 }, accepted: -1 };
+        self.park(id, fd, true)
     }
 
     fn post_recv_from(&mut self, socket: RawSocket, buf: *mut u8, len: u32) -> io::Result<OpId> {
         let fd = socket as RawFd;
-        let id = self.slab.post(OpKind::RecvFrom);
-        {
-            let s = self.slab.get_mut(id).unwrap();
-            s.data = EpollOp {
-                fd,
-                pending: Pending::RecvFrom { buf, len, from: [0; 128], from_len: 0 },
-                accepted: -1,
-            };
-        }
+        let (id, s) = self.slab.post_with(OpKind::RecvFrom);
+        s.data = EpollOp {
+            fd,
+            pending: Pending::RecvFrom { buf, len, from: [0; 128], from_len: 0 },
+            accepted: -1,
+        };
         // The adaptive probe of `post_recv` (ADR-35), with every datagram
         // received taken for a full read. The endpoint re-posts its receive
         // as soon as a datagram is in, and the inline recvfrom that always
@@ -902,31 +972,44 @@ impl IoBackend for EpollBackend {
         addr: Option<&std::net::SocketAddr>,
     ) -> io::Result<OpId> {
         let fd = socket as RawFd;
-        let id = self.slab.post(OpKind::SendTo);
-        {
-            let mut to = [0u8; 128];
-            let mut to_len = 0u32;
-            if let Some(a) = addr {
-                let sa = netsys::build_sockaddr(*a);
-                to[..sa.len].copy_from_slice(&sa.buf[..sa.len]);
-                to_len = sa.len as u32;
-            }
-            let s = self.slab.get_mut(id).unwrap();
-            s.data = EpollOp {
-                fd,
-                pending: Pending::SendTo { data: data.to_vec().into_boxed_slice(), to, to_len },
-                accepted: -1,
+        let sa = addr.map(|a| netsys::build_sockaddr(*a));
+        let (to_ptr, to_len) = match &sa {
+            Some(sa) => (sa.buf.as_ptr().cast::<libc::sockaddr>(), sa.len as libc::socklen_t),
+            None => (std::ptr::null(), 0),
+        };
+        // Try sendto directly on the caller's slice before allocating a boxed
+        // copy or touching the slab: almost all UDP sends complete inline.
+        let res = loop {
+            let rc = unsafe {
+                libc::sendto(fd, data.as_ptr().cast(), data.len(), libc::MSG_NOSIGNAL, to_ptr, to_len)
             };
-        }
-        match self.attempt(id) {
-            Some((bytes, err)) => {
-                self.slab.complete(id);
-                self.release_with_payload(id);
-                self.inline_completions.push(Completion::Io { op: id, bytes, os_error: err });
-                Ok(id)
+            if rc >= 0 {
+                break Some((rc as u32, 0u32));
             }
-            None => self.park(id, fd, true),
+            match errno() {
+                libc::EINTR => continue,
+                libc::EAGAIN => break None,
+                e => break Some((0, e as u32)),
+            }
+        };
+        if let Some((bytes, err)) = res {
+            let id = self.next_inline_id();
+            self.inline_completions.push(Completion::Io { op: id, bytes, os_error: err });
+            return Ok(id);
         }
+        let mut to = [0u8; 128];
+        let mut to_len_u32 = 0u32;
+        if let Some(sa) = sa {
+            to[..sa.len].copy_from_slice(&sa.buf[..sa.len]);
+            to_len_u32 = sa.len as u32;
+        }
+        let (id, s) = self.slab.post_with(OpKind::SendTo);
+        s.data = EpollOp {
+            fd,
+            pending: Pending::SendTo { data: data.to_vec().into_boxed_slice(), to, to_len: to_len_u32 },
+            accepted: -1,
+        };
+        self.park(id, fd, true)
     }
 
     fn post_connect(&mut self, socket: RawSocket, addr: &[u8]) -> io::Result<OpId> {

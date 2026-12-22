@@ -298,7 +298,7 @@ pub fn is_synchronous_mode(mode: u32) -> bool {
 /// sentinel (`sentinel_wanted`) is the proof in that case.
 #[derive(Debug, Default)]
 pub struct Quarantine<T> {
-    held: Vec<T>,
+    held: std::collections::VecDeque<T>,
     /// The drain sentinel on the port, if one is: its generation (carried
     /// in the packet) and how many of the oldest held ids it covers.
     sentinel: Option<(u32, usize)>,
@@ -307,29 +307,46 @@ pub struct Quarantine<T> {
 
 impl<T: Copy> Quarantine<T> {
     pub fn new() -> Self {
-        Quarantine { held: Vec::new(), sentinel: None, next_sentinel: 0 }
+        Quarantine { held: std::collections::VecDeque::new(), sentinel: None, next_sentinel: 0 }
     }
 
+    #[inline]
     pub fn hold(&mut self, id: T) {
-        self.held.push(id);
+        self.held.push_back(id);
     }
 
+    #[inline]
     pub fn len(&self) -> usize {
         self.held.len()
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.held.is_empty()
     }
 
     /// Take before a dequeue; pass to `drained` after it.
+    #[inline]
     pub fn mark(&self) -> usize {
         self.held.len()
     }
 
+    /// Reclaim excess buffer capacity after a large transient burst.
+    #[inline]
+    pub fn trim_excess(&mut self) {
+        if let Some(keep) = crate::timer::excess_capacity_target(self.held.len(), self.held.capacity()) {
+            self.held.shrink_to(keep);
+        }
+    }
+
     /// The ids now safe to recycle, given a dequeue that started with
     /// `mark` ids held and returned `dequeued` of a possible `batch`.
-    pub fn drained(&mut self, mark: usize, dequeued: usize, batch: usize) -> std::vec::Drain<'_, T> {
+    pub fn drained(
+        &mut self,
+        mark: usize,
+        dequeued: usize,
+        batch: usize,
+    ) -> std::collections::vec_deque::Drain<'_, T> {
         let n = if dequeued < batch { mark.min(self.held.len()) } else { 0 };
         if let Some((_, covered)) = &mut self.sentinel {
             // Released from the front: the sentinel covers that many fewer.
@@ -358,7 +375,7 @@ impl<T: Copy> Quarantine<T> {
     /// A drain sentinel came back off the port: the ids it covers are now
     /// safe to recycle. One from before `drain_all` is stale, and covers
     /// nothing.
-    pub fn sentinel_arrived(&mut self, generation: u32) -> std::vec::Drain<'_, T> {
+    pub fn sentinel_arrived(&mut self, generation: u32) -> std::collections::vec_deque::Drain<'_, T> {
         let n = match self.sentinel {
             Some((g, covered)) if g == generation => {
                 self.sentinel = None;
@@ -370,7 +387,7 @@ impl<T: Copy> Quarantine<T> {
     }
 
     /// Everything, unconditionally (teardown, once nothing can arrive).
-    pub fn drain_all(&mut self) -> std::vec::Drain<'_, T> {
+    pub fn drain_all(&mut self) -> std::collections::vec_deque::Drain<'_, T> {
         self.sentinel = None;
         self.held.drain(..)
     }
@@ -712,5 +729,31 @@ mod tests {
         assert!(is_synchronous_mode(FILE_SYNCHRONOUS_IO_NONALERT));
         assert!(is_synchronous_mode(FILE_SYNCHRONOUS_IO_ALERT | 0x2));
         assert!(!is_synchronous_mode(0x2 /* FILE_WRITE_THROUGH */));
+    }
+
+    #[test]
+    fn quarantine_trim_excess_reclaims_burst_capacity() {
+        let mut q: Quarantine<u32> = Quarantine::new();
+        for i in 0..8192u32 {
+            q.hold(i);
+        }
+        let peak_cap = q.held.capacity();
+        assert!(peak_cap >= 8192);
+        let mark = q.mark();
+        let drained: Vec<u32> = q.drained(mark, 1, 256).collect();
+        assert_eq!(drained.len(), 8192);
+        assert_eq!(drained[0], 0);
+        assert_eq!(drained[8191], 8191);
+        assert!(q.is_empty());
+        q.trim_excess();
+        assert!(
+            q.held.capacity() < peak_cap,
+            "burst capacity must be trimmed: peak={peak_cap}, now={}",
+            q.held.capacity()
+        );
+        // Still works accurately after trim.
+        q.hold(99);
+        let mark2 = q.mark();
+        assert_eq!(q.drained(mark2, 0, 256).collect::<Vec<_>>(), vec![99]);
     }
 }

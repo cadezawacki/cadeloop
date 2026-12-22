@@ -316,6 +316,8 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
             self._fast_call_soon_threadsafe,
             self._fast_call_later,
             self._fast_call_at,
+            self._fast_create_future,
+            self._fast_create_task,
         ) = fast
         natives = {
             "call_soon": fast[0],
@@ -707,9 +709,9 @@ class Loop(TcpSurface, asyncio.AbstractEventLoop):
         """
         cls = type(self)
         if cls.create_future is Loop.create_future:
-            self.create_future = self._core.create_future
+            self.create_future = self._fast_create_future
         if self._task_factory is None and cls.create_task is Loop.create_task:
-            self.create_task = self._core.create_task
+            self.create_task = self._fast_create_task
         else:
             self.__dict__.pop("create_task", None)
 

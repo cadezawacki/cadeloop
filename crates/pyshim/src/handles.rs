@@ -689,6 +689,10 @@ impl TimerHandle {
 /// Outcome of running one handle.
 pub enum DispatchOutcome {
     Done,
+    /// Callback succeeded and the uniquely-owned one-shot handle's references
+    /// have already been released via direct `Py_DECREF`, so the caller can
+    /// skip `release_after_dispatch` and just decref the handle token.
+    DoneReleased,
     /// Callback raised: (the handle, the exception). Non-fatal — report via
     /// the loop's exception handler.
     Failed(PyErr),
@@ -704,30 +708,115 @@ fn fatal_or_failed(py: Python<'_>, err: PyErr) -> PyResult<DispatchOutcome> {
     Ok(DispatchOutcome::Failed(err))
 }
 
-/// Invoke `handle.callback(*handle.args)` inside `handle.context`.
-///
-/// Fast path adopted after profiling rloop/rsloop (R-054): enter/exit the
-/// context directly via the C-API (no `context.run` attribute lookup or
-/// method object) and vectorcall the callback with the inline arguments
-/// laid out on the stack (`PY_VECTORCALL_ARGUMENTS_OFFSET`, so a bound
-/// method callee can prepend `self` in place) -- zero copies, zero
-/// intermediate objects for any arity.
-///
-/// The callback, arguments and context are held by strong references for
-/// the duration of the call: the callback may cancel its own handle (or
-/// remove its own watch), which releases the handle's references while
-/// they are still in use.
-///
-/// Fatal exceptions (KeyboardInterrupt / SystemExit) propagate as `Err` to
-/// unwind `run_forever`, matching asyncio's `Handle._run` contract.
-#[inline(always)]
-pub fn run_handle(py: Python<'_>, handle: &Handle, scratch: &mut Scratch) -> PyResult<DispatchOutcome> {
-    if handle.is_cancelled() {
-        return Ok(DispatchOutcome::Done);
+/// Restore moved-out pointers back onto `handle.refs` on the rare error path so
+/// `report_failure` / `repr(handle)` / `get_context()` see the exact state.
+#[cold]
+#[inline(never)]
+unsafe fn restore_moved_refs(
+    py: Python<'_>,
+    handle: &Handle,
+    cb: *mut ffi::PyObject,
+    ctx_orig: *mut ffi::PyObject,
+    a0: *mut ffi::PyObject,
+    a1: *mut ffi::PyObject,
+) {
+    unsafe {
+        let wrap = |p: *mut ffi::PyObject| {
+            if p.is_null() {
+                None
+            } else {
+                Some(Bound::from_owned_ptr(py, p).unbind())
+            }
+        };
+        let old = handle.refs.with(py, |r| {
+            let prev = (r.callback.take(), r.context.take(), r.a0.take(), r.a1.take());
+            r.callback = wrap(cb);
+            r.context = wrap(ctx_orig);
+            r.a0 = wrap(a0);
+            r.a1 = wrap(a1);
+            prev
+        });
+        drop(old);
     }
-    // Raw, owned pointers: [callback, context, arg0, arg1, many].
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn call_many_tuple(cb: *mut ffi::PyObject, many: *mut ffi::PyObject) -> *mut ffi::PyObject {
+    unsafe {
+        let n = ffi::PyTuple_GET_SIZE(many);
+        let items =
+            std::ptr::addr_of!((*many.cast::<ffi::PyTupleObject>()).ob_item).cast::<*mut ffi::PyObject>();
+        ffi::PyObject_Vectorcall(cb, items, n as usize, std::ptr::null_mut())
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn acquire_scratch_cold(
+    py: Python<'_>,
+    handle: &Handle,
+    scratch: &mut Scratch,
+    cb: *mut ffi::PyObject,
+    ctx_orig: *mut ffi::PyObject,
+    a0: *mut ffi::PyObject,
+    a1: *mut ffi::PyObject,
+) -> Result<*mut ffi::PyObject, PyResult<DispatchOutcome>> {
+    unsafe {
+        match scratch.acquire(py, ctx_orig) {
+            Ok(c) => Ok(c),
+            Err(e) => {
+                restore_moved_refs(py, handle, cb, ctx_orig, a0, a1);
+                Err(fatal_or_failed(py, e))
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn finish_moved_err(
+    py: Python<'_>,
+    handle: &Handle,
+    scratch: &mut Scratch,
+    fresh: bool,
+    ctx: *mut ffi::PyObject,
+    cb: *mut ffi::PyObject,
+    ctx_orig: *mut ffi::PyObject,
+    a0: *mut ffi::PyObject,
+    a1: *mut ffi::PyObject,
+) -> PyResult<DispatchOutcome> {
+    let err = PyErr::fetch(py);
+    unsafe {
+        restore_moved_refs(py, handle, cb, ctx_orig, a0, a1);
+        if fresh {
+            #[cfg(Py_3_12)]
+            {
+                let _ = scratch;
+                let kept = Bound::from_owned_ptr(py, ctx).unbind();
+                let old = handle.refs.with(py, |r| r.ran_in.replace(kept));
+                drop(old);
+            }
+            #[cfg(not(Py_3_12))]
+            scratch.give_back(py, ctx);
+        }
+    }
+    fatal_or_failed(py, err)
+}
+
+/// Out-of-line dispatch for retained handles (`Py_REFCNT > 1`), persistent
+/// reader/writer watches, and debug-mode handles.
+#[cold]
+#[inline(never)]
+fn run_handle_retained(py: Python<'_>, handle: &Handle, scratch: &mut Scratch) -> PyResult<DispatchOutcome> {
+    let fresh = handle.snapshot;
     let null = std::ptr::null_mut::<ffi::PyObject>();
-    let (cb, ctx, a0, a1, many) = handle.refs.with(py, |r| unsafe {
+    let (cb, ctx_orig, cached_ctx, a0, a1, is_many) = handle.refs.with(py, |r| unsafe {
+        let Some(ctx_ref) = r.context.as_ref() else {
+            return (null, null, null, null, null, false);
+        };
         let own = |o: &Option<Py<PyAny>>| match o {
             Some(o) => {
                 let p = o.as_ptr();
@@ -736,62 +825,63 @@ pub fn run_handle(py: Python<'_>, handle: &Handle, scratch: &mut Scratch) -> PyR
             }
             None => null,
         };
-        if r.context.is_none() {
-            return (null, null, null, null, null); // released
-        }
-        if r.is_many(py) {
-            (own(&r.callback), own(&r.context), null, null, own(&r.a0))
+        let (ctx_p, cached) = if fresh {
+            let snap = ctx_ref.as_ptr();
+            match scratch.try_acquire_cached(snap) {
+                Some(c) => (null, c),
+                None => {
+                    ffi::Py_INCREF(snap);
+                    (snap, null)
+                }
+            }
         } else {
-            (own(&r.callback), own(&r.context), own(&r.a0), own(&r.a1), null)
+            let p = ctx_ref.as_ptr();
+            ffi::Py_INCREF(p);
+            (p, null)
+        };
+        let is_many = r.is_many(py);
+        if is_many {
+            (own(&r.callback), ctx_p, cached, own(&r.a0), null, true)
+        } else {
+            (own(&r.callback), ctx_p, cached, own(&r.a0), own(&r.a1), false)
         }
     });
     if cb.is_null() {
-        // Released already (cancelled after the flag check above, or a
-        // handle dispatched twice): nothing left to run.
         return Ok(DispatchOutcome::Done);
     }
-    // A snapshot is never entered itself: the callback runs in a scratch
-    // context with its variables (ctxsnap).
-    let fresh = handle.snapshot;
     let ctx = if fresh {
-        unsafe {
-            let acquired = scratch.acquire(py, ctx);
-            ffi::Py_DECREF(ctx); // the snapshot reference taken above
-            match acquired {
-                Ok(c) => c,
-                Err(e) => {
-                    for p in [cb, a0, a1, many] {
-                        if !p.is_null() {
-                            ffi::Py_DECREF(p);
+        if !cached_ctx.is_null() {
+            cached_ctx
+        } else {
+            unsafe {
+                let acquired = scratch.acquire(py, ctx_orig);
+                ffi::Py_DECREF(ctx_orig);
+                match acquired {
+                    Ok(c) => c,
+                    Err(e) => {
+                        ffi::Py_DECREF(cb);
+                        if !a0.is_null() {
+                            ffi::Py_DECREF(a0);
                         }
+                        if !a1.is_null() {
+                            ffi::Py_DECREF(a1);
+                        }
+                        return fatal_or_failed(py, e);
                     }
-                    return fatal_or_failed(py, e);
                 }
             }
         }
     } else {
-        ctx
+        ctx_orig
     };
 
     let result = unsafe {
         let res = if ffi::PyContext_Enter(ctx) != 0 {
-            // Entering can fail on the CALLER's account -- the usual way
-            // is a Context already entered elsewhere, which is what
-            // handing the same contextvars.Context to two overlapping
-            // callbacks produces. Returning Err here made that unwind
-            // run_forever and stop the loop, where the identical mistake
-            // inside the callback is reported and survived. Same
-            // treatment: fatal errors propagate, everything else is one
-            // failed handle.
             Err(PyErr::fetch(py))
         } else {
             const OFFSET: usize = ffi::PY_VECTORCALL_ARGUMENTS_OFFSET;
-            let res = if !many.is_null() {
-                // The tuple's ob_item array is the vectorcall args in place.
-                let n = ffi::PyTuple_GET_SIZE(many);
-                let items = std::ptr::addr_of!((*many.cast::<ffi::PyTupleObject>()).ob_item)
-                    .cast::<*mut ffi::PyObject>();
-                ffi::PyObject_Vectorcall(cb, items, n as usize, null)
+            let res = if is_many {
+                call_many_tuple(cb, a0)
             } else if a0.is_null() {
                 ffi::compat::PyObject_CallNoArgs(cb)
             } else if a1.is_null() {
@@ -801,7 +891,6 @@ pub fn run_handle(py: Python<'_>, handle: &Handle, scratch: &mut Scratch) -> PyR
                 let mut stack = [null, a0, a1];
                 ffi::PyObject_Vectorcall(cb, stack.as_mut_ptr().add(1), 2 | OFFSET, null)
             };
-            // Always restore the previous context, success or not.
             let exit_rc = ffi::PyContext_Exit(ctx);
             if exit_rc != 0 {
                 if !res.is_null() {
@@ -815,22 +904,14 @@ pub fn run_handle(py: Python<'_>, handle: &Handle, scratch: &mut Scratch) -> PyR
                 Ok(())
             }
         };
-        for p in [cb, a0, a1, many] {
-            if !p.is_null() {
-                ffi::Py_DECREF(p);
-            }
+        ffi::Py_DECREF(cb);
+        if !a0.is_null() {
+            ffi::Py_DECREF(a0);
+        }
+        if !a1.is_null() {
+            ffi::Py_DECREF(a1);
         }
         if fresh {
-            // A failed callback's scratch context goes to the handle
-            // instead of back to the pool (see `Refs::ran_in`): the report
-            // that follows runs the exception handler in it.
-            //
-            // Kept even when the callback cancelled its own handle first
-            // (released it): asyncio reports that failure in the context
-            // the callback ran in too. `release`, which the loop runs after
-            // the report whatever the handle's state, drops it; whatever
-            // it replaces (nothing, in practice) is dropped outside the
-            // cell, since freeing a context can run code.
             #[cfg(Py_3_12)]
             if res.is_err() {
                 let kept = Bound::from_owned_ptr(py, ctx).unbind();
@@ -850,4 +931,115 @@ pub fn run_handle(py: Python<'_>, handle: &Handle, scratch: &mut Scratch) -> PyR
         Ok(()) => Ok(DispatchOutcome::Done),
         Err(e) => fatal_or_failed(py, e),
     }
+}
+
+/// Invoke `handle.callback(*handle.args)` inside `handle.context`.
+///
+/// Fast path adopted after profiling rloop/rsloop (R-054): enter/exit the
+/// context directly via the C-API (no `context.run` attribute lookup or
+/// method object) and vectorcall the callback with the inline arguments
+/// laid out on the stack (`PY_VECTORCALL_ARGUMENTS_OFFSET`, so a bound
+/// method callee can prepend `self` in place) -- zero copies, zero
+/// intermediate objects for any arity.
+///
+/// The callback, arguments and context are held by strong references for
+/// the duration of the call: the callback may cancel its own handle (or
+/// remove its own watch), which releases the handle's references while
+/// they are still in use. When the loop's ready/timer queue holds the sole
+/// reference to a non-persistent, non-debug handle (`Py_REFCNT == 1`),
+/// references are moved straight out of `handle.refs` without extra
+/// `Py_INCREF`/`Py_DECREF` pairs or a second `GilCell` release pass, and
+/// restored only on the cold error path.
+///
+/// Fatal exceptions (KeyboardInterrupt / SystemExit) propagate as `Err` to
+/// unwind `run_forever`, matching asyncio's `Handle._run` contract.
+#[inline(always)]
+pub(crate) fn run_handle(
+    py: Python<'_>,
+    token: &HandleRef,
+    loop_debug: bool,
+    scratch: &mut Scratch,
+) -> PyResult<DispatchOutcome> {
+    let handle = token.get();
+    if handle.is_cancelled() {
+        return Ok(DispatchOutcome::Done);
+    }
+    if handle.persistent || handle.debug || loop_debug || unsafe { ffi::Py_REFCNT(token.0.as_ptr()) != 1 } {
+        return run_handle_retained(py, handle, scratch);
+    }
+    let fresh = handle.snapshot;
+    let null = std::ptr::null_mut::<ffi::PyObject>();
+    let (cb, ctx_orig, cached_ctx, a0, a1, is_many) = handle.refs.with(py, |r| unsafe {
+        let Some(ctx_obj) = r.context.take() else {
+            return (null, null, null, null, null, false);
+        };
+        let ctx_p = ctx_obj.into_ptr();
+        let cached = if fresh { scratch.try_acquire_cached(ctx_p).unwrap_or(null) } else { null };
+        let cb = r.callback.take().map_or(null, Py::into_ptr);
+        let a0 = r.a0.take().map_or(null, Py::into_ptr);
+        let (a1, is_many) = match r.a1.take() {
+            None => (null, false),
+            Some(v) => {
+                let p = v.into_ptr();
+                let m = MANY_MARKER.get(py).is_some_and(|mk| mk.as_ptr() == p);
+                (p, m)
+            }
+        };
+        (cb, ctx_p, cached, a0, a1, is_many)
+    });
+    if cb.is_null() {
+        return Ok(DispatchOutcome::Done);
+    }
+    let ctx = if fresh {
+        if !cached_ctx.is_null() {
+            cached_ctx
+        } else {
+            match unsafe { acquire_scratch_cold(py, handle, scratch, cb, ctx_orig, a0, a1) } {
+                Ok(c) => c,
+                Err(res) => return res,
+            }
+        }
+    } else {
+        ctx_orig
+    };
+
+    unsafe {
+        if ffi::PyContext_Enter(ctx) != 0 {
+            return finish_moved_err(py, handle, scratch, fresh, ctx, cb, ctx_orig, a0, a1);
+        }
+        const OFFSET: usize = ffi::PY_VECTORCALL_ARGUMENTS_OFFSET;
+        let res = if is_many {
+            call_many_tuple(cb, a0)
+        } else if a0.is_null() {
+            ffi::compat::PyObject_CallNoArgs(cb)
+        } else if a1.is_null() {
+            let mut stack = [null, a0];
+            ffi::PyObject_Vectorcall(cb, stack.as_mut_ptr().add(1), 1 | OFFSET, null)
+        } else {
+            let mut stack = [null, a0, a1];
+            ffi::PyObject_Vectorcall(cb, stack.as_mut_ptr().add(1), 2 | OFFSET, null)
+        };
+        let exit_rc = ffi::PyContext_Exit(ctx);
+        if exit_rc != 0 || res.is_null() {
+            if !res.is_null() {
+                ffi::Py_DECREF(res);
+            }
+            return finish_moved_err(py, handle, scratch, fresh, ctx, cb, ctx_orig, a0, a1);
+        }
+        ffi::Py_DECREF(res);
+        ffi::Py_DECREF(cb);
+        if !a0.is_null() {
+            ffi::Py_DECREF(a0);
+            if !a1.is_null() {
+                ffi::Py_DECREF(a1);
+            }
+        }
+        if fresh {
+            ffi::Py_DECREF(ctx_orig);
+            scratch.give_back(py, ctx);
+        } else {
+            ffi::Py_DECREF(ctx);
+        }
+    }
+    Ok(DispatchOutcome::DoneReleased)
 }
