@@ -349,11 +349,11 @@ impl<'a, T> Hole<'a, T> {
     #[inline(always)]
     fn move_to(&mut self, index: usize) {
         debug_assert!(index < self.data.len() && index != self.pos);
-        // SAFETY: `index` and `self.pos` are distinct in-bounds indices.
+        // SAFETY: `index` and `self.pos` are distinct in-bounds indices;
+        // derive both pointers from one `as_mut_ptr()` to satisfy Stacked Borrows.
         unsafe {
-            let src = self.data.as_ptr().add(index);
-            let dst = self.data.as_mut_ptr().add(self.pos);
-            std::ptr::copy_nonoverlapping(src, dst, 1);
+            let base = self.data.as_mut_ptr();
+            std::ptr::copy_nonoverlapping(base.add(index), base.add(self.pos), 1);
         }
         self.pos = index;
     }
