@@ -863,16 +863,64 @@ impl HeaderBytesCache {
     }
 }
 
+#[cfg(windows)]
+fn win_dict_new_presized() -> Option<unsafe extern "C" fn(ffi::Py_ssize_t) -> *mut ffi::PyObject> {
+    static FN: std::sync::OnceLock<Option<unsafe extern "C" fn(ffi::Py_ssize_t) -> *mut ffi::PyObject>> =
+        std::sync::OnceLock::new();
+    *FN.get_or_init(|| {
+        unsafe extern "system" {
+            fn GetModuleHandleA(lp_module_name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+            fn GetProcAddress(
+                h_module: *mut std::ffi::c_void,
+                lp_proc_name: *const std::ffi::c_char,
+            ) -> *const std::ffi::c_void;
+        }
+        #[cfg(Py_3_13)]
+        const DLL: &std::ffi::CStr = c"python313.dll";
+        #[cfg(all(Py_3_12, not(Py_3_13)))]
+        const DLL: &std::ffi::CStr = c"python312.dll";
+        #[cfg(not(Py_3_12))]
+        const DLL: &std::ffi::CStr = c"python311.dll";
+        // SAFETY: `GetModuleHandleA` borrows an already-loaded interpreter DLL
+        // without changing its refcount; `_PyDict_NewPresized` is a CPython
+        // `PyAPI_FUNC(PyObject *)(Py_ssize_t)` with C ABI in 3.11-3.13.
+        unsafe {
+            let hmod = GetModuleHandleA(DLL.as_ptr());
+            if hmod.is_null() {
+                return None;
+            }
+            let sym = GetProcAddress(hmod, c"_PyDict_NewPresized".as_ptr());
+            if sym.is_null() {
+                return None;
+            }
+            Some(std::mem::transmute::<
+                *const std::ffi::c_void,
+                unsafe extern "C" fn(ffi::Py_ssize_t) -> *mut ffi::PyObject,
+            >(sym))
+        }
+    })
+}
+
 /// Allocate a dict sized up front for `minused` entries so inserting the
 /// known ASGI keys never triggers a table resize/rehash.
 #[inline]
 fn presized_dict<'py>(py: Python<'py>, minused: ffi::Py_ssize_t) -> PyResult<Bound<'py, PyDict>> {
-    unsafe extern "C" {
-        fn _PyDict_NewPresized(minused: ffi::Py_ssize_t) -> *mut ffi::PyObject;
-    }
-    // SAFETY: GIL held; `_PyDict_NewPresized` is a CPython `PyAPI_FUNC`
-    // exported in 3.11-3.13 returning a new dict or NULL on OOM.
-    let ptr = unsafe { _PyDict_NewPresized(minused) };
+    #[cfg(not(windows))]
+    let ptr = {
+        unsafe extern "C" {
+            fn _PyDict_NewPresized(minused: ffi::Py_ssize_t) -> *mut ffi::PyObject;
+        }
+        // SAFETY: GIL held; `_PyDict_NewPresized` is a CPython `PyAPI_FUNC`
+        // exported in 3.11-3.13 returning a new dict or NULL on OOM.
+        unsafe { _PyDict_NewPresized(minused) }
+    };
+    #[cfg(windows)]
+    let ptr = unsafe {
+        match win_dict_new_presized() {
+            Some(f) => f(minused),
+            None => ffi::PyDict_New(),
+        }
+    };
     if ptr.is_null() {
         return Err(PyErr::fetch(py));
     }

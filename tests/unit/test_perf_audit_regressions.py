@@ -22,32 +22,14 @@ def _open_fd_count() -> int | None:
 
 
 def _make_ssl_contexts(tmp_path):
-    """Build a self-signed (server_ctx, client_ctx) pair using cryptography or trustme/openssl."""
-    import subprocess
-
+    """Build a self-signed (server_ctx, client_ctx, cert, key) tuple using trustme."""
+    trustme = pytest.importorskip("trustme")
+    ca = trustme.CA()
+    leaf = ca.issue_cert("localhost", "127.0.0.1")
     cert = tmp_path / "cert.pem"
     key = tmp_path / "key.pem"
-    subprocess.run(
-        [
-            "openssl",
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-keyout",
-            str(key),
-            "-out",
-            str(cert),
-            "-days",
-            "1",
-            "-nodes",
-            "-subj",
-            "/CN=127.0.0.1",
-        ],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    cert.write_bytes(b"".join(pem.bytes() for pem in leaf.cert_chain_pems))
+    leaf.private_key_pem.write_to_path(str(key))
     server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server_ctx.load_cert_chain(str(cert), str(key))
     client_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
