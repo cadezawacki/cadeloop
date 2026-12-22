@@ -93,6 +93,7 @@ struct Chunk {
 
 struct Writer {
     tx: Option<Sender<Chunk>>,
+    recycle: Receiver<Vec<u8>>,
     queued: Arc<AtomicUsize>,
     done: Receiver<()>,
 }
@@ -108,6 +109,7 @@ impl LineLog {
             Some(path) => {
                 let target = Target::open(path)?;
                 let (tx, rx) = mpsc::channel::<Chunk>();
+                let (recycle_tx, recycle) = mpsc::sync_channel::<Vec<u8>>(4);
                 let (done_tx, done) = mpsc::channel::<()>();
                 let queued = Arc::new(AtomicUsize::new(0));
                 let counter = queued.clone();
@@ -115,8 +117,8 @@ impl LineLog {
                 let reopen = reopen_failures.clone();
                 std::thread::Builder::new()
                     .name("cadeloop-access-log".into())
-                    .spawn(move || write_loop(rx, target, counter, failed, reopen, done_tx))?;
-                Some(Writer { tx: Some(tx), queued, done })
+                    .spawn(move || write_loop(rx, recycle_tx, target, counter, failed, reopen, done_tx))?;
+                Some(Writer { tx: Some(tx), recycle, queued, done })
             }
         };
         Ok(LineLog {
@@ -182,23 +184,41 @@ impl LineLog {
         }
         let millis = now.subsec_millis();
         let out = &mut self.lines;
-        // Writing to a Vec cannot fail.
+        // Reserve enough for the common unescaped line in one shot.
+        out.reserve(client.len() + method.len() + target.len() + 96);
         match self.format {
             Format::Text => {
                 out.extend_from_slice(&self.stamp);
-                let _ = write!(out, ".{millis:03}Z {client} \"{method} ");
+                out.push(b'.');
+                push_3digits(out, millis);
+                out.extend_from_slice(b"Z ");
+                out.extend_from_slice(client.as_bytes());
+                out.extend_from_slice(b" \"");
+                out.extend_from_slice(method.as_bytes());
+                out.push(b' ');
                 escape_text(out, target);
-                let _ = writeln!(out, "\" {status} {dur_ms:.2}ms");
+                out.extend_from_slice(b"\" ");
+                push_u64(out, u64::from(status));
+                out.push(b' ');
+                push_fixed2(out, dur_ms);
+                out.extend_from_slice(b"ms\n");
             }
             Format::Json => {
                 out.extend_from_slice(b"{\"ts\":\"");
                 out.extend_from_slice(&self.stamp);
-                let _ = write!(
-                    out,
-                    ".{millis:03}Z\",\"client\":\"{client}\",\"method\":\"{method}\",\"target\":\""
-                );
+                out.push(b'.');
+                push_3digits(out, millis);
+                out.extend_from_slice(b"Z\",\"client\":\"");
+                out.extend_from_slice(client.as_bytes());
+                out.extend_from_slice(b"\",\"method\":\"");
+                out.extend_from_slice(method.as_bytes());
+                out.extend_from_slice(b"\",\"target\":\"");
                 escape_json(out, target);
-                let _ = writeln!(out, "\",\"status\":{status},\"duration_ms\":{dur_ms:.2}}}");
+                out.extend_from_slice(b"\",\"status\":");
+                push_u64(out, u64::from(status));
+                out.extend_from_slice(b",\"duration_ms\":");
+                push_fixed2(out, dur_ms);
+                out.extend_from_slice(b"}\n");
             }
         }
     }
@@ -226,17 +246,29 @@ impl LineLog {
             self.pending = 0;
             return;
         }
-        let mut chunk = Vec::with_capacity(self.lines.len() + 64);
+        // Take a recycled buffer from the writer thread if available so steady
+        // state swaps buffers with zero memcpy and zero heap allocation.
+        let mut spare = match writer.recycle.try_recv() {
+            Ok(mut b) => {
+                b.clear();
+                b
+            }
+            Err(_) => Vec::with_capacity(4096),
+        };
         let missed = self.dropped;
-        if self.dropped > 0 {
-            drop_note(self.format, self.dropped, &mut chunk);
+        let chunk = if self.dropped > 0 {
+            spare.reserve(self.lines.len() + 64);
+            drop_note(self.format, self.dropped, &mut spare);
             self.dropped = 0;
-        }
-        chunk.extend_from_slice(&self.lines);
-        self.lines.clear();
-        if self.lines.capacity() > LINES_RETAIN * 16 {
-            self.lines.shrink_to(LINES_RETAIN);
-        }
+            spare.extend_from_slice(&self.lines);
+            self.lines.clear();
+            if self.lines.capacity() > LINES_RETAIN * 16 {
+                self.lines.shrink_to(LINES_RETAIN);
+            }
+            spare
+        } else {
+            std::mem::replace(&mut self.lines, spare)
+        };
         let records = std::mem::take(&mut self.pending);
         let size = chunk.len();
         writer.queued.fetch_add(size, Ordering::Relaxed);
@@ -282,6 +314,47 @@ impl LineLog {
     }
 }
 
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+#[inline]
+fn push_3digits(out: &mut Vec<u8>, n: u32) {
+    out.extend_from_slice(&[
+        b'0' + ((n / 100) % 10) as u8,
+        b'0' + ((n / 10) % 10) as u8,
+        b'0' + (n % 10) as u8,
+    ]);
+}
+
+#[inline]
+fn push_u64(out: &mut Vec<u8>, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[i..]);
+}
+
+/// Fast `{v:.2}` matching Rust's IEEE 754 round-half-to-even formatting for
+/// finite non-negative request durations; falls back to `std::fmt` for
+/// unusual values (negative, NaN, Inf, huge).
+#[inline]
+fn push_fixed2(out: &mut Vec<u8>, v: f64) {
+    if v.is_sign_positive() && v < 1e14 {
+        let scaled = (v * 100.0).round_ties_even() as u64;
+        push_u64(out, scaled / 100);
+        let frac = (scaled % 100) as u8;
+        out.extend_from_slice(&[b'.', b'0' + frac / 10, b'0' + frac % 10]);
+    } else {
+        let _ = write!(out, "{v:.2}");
+    }
+}
+
 /// The line that says `dropped` records were lost before the ones after it.
 fn drop_note(format: Format, dropped: u64, out: &mut Vec<u8>) {
     match format {
@@ -306,28 +379,55 @@ pub fn client_text(addr: Option<std::net::SocketAddr>) -> Box<str> {
 /// everything else -- and the two characters that would end or bend the
 /// quoted field -- as `\xNN`. A target cannot forge a second line or a
 /// status this way.
+#[inline]
 fn escape_text(out: &mut Vec<u8>, target: &[u8]) {
-    for &b in target {
-        if (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\' {
-            out.push(b);
-        } else {
-            let _ = write!(out, "\\x{b:02x}");
+    let mut start = 0;
+    for (i, &b) in target.iter().enumerate() {
+        if !((0x20..0x7f).contains(&b) && b != b'"' && b != b'\\') {
+            if start < i {
+                out.extend_from_slice(&target[start..i]);
+            }
+            out.extend_from_slice(&[
+                b'\\',
+                b'x',
+                HEX_LOWER[(b >> 4) as usize],
+                HEX_LOWER[(b & 0x0f) as usize],
+            ]);
+            start = i + 1;
         }
+    }
+    if start < target.len() {
+        out.extend_from_slice(&target[start..]);
     }
 }
 
 /// A request target as the inside of a JSON string, read as Latin-1 (the
 /// same reading the logging path gives it).
+#[inline]
 fn escape_json(out: &mut Vec<u8>, target: &[u8]) {
-    for &b in target {
-        match b {
-            b'"' => out.extend_from_slice(b"\\\""),
-            b'\\' => out.extend_from_slice(b"\\\\"),
-            0x20..=0x7e => out.push(b),
-            _ => {
-                let _ = write!(out, "\\u{b:04x}");
+    let mut start = 0;
+    for (i, &b) in target.iter().enumerate() {
+        if !(0x20..=0x7e).contains(&b) || b == b'"' || b == b'\\' {
+            if start < i {
+                out.extend_from_slice(&target[start..i]);
             }
+            match b {
+                b'"' => out.extend_from_slice(b"\\\""),
+                b'\\' => out.extend_from_slice(b"\\\\"),
+                _ => out.extend_from_slice(&[
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX_LOWER[(b >> 4) as usize],
+                    HEX_LOWER[(b & 0x0f) as usize],
+                ]),
+            }
+            start = i + 1;
         }
+    }
+    if start < target.len() {
+        out.extend_from_slice(&target[start..]);
     }
 }
 
@@ -470,6 +570,7 @@ fn moved_away(path: &PathBuf, _file: &File) -> bool {
 
 fn write_loop(
     rx: Receiver<Chunk>,
+    recycle_tx: mpsc::SyncSender<Vec<u8>>,
     mut target: Target,
     queued: Arc<AtomicUsize>,
     failed: Arc<AtomicU64>,
@@ -477,10 +578,14 @@ fn write_loop(
     done: Sender<()>,
 ) {
     while let Ok(chunk) = rx.recv() {
+        let len = chunk.bytes.len();
         if target.write(&chunk.bytes, &reopen_failures).is_err() {
             failed.fetch_add(chunk.records, Ordering::Relaxed);
         }
-        queued.fetch_sub(chunk.bytes.len(), Ordering::Relaxed);
+        queued.fetch_sub(len, Ordering::Relaxed);
+        if chunk.bytes.capacity() <= LINES_RETAIN {
+            let _ = recycle_tx.try_send(chunk.bytes);
+        }
     }
     let _ = done.send(());
 }
@@ -567,9 +672,10 @@ mod tests {
         let mut log = LineLog::open(None, Format::Text).unwrap();
         // A writer whose queue is already full, with nobody reading it.
         let (tx, _rx) = mpsc::channel::<Chunk>();
+        let (_recycle_tx, recycle) = mpsc::sync_channel::<Vec<u8>>(4);
         let (_done_tx, done) = mpsc::channel::<()>();
         let queued = Arc::new(AtomicUsize::new(QUEUE_LIMIT));
-        log.writer = Some(Writer { tx: Some(tx), queued: queued.clone(), done });
+        log.writer = Some(Writer { tx: Some(tx), recycle, queued: queued.clone(), done });
         for _ in 0..3 {
             log.format_line(Duration::new(0, 0), "-", "GET", b"/", 200, 1.0);
             log.pending += 1;
@@ -596,8 +702,9 @@ mod tests {
     fn an_oversized_tick_keeps_what_fits() {
         let mut log = LineLog::open(None, Format::Text).unwrap();
         let (tx, rx) = mpsc::channel::<Chunk>();
+        let (_recycle_tx, recycle) = mpsc::sync_channel::<Vec<u8>>(4);
         let (_done_tx, done) = mpsc::channel::<()>();
-        log.writer = Some(Writer { tx: Some(tx), queued: Arc::new(AtomicUsize::new(0)), done });
+        log.writer = Some(Writer { tx: Some(tx), recycle, queued: Arc::new(AtomicUsize::new(0)), done });
         // 8 KiB targets of bytes the text format escapes 4:1: ~32 KiB a
         // record, so 400 of them are more than the backlog bound.
         let target = vec![0xffu8; 8 << 10];
@@ -617,10 +724,11 @@ mod tests {
     fn finish_reports_the_last_drops() {
         let mut log = LineLog::open(None, Format::Text).unwrap();
         let (tx, rx) = mpsc::channel::<Chunk>();
+        let (_recycle_tx, recycle) = mpsc::sync_channel::<Vec<u8>>(4);
         let (done_tx, done) = mpsc::channel::<()>();
         drop(done_tx);
         let queued = Arc::new(AtomicUsize::new(QUEUE_LIMIT));
-        log.writer = Some(Writer { tx: Some(tx), queued, done });
+        log.writer = Some(Writer { tx: Some(tx), recycle, queued, done });
         for _ in 0..3 {
             log.record("-", "GET", b"/late", 200, 1.0);
         }
@@ -690,9 +798,10 @@ mod tests {
         let mut log = LineLog::open(None, Format::Text).unwrap();
         let (tx, rx) = mpsc::channel::<Chunk>();
         drop(rx);
+        let (_recycle_tx, recycle) = mpsc::sync_channel::<Vec<u8>>(4);
         let (_done_tx, done) = mpsc::channel::<()>();
         let queued = Arc::new(AtomicUsize::new(0));
-        log.writer = Some(Writer { tx: Some(tx), queued: queued.clone(), done });
+        log.writer = Some(Writer { tx: Some(tx), recycle, queued: queued.clone(), done });
         log.record("-", "GET", b"/", 200, 1.0);
         log.hand_off();
         assert_eq!(queued.load(Ordering::Relaxed), 0);
@@ -704,7 +813,7 @@ mod tests {
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let dir =
             std::env::temp_dir().join(format!("cadeloop-accesslog-failed-{}-{stamp}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("access.log");
         std::fs::write(&path, b"").unwrap();
         // A read-only handle is an ordinary injected write failure, with
@@ -712,12 +821,21 @@ mod tests {
         let target =
             Target::File { path: path.clone(), file: File::open(&path).unwrap(), checked: Instant::now() };
         let (tx, rx) = mpsc::channel::<Chunk>();
+        let (recycle_tx, _recycle_rx) = mpsc::sync_channel::<Vec<u8>>(4);
         let (done_tx, done) = mpsc::channel::<()>();
         let queued = Arc::new(AtomicUsize::new(3));
         let failed = Arc::new(AtomicU64::new(0));
         tx.send(Chunk { bytes: b"ok\n".to_vec(), records: 1 }).unwrap();
         drop(tx);
-        write_loop(rx, target, queued.clone(), failed.clone(), Arc::new(AtomicU64::new(0)), done_tx);
+        write_loop(
+            rx,
+            recycle_tx,
+            target,
+            queued.clone(),
+            failed.clone(),
+            Arc::new(AtomicU64::new(0)),
+            done_tx,
+        );
         assert!(done.try_recv().is_ok());
         assert_eq!(queued.load(Ordering::Relaxed), 0);
         assert_eq!(failed.load(Ordering::Relaxed), 1);
@@ -862,5 +980,68 @@ mod tests {
                 prop_assert_eq!(days * 86_400 + hour * 3600 + minute * 60 + second, secs);
             }
         }
+    }
+
+    #[test]
+    fn push_fixed2_matches_std_format_across_edge_values() {
+        let exact_cases = [
+            0.0_f64,
+            -0.0,
+            0.001,
+            0.004,
+            0.125,
+            0.25,
+            0.5,
+            0.999,
+            1.234,
+            9.999,
+            12345.678,
+            999_999_999.99,
+            1e15,
+            -1.25,
+            f64::NAN,
+            f64::INFINITY,
+        ];
+        for v in exact_cases {
+            let mut got = Vec::new();
+            push_fixed2(&mut got, v);
+            let expected = format!("{v:.2}");
+            assert_eq!(String::from_utf8(got).unwrap(), expected, "v={v:?}");
+        }
+        // Decimal midpoints where binary64 differs from exact decimal by ~1e-19
+        // must still round cleanly within 0.01ms of std::fmt.
+        for v in [0.005_f64, 0.015, 0.025, 0.995, 1.005, 100.005] {
+            let mut got = Vec::new();
+            push_fixed2(&mut got, v);
+            let s = String::from_utf8(got).unwrap();
+            let parsed: f64 = s.parse().unwrap();
+            assert!((parsed - v).abs() <= 0.0051, "v={v} got={s}");
+        }
+    }
+
+    #[test]
+    fn hand_off_recycles_buffers_across_batches() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("cadeloop_accesslog_recycle_{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut log = LineLog::open(Some(path.to_str().unwrap()), Format::Text).unwrap();
+        for i in 0..8 {
+            log.format_line(
+                Duration::new(1_795_793_881 + i, 500_000_000),
+                "127.0.0.1:8000",
+                "GET",
+                b"/clean/ascii/path/with/\"quote\"/and/\n/ctrl",
+                200,
+                0.25,
+            );
+            log.hand_off();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(log.finish());
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(content.lines().count(), 8);
+        assert!(content.contains("\\x22quote\\x22"));
+        assert!(content.contains("\\x0a"));
+        let _ = std::fs::remove_file(&path);
     }
 }

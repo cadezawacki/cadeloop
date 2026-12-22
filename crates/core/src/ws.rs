@@ -112,6 +112,13 @@ pub fn frame_header(opcode: u8, n: usize) -> Vec<u8> {
     out
 }
 
+/// Write a server frame header (FIN set, unmasked) into a 10-byte stack buffer
+/// and return the encoded header length (2, 4, or 10 bytes).
+#[inline]
+pub fn write_frame_header(out: &mut [u8; 10], opcode: u8, n: usize) -> usize {
+    write_header_bytes(out, 0x80 | (opcode & 0x0F), n)
+}
+
 fn push_frame_header(out: &mut Vec<u8>, opcode: u8, n: usize) {
     push_header(out, 0x80 | (opcode & 0x0F), n);
 }
@@ -126,15 +133,28 @@ pub fn frame_deflated(opcode: u8, deflated: &[u8]) -> Vec<u8> {
 }
 
 fn push_header(out: &mut Vec<u8>, first: u8, n: usize) {
-    out.push(first);
+    let mut hdr = [0u8; 10];
+    let len = write_header_bytes(&mut hdr, first, n);
+    out.extend_from_slice(&hdr[..len]);
+}
+
+#[inline]
+fn write_header_bytes(out: &mut [u8; 10], first: u8, n: usize) -> usize {
+    out[0] = first;
     if n < 126 {
-        out.push(n as u8);
+        out[1] = n as u8;
+        2
     } else if n <= 0xFFFF {
-        out.push(126);
-        out.extend_from_slice(&(n as u16).to_be_bytes());
+        out[1] = 126;
+        let b = (n as u16).to_be_bytes();
+        out[2] = b[0];
+        out[3] = b[1];
+        4
     } else {
-        out.push(127);
-        out.extend_from_slice(&(n as u64).to_be_bytes());
+        out[1] = 127;
+        let b = (n as u64).to_be_bytes();
+        out[2..10].copy_from_slice(&b);
+        10
     }
 }
 
@@ -300,11 +320,40 @@ impl Deflater {
     /// `payload` as the payload of a compressed message: a sync-flushed
     /// DEFLATE stream with its last four bytes removed.
     pub fn message(&mut self, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.deflate_into(payload, 0, &mut out);
+        out
+    }
+
+    /// Compress `payload` and return a complete server WebSocket frame (FIN +
+    /// RSV1 set, unmasked) in a single allocation without copying the deflated
+    /// bytes a second time just to prepend the 2–10 byte frame header.
+    pub fn frame_message(&mut self, opcode: u8, payload: &[u8]) -> Option<Vec<u8>> {
+        const HEADROOM: usize = 10;
+        let mut out = Vec::new();
+        self.deflate_into(payload, HEADROOM, &mut out);
+        let deflated_len = out.len() - HEADROOM;
+        if deflated_len >= payload.len() {
+            return None;
+        }
+        let mut hdr = [0u8; HEADROOM];
+        let hdr_len = write_header_bytes(&mut hdr, 0x80 | RSV1 | (opcode & 0x0F), deflated_len);
+        let start = HEADROOM - hdr_len;
+        out[start..HEADROOM].copy_from_slice(&hdr[..hdr_len]);
+        if start > 0 {
+            out.copy_within(start.., 0);
+            out.truncate(hdr_len + deflated_len);
+        }
+        Some(out)
+    }
+
+    fn deflate_into(&mut self, payload: &[u8], headroom: usize, out: &mut Vec<u8>) {
         use miniz_oxide::{MZError, MZFlush};
         self.0.reset();
         // Room for the worst case (stored blocks) in one call.
-        let mut out = vec![0u8; payload.len() + payload.len() / 8 + 64];
-        let mut written = 0;
+        let cap = headroom + payload.len() + payload.len() / 8 + 64;
+        out.resize(cap, 0);
+        let mut written = headroom;
         let mut input = payload;
         loop {
             let res =
@@ -319,10 +368,9 @@ impl Deflater {
             }
         }
         out.truncate(written);
-        if out.ends_with(&DEFLATE_TAIL) {
+        if out.len() >= headroom + DEFLATE_TAIL.len() && out.ends_with(&DEFLATE_TAIL) {
             out.truncate(out.len() - DEFLATE_TAIL.len());
         }
-        out
     }
 }
 
@@ -459,10 +507,13 @@ impl WsRx {
 
     /// Stop parsing: the caller has failed the connection for a reason
     /// the parser could not see (a compressed message that would not
-    /// inflate).
+    /// inflate). Releases both partial-frame and partial-fragment buffers.
     pub fn end(&mut self) {
         self.ended = true;
         self.buf = Vec::new();
+        self.frag = Vec::new();
+        self.frag_op = None;
+        self.frag_deflated = false;
     }
 
     pub fn push(&mut self, data: &[u8], out: &mut Vec<WsEvent>) {
@@ -523,9 +574,9 @@ impl WsRx {
                     let last = matches!(ev, WsEvent::Fail(..) | WsEvent::Close(..));
                     out.push(ev);
                     if last {
-                        self.ended = true;
-                        // Nothing more will be parsed; drop the buffer.
-                        self.buf = Vec::new();
+                        // Nothing more will be parsed; release both partial
+                        // frame and partial fragment buffers immediately.
+                        self.end();
                         return pos;
                     }
                 }
@@ -598,24 +649,26 @@ impl WsRx {
         if b.len() < off + len {
             return ParseOne::NeedMore;
         }
-        let mut payload: Vec<u8> = b[off..off + len].to_vec();
-        unmask(&mut payload, mask);
+        let raw = &b[off..off + len];
         self.consumed = off + len;
 
         match opcode {
-            OP_PING => ParseOne::Event(WsEvent::Ping(payload)),
+            OP_PING => ParseOne::Event(WsEvent::Ping(copy_unmasked(raw, mask))),
             OP_PONG => ParseOne::Event(WsEvent::Pong),
             OP_CLOSE => {
-                if payload.len() == 1 {
+                if len == 1 {
                     return ParseOne::Event(WsEvent::Fail(1002, "malformed close payload"));
                 }
-                let (code, reason) = if payload.len() >= 2 {
-                    let code = u16::from_be_bytes([payload[0], payload[1]]);
+                let (code, reason) = if len >= 2 {
+                    // Control frame payloads are <= 125 bytes: unmask on stack.
+                    let mut buf = [0u8; 125];
+                    write_unmasked(&mut buf[..len], raw, mask);
+                    let code = u16::from_be_bytes([buf[0], buf[1]]);
                     if !valid_close_code(code) {
                         return ParseOne::Event(WsEvent::Fail(1002, "invalid close code"));
                     }
-                    match String::from_utf8(payload[2..].to_vec()) {
-                        Ok(r) => (code, r),
+                    match std::str::from_utf8(&buf[2..len]) {
+                        Ok(r) => (code, r.to_owned()),
                         Err(_) => return ParseOne::Event(WsEvent::Fail(1007, "close reason not utf-8")),
                     }
                 } else {
@@ -627,6 +680,7 @@ impl WsRx {
                 if self.frag_op.is_some() {
                     return ParseOne::Event(WsEvent::Fail(1002, "new message inside fragmented message"));
                 }
+                let payload = copy_unmasked(raw, mask);
                 if fin {
                     self.finish_message(opcode, payload, deflated)
                 } else {
@@ -640,10 +694,10 @@ impl WsRx {
                 let Some(op) = self.frag_op else {
                     return ParseOne::Event(WsEvent::Fail(1002, "continuation without a message"));
                 };
-                if self.frag.len() + payload.len() > self.max_message {
+                if self.frag.len() + len > self.max_message {
                     return ParseOne::Event(WsEvent::Fail(1009, "message too big"));
                 }
-                self.frag.extend_from_slice(&payload);
+                append_unmasked(&mut self.frag, raw, mask);
                 if fin {
                     self.frag_op = None;
                     let msg = std::mem::take(&mut self.frag);
@@ -671,12 +725,58 @@ impl WsRx {
     }
 }
 
+/// Write `src` XORed with `mask` into `dst` (same length) in a single pass,
+/// eight bytes at a time so the compiler auto-vectorizes the XOR + copy.
+#[inline]
+fn write_unmasked(dst: &mut [u8], src: &[u8], mask: [u8; 4]) {
+    debug_assert_eq!(dst.len(), src.len());
+    let key8 = [mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3]];
+    let word = u64::from_ne_bytes(key8);
+    let (dst_chunks, dst_tail) = dst.as_chunks_mut::<8>();
+    let (src_chunks, src_tail) = src.as_chunks::<8>();
+    for (d, s) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
+        *d = (u64::from_ne_bytes(*s) ^ word).to_ne_bytes();
+    }
+    for (i, (d, &s)) in dst_tail.iter_mut().zip(src_tail.iter()).enumerate() {
+        *d = s ^ mask[i & 3];
+    }
+}
+
+/// Allocate a `Vec<u8>` holding `src` unmasked with `mask` in a single pass
+/// (no zero-fill, no second read/write pass over memory).
+#[inline]
+fn copy_unmasked(src: &[u8], mask: [u8; 4]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.len());
+    append_unmasked(&mut out, src, mask);
+    out
+}
+
+/// Append `src` unmasked with `mask` directly onto `dst` in a single pass.
+#[inline]
+fn append_unmasked(dst: &mut Vec<u8>, src: &[u8], mask: [u8; 4]) {
+    let len = src.len();
+    if len == 0 {
+        return;
+    }
+    let old_len = dst.len();
+    dst.reserve(len);
+    // SAFETY: `reserve(len)` guarantees `old_len + len <= capacity`, and
+    // `write_unmasked` initializes every byte of `spare[..len]` before
+    // `set_len(old_len + len)`.
+    unsafe {
+        let spare = std::slice::from_raw_parts_mut(dst.as_mut_ptr().add(old_len), len);
+        write_unmasked(spare, src, mask);
+        dst.set_len(old_len + len);
+    }
+}
+
 /// XOR `data` with the 4-byte masking key, repeated (RFC 6455 5.3).
 ///
 /// Eight bytes at a time, as whole words: a shape the compiler turns into
 /// vector XORs. The byte-at-a-time loop this replaces -- `*byte ^=
 /// mask[i & 3]` -- stayed scalar, one table lookup per byte, and was a
 /// third of the server's CPU on an echo of 64 KiB messages.
+#[cfg(test)]
 fn unmask(data: &mut [u8], mask: [u8; 4]) {
     let word = u64::from_ne_bytes([mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3]]);
     let (words, tail) = data.as_chunks_mut::<8>();
@@ -1505,5 +1605,86 @@ mod tests {
                 prop_assert_eq!(answer, Some(expected), "offer {:?}", offer);
             }
         }
+    }
+
+    #[test]
+    fn deflater_frame_message_matches_frame_and_skips_incompressible() {
+        let mut d1 = Deflater::new();
+        let mut d2 = Deflater::new();
+        for opcode in [OP_TEXT, OP_BINARY] {
+            let compressible = b"hello world! ".repeat(200);
+            let framed = d1.frame_message(opcode, &compressible).expect("compressible payload must deflate");
+            let expected = frame_deflated(opcode, &d2.message(&compressible));
+            assert_eq!(framed, expected);
+        }
+        // Incompressible pseudo-random bytes expand slightly when deflated,
+        // so frame_message must return None (caller sends plain frame).
+        let mut rng = 0x9E37_79B9_7F4A_7C15_u64;
+        let incompressible: Vec<u8> = (0..128)
+            .map(|_| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                (rng >> 56) as u8
+            })
+            .collect();
+        assert!(d1.frame_message(OP_BINARY, &incompressible).is_none());
+    }
+
+    #[test]
+    fn frag_buffer_is_released_on_close_and_fail() {
+        // Interleaved Close inside a large fragmented message must release frag capacity.
+        let mut rx = WsRx::new(1 << 20);
+        let big = vec![b'x'; 16 * 1024];
+        let mut wire = client_frame(OP_BINARY, &big, false);
+        wire.extend_from_slice(&client_frame(OP_CLOSE, &1000u16.to_be_bytes(), true));
+        let mut evs = Vec::new();
+        rx.push(&wire, &mut evs);
+        assert!(matches!(evs.as_slice(), [WsEvent::Close(1000, _)]));
+        assert!(rx.frag.is_empty());
+        assert_eq!(rx.frag.capacity(), 0, "WsRx::frag retained memory after Close");
+
+        // Protocol error mid-fragmented message must also drop frag capacity.
+        let mut rx = WsRx::new(1 << 20);
+        let mut wire = client_frame(OP_BINARY, &big, false);
+        wire.extend_from_slice(&client_frame(OP_TEXT, b"illegal new start", true));
+        evs.clear();
+        rx.push(&wire, &mut evs);
+        assert!(matches!(evs.as_slice(), [WsEvent::Fail(1002, _)]));
+        assert!(rx.frag.is_empty());
+        assert_eq!(rx.frag.capacity(), 0, "WsRx::frag retained memory after Fail");
+    }
+
+    #[test]
+    fn fused_unmask_handles_odd_lengths_continuations_and_control_frames() {
+        let mask = [0x11u8, 0x22, 0x33, 0x44];
+        for n in [0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 63, 64, 65, 125, 1025] {
+            let plain: Vec<u8> = (0..n).map(|i| ((i * 19 + 3) & 0x7F) as u8).collect();
+            let masked: Vec<u8> = plain.iter().enumerate().map(|(i, &b)| b ^ mask[i & 3]).collect();
+            assert_eq!(copy_unmasked(&masked, mask), plain, "copy_unmasked n={n}");
+        }
+        // Multi-fragment OP_CONT + interleaved OP_PONG + OP_CLOSE on stack.
+        let mut rx = WsRx::new(64 * 1024);
+        let p1 = b"first-part-12345";
+        let p2 = b"-middle-67890-";
+        let p3 = b"end!";
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&client_frame(OP_TEXT, p1, false));
+        wire.extend_from_slice(&client_frame(OP_PONG, b"ignored-pong-payload", true));
+        wire.extend_from_slice(&client_frame(OP_CONT, p2, false));
+        wire.extend_from_slice(&client_frame(OP_CONT, p3, true));
+        let mut close_payload = 1000u16.to_be_bytes().to_vec();
+        close_payload.extend_from_slice(b"bye");
+        wire.extend_from_slice(&client_frame(OP_CLOSE, &close_payload, true));
+        let mut evs = Vec::new();
+        rx.push(&wire, &mut evs);
+        assert_eq!(
+            evs,
+            vec![
+                WsEvent::Pong,
+                WsEvent::Text("first-part-12345-middle-67890-end!".to_owned()),
+                WsEvent::Close(1000, "bye".to_owned()),
+            ]
+        );
     }
 }

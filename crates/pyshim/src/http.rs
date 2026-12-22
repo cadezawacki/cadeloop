@@ -34,7 +34,7 @@ use pyo3::ffi;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 use pyo3::{PyTraverseError, PyVisit};
 
 use crate::coreloop::CoreLoop;
@@ -334,12 +334,11 @@ fn ws_frame_maybe_deflated(
     // this same loop, which does not happen; if it somehow is, send plain.
     let mut slot = core.ws_deflater.try_lock().ok()?;
     let deflater = slot.get_or_insert_with(ws::Deflater::new);
-    let deflated = if payload.len() >= WS_DEFLATE_DETACH {
-        py.detach(|| deflater.message(payload))
+    if payload.len() >= WS_DEFLATE_DETACH {
+        py.detach(|| deflater.frame_message(opcode, payload))
     } else {
-        deflater.message(payload)
-    };
-    (deflated.len() < payload.len()).then(|| ws::frame_deflated(opcode, &deflated))
+        deflater.frame_message(opcode, payload)
+    }
 }
 
 /// R-087: default cap on an assembled inbound message (1009 beyond it).
@@ -729,7 +728,166 @@ pub(crate) fn date_line(net: &mut NetState, unix_secs: u64) -> &[u8] {
 // --------------------------------------------------------------------- //
 
 static EMPTY_BYTES: PyOnceLock<Py<PyBytes>> = PyOnceLock::new();
+static SLASH_BYTES: PyOnceLock<Py<PyBytes>> = PyOnceLock::new();
 static COMPLETED: PyOnceLock<Py<CompletedAwaitable>> = PyOnceLock::new();
+
+/// Cached immutable `Py<PyBytes>` for the most frequent lowercased HTTP/WS
+/// header names so `build_scope` reuses existing `bytes` objects (one INCREF)
+/// instead of allocating 4-15 `PyBytes` objects per request.
+struct HeaderBytesCache {
+    host: Py<PyBytes>,
+    user_agent: Py<PyBytes>,
+    accept: Py<PyBytes>,
+    connection: Py<PyBytes>,
+    content_type: Py<PyBytes>,
+    content_length: Py<PyBytes>,
+    accept_encoding: Py<PyBytes>,
+    accept_language: Py<PyBytes>,
+    cache_control: Py<PyBytes>,
+    cookie: Py<PyBytes>,
+    authorization: Py<PyBytes>,
+    origin: Py<PyBytes>,
+    referer: Py<PyBytes>,
+    x_forwarded_for: Py<PyBytes>,
+    x_forwarded_proto: Py<PyBytes>,
+    x_real_ip: Py<PyBytes>,
+    x_request_id: Py<PyBytes>,
+    upgrade: Py<PyBytes>,
+    sec_websocket_key: Py<PyBytes>,
+    sec_websocket_version: Py<PyBytes>,
+    sec_websocket_extensions: Py<PyBytes>,
+    sec_websocket_protocol: Py<PyBytes>,
+    if_none_match: Py<PyBytes>,
+    if_modified_since: Py<PyBytes>,
+    pragma: Py<PyBytes>,
+    te: Py<PyBytes>,
+    range: Py<PyBytes>,
+    expect: Py<PyBytes>,
+}
+
+static HEADER_BYTES: PyOnceLock<HeaderBytesCache> = PyOnceLock::new();
+
+impl HeaderBytesCache {
+    fn get(py: Python<'_>) -> &Self {
+        HEADER_BYTES.get_or_init(py, || HeaderBytesCache {
+            host: PyBytes::new(py, b"host").unbind(),
+            user_agent: PyBytes::new(py, b"user-agent").unbind(),
+            accept: PyBytes::new(py, b"accept").unbind(),
+            connection: PyBytes::new(py, b"connection").unbind(),
+            content_type: PyBytes::new(py, b"content-type").unbind(),
+            content_length: PyBytes::new(py, b"content-length").unbind(),
+            accept_encoding: PyBytes::new(py, b"accept-encoding").unbind(),
+            accept_language: PyBytes::new(py, b"accept-language").unbind(),
+            cache_control: PyBytes::new(py, b"cache-control").unbind(),
+            cookie: PyBytes::new(py, b"cookie").unbind(),
+            authorization: PyBytes::new(py, b"authorization").unbind(),
+            origin: PyBytes::new(py, b"origin").unbind(),
+            referer: PyBytes::new(py, b"referer").unbind(),
+            x_forwarded_for: PyBytes::new(py, b"x-forwarded-for").unbind(),
+            x_forwarded_proto: PyBytes::new(py, b"x-forwarded-proto").unbind(),
+            x_real_ip: PyBytes::new(py, b"x-real-ip").unbind(),
+            x_request_id: PyBytes::new(py, b"x-request-id").unbind(),
+            upgrade: PyBytes::new(py, b"upgrade").unbind(),
+            sec_websocket_key: PyBytes::new(py, b"sec-websocket-key").unbind(),
+            sec_websocket_version: PyBytes::new(py, b"sec-websocket-version").unbind(),
+            sec_websocket_extensions: PyBytes::new(py, b"sec-websocket-extensions").unbind(),
+            sec_websocket_protocol: PyBytes::new(py, b"sec-websocket-protocol").unbind(),
+            if_none_match: PyBytes::new(py, b"if-none-match").unbind(),
+            if_modified_since: PyBytes::new(py, b"if-modified-since").unbind(),
+            pragma: PyBytes::new(py, b"pragma").unbind(),
+            te: PyBytes::new(py, b"te").unbind(),
+            range: PyBytes::new(py, b"range").unbind(),
+            expect: PyBytes::new(py, b"expect").unbind(),
+        })
+    }
+
+    /// Return a new owned `*mut PyObject` (`bytes`) for a lowercased header name.
+    #[inline]
+    fn name_ptr(&self, py: Python<'_>, name: &[u8]) -> *mut ffi::PyObject {
+        let cached: Option<&Py<PyBytes>> = match name.len() {
+            2 => (name == b"te").then_some(&self.te),
+            4 => (name == b"host").then_some(&self.host),
+            5 => (name == b"range").then_some(&self.range),
+            6 => match name {
+                b"accept" => Some(&self.accept),
+                b"cookie" => Some(&self.cookie),
+                b"origin" => Some(&self.origin),
+                b"pragma" => Some(&self.pragma),
+                b"expect" => Some(&self.expect),
+                _ => None,
+            },
+            7 => match name {
+                b"referer" => Some(&self.referer),
+                b"upgrade" => Some(&self.upgrade),
+                _ => None,
+            },
+            9 => (name == b"x-real-ip").then_some(&self.x_real_ip),
+            10 => match name {
+                b"user-agent" => Some(&self.user_agent),
+                b"connection" => Some(&self.connection),
+                _ => None,
+            },
+            12 => match name {
+                b"content-type" => Some(&self.content_type),
+                b"x-request-id" => Some(&self.x_request_id),
+                _ => None,
+            },
+            13 => match name {
+                b"cache-control" => Some(&self.cache_control),
+                b"authorization" => Some(&self.authorization),
+                b"if-none-match" => Some(&self.if_none_match),
+                _ => None,
+            },
+            14 => (name == b"content-length").then_some(&self.content_length),
+            15 => match name {
+                b"accept-encoding" => Some(&self.accept_encoding),
+                b"accept-language" => Some(&self.accept_language),
+                b"x-forwarded-for" => Some(&self.x_forwarded_for),
+                _ => None,
+            },
+            17 => match name {
+                b"x-forwarded-proto" => Some(&self.x_forwarded_proto),
+                b"sec-websocket-key" => Some(&self.sec_websocket_key),
+                b"if-modified-since" => Some(&self.if_modified_since),
+                _ => None,
+            },
+            21 => (name == b"sec-websocket-version").then_some(&self.sec_websocket_version),
+            22 => (name == b"sec-websocket-protocol").then_some(&self.sec_websocket_protocol),
+            24 => (name == b"sec-websocket-extensions").then_some(&self.sec_websocket_extensions),
+            _ => None,
+        };
+        if let Some(obj) = cached {
+            return obj.clone_ref(py).into_ptr();
+        }
+        unsafe { ffi::PyBytes_FromStringAndSize(name.as_ptr().cast(), name.len() as ffi::Py_ssize_t) }
+    }
+}
+
+/// Allocate a dict sized up front for `minused` entries so inserting the
+/// known ASGI keys never triggers a table resize/rehash.
+#[inline]
+fn presized_dict<'py>(py: Python<'py>, minused: ffi::Py_ssize_t) -> PyResult<Bound<'py, PyDict>> {
+    unsafe extern "C" {
+        fn _PyDict_NewPresized(minused: ffi::Py_ssize_t) -> *mut ffi::PyObject;
+    }
+    // SAFETY: GIL held; `_PyDict_NewPresized` is a CPython `PyAPI_FUNC`
+    // exported in 3.11-3.13 returning a new dict or NULL on OOM.
+    let ptr = unsafe { _PyDict_NewPresized(minused) };
+    if ptr.is_null() {
+        return Err(PyErr::fetch(py));
+    }
+    Ok(unsafe { Bound::from_owned_ptr(py, ptr).cast_into_unchecked::<PyDict>() })
+}
+
+#[inline]
+fn empty_bytes_ptr(py: Python<'_>) -> *mut ffi::PyObject {
+    EMPTY_BYTES.get_or_init(py, || PyBytes::new(py, b"").unbind()).clone_ref(py).into_ptr()
+}
+
+#[inline]
+fn slash_bytes_obj<'py>(py: Python<'py>) -> Bound<'py, PyBytes> {
+    SLASH_BYTES.get_or_init(py, || PyBytes::new(py, b"/").unbind()).bind(py).clone()
+}
 
 fn method_obj<'py>(py: Python<'py>, m: &'static str) -> Bound<'py, PyString> {
     // R-082: common method strings are interned once.
@@ -771,13 +929,28 @@ fn percent_decode(path: &[u8]) -> std::borrow::Cow<'_, [u8]> {
 }
 
 /// The ASGI two-item form of a transport address (see `build_scope`).
+/// `wire_http` already pre-trims IPv6 tuples to `(host, port)`, so the fast
+/// path is a single refcount increment without Python `len()` / indexing.
+#[inline]
 fn asgi_addr(py: Python<'_>, addr: Option<&Py<PyAny>>) -> PyResult<Py<PyAny>> {
     let Some(addr) = addr else { return Ok(py.None()) };
-    let bound = addr.bind(py);
-    match bound.len() {
-        Ok(n) if n > 2 => Ok((bound.get_item(0)?, bound.get_item(1)?).into_pyobject(py)?.into_any().unbind()),
-        _ => Ok(addr.clone_ref(py)),
+    let ptr = addr.as_ptr();
+    if unsafe { ffi::PyTuple_CheckExact(ptr) != 0 && ffi::PyTuple_GET_SIZE(ptr) > 2 } {
+        let a = unsafe { ffi::PyTuple_GET_ITEM(ptr, 0) };
+        let b = unsafe { ffi::PyTuple_GET_ITEM(ptr, 1) };
+        let tup = unsafe { ffi::PyTuple_New(2) };
+        if tup.is_null() {
+            return Err(PyErr::fetch(py));
+        }
+        unsafe {
+            ffi::Py_INCREF(a);
+            ffi::Py_INCREF(b);
+            ffi::PyTuple_SET_ITEM(tup, 0, a);
+            ffi::PyTuple_SET_ITEM(tup, 1, b);
+            return Ok(Bound::from_owned_ptr(py, tup).unbind());
+        }
     }
+    Ok(addr.clone_ref(py))
 }
 
 fn build_scope<'py>(
@@ -789,7 +962,7 @@ fn build_scope<'py>(
     ws: bool,
     tls: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let scope = PyDict::new(py);
+    let scope = presized_dict(py, 14)?;
     if ws {
         // R-087: ASGI websocket scope — no method; ws scheme; the
         // client's offered subprotocols.
@@ -809,7 +982,7 @@ fn build_scope<'py>(
     // other loop in the process -- was told about the spec version or
     // which extensions exist. Keys and values stay interned, so only the
     // dict object itself is new.
-    let asgi = PyDict::new(py);
+    let asgi = presized_dict(py, 2)?;
     asgi.set_item(intern!(py, "version"), intern!(py, "3.0"))?;
     asgi.set_item(intern!(py, "spec_version"), intern!(py, "2.3"))?;
     scope.set_item(intern!(py, "asgi"), asgi)?;
@@ -819,7 +992,7 @@ fn build_scope<'py>(
         // nothing will ever use the feature.
         // Fresh, and so is the nested per-extension dict: sharing that
         // one would have leaked just as far.
-        let exts = PyDict::new(py);
+        let exts = presized_dict(py, 2)?;
         exts.set_item(intern!(py, "http.response.trailers"), PyDict::new(py))?;
         // Path Send: the application names a file and the server sends it
         // (`pathsend`, below). Starlette's FileResponse and StaticFiles
@@ -866,34 +1039,94 @@ fn build_scope<'py>(
     };
     // absolute-form with an empty path ("http://host?q") means "/".
     let raw_path = if raw_path.is_empty() { &b"/"[..] } else { raw_path };
-    let decoded = percent_decode(raw_path);
-    // UTF-8 as it is; anything else read as Latin-1, byte for byte.
-    match std::str::from_utf8(&decoded) {
-        Ok(s) => scope.set_item(intern!(py, "path"), s)?,
-        Err(_) => {
-            scope.set_item(intern!(py, "path"), decoded.iter().map(|&b| b as char).collect::<String>())?
+    if raw_path == b"/" {
+        scope.set_item(intern!(py, "path"), intern!(py, "/"))?;
+        scope.set_item(intern!(py, "raw_path"), slash_bytes_obj(py))?;
+    } else {
+        let decoded = percent_decode(raw_path);
+        // UTF-8 as it is; anything else read as Latin-1, byte for byte.
+        match std::str::from_utf8(&decoded) {
+            Ok(s) => scope.set_item(intern!(py, "path"), s)?,
+            Err(_) => {
+                scope.set_item(intern!(py, "path"), decoded.iter().map(|&b| b as char).collect::<String>())?
+            }
         }
+        scope.set_item(intern!(py, "raw_path"), PyBytes::new(py, raw_path))?;
     }
-    scope.set_item(intern!(py, "raw_path"), PyBytes::new(py, raw_path))?;
-    scope.set_item(intern!(py, "query_string"), PyBytes::new(py, query))?;
+    if query.is_empty() {
+        let eb = EMPTY_BYTES.get_or_init(py, || PyBytes::new(py, b"").unbind()).bind(py);
+        scope.set_item(intern!(py, "query_string"), eb)?;
+    } else {
+        scope.set_item(intern!(py, "query_string"), PyBytes::new(py, query))?;
+    }
     scope.set_item(intern!(py, "root_path"), intern!(py, ""))?;
 
-    let headers = PyList::empty(py);
-    for (name, value) in &req.headers {
+    let hcache = HeaderBytesCache::get(py);
+    let mut saw_host = false;
+    let extra_host = if authority.is_some() {
+        saw_host = req.headers_iter().any(|(n, _)| n == b"host");
+        usize::from(!saw_host)
+    } else {
+        0
+    };
+    let n_headers = req.headers_len() + extra_host;
+    let headers_ptr = unsafe { ffi::PyList_New(n_headers as ffi::Py_ssize_t) };
+    if headers_ptr.is_null() {
+        return Err(PyErr::fetch(py));
+    }
+    let headers = unsafe { Bound::from_owned_ptr(py, headers_ptr) };
+    let mut idx = 0isize;
+    for (name, value) in req.headers_iter() {
         // RFC 7230 5.4: for an absolute-form target the AUTHORITY is
         // definitive and any Host header is to be ignored. Rewriting it
         // here rather than appending keeps the scope self-consistent --
         // an application that reads Host must not see a value an
         // intermediary already declined to route on.
         let value: &[u8] = match authority {
-            Some(a) if name.as_slice() == b"host" => a,
+            Some(a) if name == b"host" => a,
             _ => value,
         };
-        headers.append(PyTuple::new(py, [PyBytes::new(py, name), PyBytes::new(py, value)])?)?;
+        let n_ptr = hcache.name_ptr(py, name);
+        let v_ptr = if value.is_empty() {
+            empty_bytes_ptr(py)
+        } else {
+            unsafe { ffi::PyBytes_FromStringAndSize(value.as_ptr().cast(), value.len() as ffi::Py_ssize_t) }
+        };
+        let tup = unsafe { ffi::PyTuple_New(2) };
+        if n_ptr.is_null() || v_ptr.is_null() || tup.is_null() {
+            unsafe {
+                ffi::Py_XDECREF(n_ptr);
+                ffi::Py_XDECREF(v_ptr);
+                ffi::Py_XDECREF(tup);
+            }
+            return Err(PyErr::fetch(py));
+        }
+        unsafe {
+            ffi::PyTuple_SET_ITEM(tup, 0, n_ptr);
+            ffi::PyTuple_SET_ITEM(tup, 1, v_ptr);
+            ffi::PyList_SET_ITEM(headers_ptr, idx, tup);
+        }
+        idx += 1;
     }
     if let Some(a) = authority {
-        if !req.headers.iter().any(|(n, _)| n.as_slice() == b"host") {
-            headers.append(PyTuple::new(py, [PyBytes::new(py, b"host"), PyBytes::new(py, a)])?)?;
+        if !saw_host {
+            let n_ptr = hcache.host.clone_ref(py).into_ptr();
+            let v_ptr =
+                unsafe { ffi::PyBytes_FromStringAndSize(a.as_ptr().cast(), a.len() as ffi::Py_ssize_t) };
+            let tup = unsafe { ffi::PyTuple_New(2) };
+            if v_ptr.is_null() || tup.is_null() {
+                unsafe {
+                    ffi::Py_DECREF(n_ptr);
+                    ffi::Py_XDECREF(v_ptr);
+                    ffi::Py_XDECREF(tup);
+                }
+                return Err(PyErr::fetch(py));
+            }
+            unsafe {
+                ffi::PyTuple_SET_ITEM(tup, 0, n_ptr);
+                ffi::PyTuple_SET_ITEM(tup, 1, v_ptr);
+                ffi::PyList_SET_ITEM(headers_ptr, idx, tup);
+            }
         }
     }
     scope.set_item(intern!(py, "headers"), headers)?;
@@ -916,7 +1149,7 @@ fn build_scope<'py>(
 
 /// R-087: one inbound WS event as its ASGI message dict.
 pub(crate) fn ws_message_dict(py: Python<'_>, m: WsMsg) -> PyResult<Py<PyAny>> {
-    let d = PyDict::new(py);
+    let d = presized_dict(py, 2)?;
     match m {
         WsMsg::Text(s) => {
             d.set_item(intern!(py, "type"), intern!(py, "websocket.receive"))?;
@@ -935,7 +1168,7 @@ pub(crate) fn ws_message_dict(py: Python<'_>, m: WsMsg) -> PyResult<Py<PyAny>> {
 }
 
 pub(crate) fn disconnect_message(py: Python<'_>) -> PyResult<Py<PyAny>> {
-    let d = PyDict::new(py);
+    let d = presized_dict(py, 1)?;
     d.set_item(intern!(py, "type"), intern!(py, "http.disconnect"))?;
     Ok(d.into_any().unbind())
 }
@@ -1048,6 +1281,21 @@ impl ValueAwaitable {
         };
         Err(stop_iteration(py, value))
     }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.value)?;
+        if let Some(taken) = &self.taken {
+            visit.call(&taken.core)?;
+        }
+        Ok(())
+    }
+
+    fn __clear__(slf: &Bound<'_, Self>) {
+        let Ok(mut this) = slf.try_borrow_mut() else { return };
+        let taken = (this.value.take(), this.taken.take());
+        drop(this);
+        drop(taken);
+    }
 }
 
 impl Drop for ValueAwaitable {
@@ -1062,13 +1310,13 @@ impl TakenMsg {
     fn into_message(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         match self {
             TakenMsg::Connect => {
-                let d = PyDict::new(py);
+                let d = presized_dict(py, 1)?;
                 d.set_item(intern!(py, "type"), intern!(py, "websocket.connect"))?;
                 Ok(d.into_any().unbind())
             }
             TakenMsg::Ws(m) => ws_message_dict(py, m),
             TakenMsg::Body(b) => {
-                let msg = PyDict::new(py);
+                let msg = presized_dict(py, 3)?;
                 msg.set_item(intern!(py, "type"), intern!(py, "http.request"))?;
                 let body_obj = if b.is_empty() {
                     EMPTY_BYTES.get_or_init(py, || PyBytes::new(py, b"").unbind()).bind(py).clone().into_any()
@@ -1253,6 +1501,10 @@ impl HttpReceive {
             }
         }
     }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.core)
+    }
 }
 
 /// Park a receive() waiter on `tid`, first pruning the ones a cancelled
@@ -1277,7 +1529,16 @@ fn park_recv_waiter_pending(
     pyloop: &Py<PyAny>,
     ws: bool,
 ) -> PyResult<(Py<PyAny>, bool)> {
-    let fut = pyloop.bind(py).call_method0(intern!(py, "create_future"))?;
+    let fut_ptr = unsafe {
+        let mut args = [pyloop.as_ptr()];
+        ffi::PyObject_VectorcallMethod(
+            intern!(py, "create_future").as_ptr(),
+            args.as_mut_ptr(),
+            1 | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
+            std::ptr::null_mut(),
+        )
+    };
+    let fut = unsafe { Bound::from_owned_ptr_or_err(py, fut_ptr)? };
     // The receive loop's case -- nothing parked yet -- in one entry: no
     // queue to take out, filter and put back.
     let store = fut.clone().unbind();
@@ -1352,7 +1613,20 @@ pub(crate) fn ws_wake(py: Python<'_>, core: &CoreLoop, tid: u64, fut: &Bound<'_,
         _ => (false, Some(stored)),
     })?;
     if queued {
-        let _ = fut.call_method1(intern!(py, "set_result"), (py.None(),));
+        unsafe {
+            let mut args = [fut.as_ptr(), py.None().as_ptr()];
+            let res = ffi::PyObject_VectorcallMethod(
+                intern!(py, "set_result").as_ptr(),
+                args.as_mut_ptr(),
+                2 | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
+                std::ptr::null_mut(),
+            );
+            if res.is_null() {
+                ffi::PyErr_Clear();
+            } else {
+                ffi::Py_DECREF(res);
+            }
+        }
     } else if unparked.is_some() {
         let msg = ws_gone_message(py, core, tid)?;
         let _ = fut.call_method1(intern!(py, "set_result"), (msg,));
@@ -1430,35 +1704,74 @@ impl WsRecv {
     fn close(&mut self, py: Python<'_>) {
         self.abandon(py);
     }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.core)?;
+        visit.call(&self.fut)
+    }
+
+    fn __clear__(slf: &Bound<'_, Self>) {
+        let Ok(mut this) = slf.try_borrow_mut() else { return };
+        let fut = this.fut.take();
+        drop(this);
+        drop(fut);
+    }
 }
 
 impl WsRecv {
     fn resume(&mut self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
         loop {
-            let Some(fut) = self.fut.as_ref().map(|f| f.clone_ref(py)) else {
+            let Some(fut_ref) = self.fut.as_ref() else {
                 return Err(PyRuntimeError::new_err("cannot reuse already awaited receive()"));
             };
-            let f = fut.bind(py);
+            let fptr = fut_ref.as_ptr();
             let done: bool = if std::mem::take(&mut self.parked_pending) {
                 false
             } else {
-                f.call_method0(intern!(py, "done"))?.extract()?
+                unsafe {
+                    let mut args = [fptr];
+                    let r = ffi::PyObject_VectorcallMethod(
+                        intern!(py, "done").as_ptr(),
+                        args.as_mut_ptr(),
+                        1 | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
+                        std::ptr::null_mut(),
+                    );
+                    if r.is_null() {
+                        return Err(PyErr::fetch(py));
+                    }
+                    let truthy = ffi::PyObject_IsTrue(r);
+                    ffi::Py_DECREF(r);
+                    if truthy < 0 {
+                        return Err(PyErr::fetch(py));
+                    }
+                    truthy != 0
+                }
             };
             if !done {
                 // Future.__await__: yield it to the task, which resumes
                 // this once it is resolved.
-                f.setattr(intern!(py, "_asyncio_future_blocking"), true)?;
+                let fut = fut_ref.clone_ref(py);
+                fut.bind(py).setattr(intern!(py, "_asyncio_future_blocking"), true)?;
                 return Ok(Some(fut));
             }
             // A cancelled waiter raises here, as awaiting it would.
-            let res = f.call_method0(intern!(py, "result"));
-            let res = match res {
-                Ok(r) if r.is_none() => None,
-                Ok(r) => Some(r.unbind()),
-                Err(e) => {
-                    self.fut = None;
-                    return Err(e);
-                }
+            let res_ptr = unsafe {
+                let mut args = [fptr];
+                ffi::PyObject_VectorcallMethod(
+                    intern!(py, "result").as_ptr(),
+                    args.as_mut_ptr(),
+                    1 | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
+                    std::ptr::null_mut(),
+                )
+            };
+            let res = if res_ptr.is_null() {
+                self.fut = None;
+                return Err(PyErr::fetch(py));
+            } else if res_ptr == py.None().as_ptr() {
+                unsafe { ffi::Py_DECREF(res_ptr) };
+                None
+            } else {
+                Some(unsafe { Bound::from_owned_ptr(py, res_ptr).unbind() })
             };
             let took = match res {
                 Some(final_msg) => Took::Value(final_msg),
@@ -1563,6 +1876,42 @@ pub struct HttpSend {
     /// matches belongs to a finished request; letting it through would
     /// splice bytes into whatever response is being written now.
     epoch: u64,
+    /// Immutable for the life of this request: avoids a `with_net` round-trip
+    /// per send just to ask whether this is HTTP or WebSocket and what HTTP
+    /// minor version to emit.
+    is_ws: bool,
+    http_minor: u8,
+    /// Cached permessage-deflate negotiation state for WebSocket connections;
+    /// flips to true on `websocket.accept` if deflate was negotiated.
+    ws_deflate: std::sync::atomic::AtomicBool,
+}
+
+/// Cold check run only when parsing/validation of a send() message fails
+/// before entering the state cell: ensures a stale retained send() still
+/// raises `ConnectionResetError` even for a malformed message.
+#[cold]
+fn stale_or_err(core: &CoreLoop, tid: u64, epoch: u64, err: PyErr) -> PyErr {
+    let stale = core
+        .with_net(|net, _| net.http_conn_mut(tid).map(|c| c.req_epoch != epoch).unwrap_or(true))
+        .unwrap_or(false);
+    if stale {
+        send_err(SendErr::Gone)
+    } else {
+        err
+    }
+}
+
+/// Post-commit in-cell bookkeeping shared by every `process_send` branch:
+/// schedules `HttpRelease` for a non-eager Task whose response just finished
+/// and reports whether write backpressure is currently over `high_water`.
+#[inline]
+fn finish_send_in_cell(net: &mut NetState, tid: u64, epoch: u64) -> bool {
+    if let Some(c) = net.http_conn_mut(tid) {
+        if !c.eager && c.task.is_some() && c.resp == RespPhase::Done && c.ws.is_none() && owns(c, epoch) {
+            net.events.push(net::NetEvent::HttpRelease { tid, epoch });
+        }
+    }
+    net::write_pressure(net, tid).map(|(queued, high, _)| queued > high).unwrap_or(false)
 }
 
 #[pymethods]
@@ -1570,46 +1919,18 @@ impl HttpSend {
     fn __call__(slf: &Bound<'_, Self>, py: Python<'_>, message: Bound<'_, PyDict>) -> PyResult<Py<PyAny>> {
         let this = slf.get();
         let core = this.core.bind(py).get();
-        // Refuse a send() from a request that has already finished: its
-        // response is complete, and the bytes would otherwise land in the
-        // CURRENT request's response stream (verified: a retained send from
-        // request 1 spliced `<LEAK>` into request 2's chunked body).
-        let stale = core.with_net(|net, _| {
-            net.http_conn_mut(this.tid).map(|c| c.req_epoch != this.epoch).unwrap_or(true)
-        })?;
-        if stale {
-            return Err(send_err(SendErr::Gone));
-        }
-        if process_send(py, core, this.tid, &message)? == Sent::FileToSend {
-            return pathsend(py, slf, &message);
+        // Fast path: validation + serialization run outside the cell, and a
+        // SINGLE `with_net` checks `req_epoch == this.epoch`, commits the
+        // message, schedules non-eager `HttpRelease`, and checks write
+        // backpressure. Any early validation error passes through
+        // `stale_or_err` so stale sends still report `ConnectionResetError`.
+        match process_send(py, core, this, &message)? {
+            Sent::FileToSend => return pathsend(py, slf, &message),
+            Sent::Done { over_pressure: false } => return Ok(completed(py).clone_ref(py).into_any()),
+            Sent::Done { over_pressure: true } => {}
         }
 
-        // R-084 write backpressure. Returning an already-completed
-        // awaitable unconditionally meant a streaming app whose only
-        // suspension point is `await send(...)` could enqueue its entire
-        // stream against a slow client -- the loop monopolised, the queue
-        // unbounded, and the configured watermarks never applied to the
-        // ASGI producer the way they apply to a Python protocol.
-        let (tid, epoch) = (this.tid, this.epoch);
-        let over = core.with_net(|net, _| {
-            // A non-eager request's Task runs on past its response out of
-            // the engine's sight (the eager driver is released where it
-            // suspends): release the connection from the event phase.
-            if let Some(c) = net.http_conn_mut(tid) {
-                if !c.eager
-                    && c.task.is_some()
-                    && c.resp == RespPhase::Done
-                    && c.ws.is_none()
-                    && owns(c, epoch)
-                {
-                    net.events.push(net::NetEvent::HttpRelease { tid, epoch });
-                }
-            }
-            net::write_pressure(net, tid).map(|(queued, high, _)| queued > high).unwrap_or(false)
-        })?;
-        if !over {
-            return Ok(completed(py).clone_ref(py).into_any());
-        }
+        // R-084 write backpressure (cold path: queue exceeded high_water).
         let pyloop = core.with_net(|net, _| net.http_conn_mut(this.tid).map(|c| c.pyloop.clone_ref(py)))?;
         let Some(pyloop) = pyloop else {
             return Ok(completed(py).clone_ref(py).into_any());
@@ -1661,6 +1982,10 @@ impl HttpSend {
         }
         Ok(fut.unbind())
     }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.core)
+    }
 }
 
 enum SendErr {
@@ -1686,15 +2011,20 @@ fn send_err(e: SendErr) -> PyErr {
 /// LF, NUL or other C0 controls. Rejecting is safe here because nothing
 /// has been committed yet — the caller turns this into the R-086
 /// RuntimeError path, which answers 500 since the response never started.
+#[inline]
 fn validate_response_header(name: &[u8], value: &[u8]) -> Result<(), String> {
     if name.is_empty() {
         return Err("empty header name".to_string());
     }
-    if let Some(&b) = name.iter().find(|&&b| !is_tchar(b)) {
-        return Err(format!("invalid byte {b:#04x} in header name"));
+    for &b in name {
+        if !is_tchar(b) {
+            return Err(format!("invalid byte {b:#04x} in header name"));
+        }
     }
-    if let Some(&b) = value.iter().find(|&&b| !is_field_vchar(b)) {
-        return Err(format!("invalid byte {b:#04x} in header value"));
+    for &b in value {
+        if !is_field_vchar(b) {
+            return Err(format!("invalid byte {b:#04x} in header value"));
+        }
     }
     Ok(())
 }
@@ -1799,7 +2129,7 @@ fn status_forbids_content_length(status: u16) -> bool {
 /// out of its own scope would be rejected.
 fn offered_subprotocols(req: &cadeloop_core::http::Request) -> Vec<String> {
     let mut out = Vec::new();
-    for (name, value) in &req.headers {
+    for (name, value) in req.headers_iter() {
         if name != b"sec-websocket-protocol" {
             continue;
         }
@@ -1823,60 +2153,293 @@ fn offered_subprotocols(req: &cadeloop_core::http::Request) -> Vec<String> {
     out
 }
 
+/// 256-entry lookup table for RFC 7230 `tchar`.
+const TCHAR_LUT: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        t[i] = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            );
+        i += 1;
+    }
+    t
+};
+
+/// 256-entry lookup table for legal field-value octets (HTAB, SP..=0x7e, obs-text).
+const FIELD_VCHAR_LUT: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        t[i] = b == b'\t' || (b >= 0x20 && b <= 0x7e) || b >= 0x80;
+        i += 1;
+    }
+    t
+};
+
 /// RFC 7230 `tchar`.
+#[inline(always)]
 fn is_tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
+    TCHAR_LUT[b as usize]
 }
 
 /// Legal inside a field value: HTAB, SP, VCHAR, and obs-text. Notably NOT
 /// CR/LF/NUL (frame forgery) or the remaining C0 controls / DEL.
+#[inline(always)]
 fn is_field_vchar(b: u8) -> bool {
-    b == b'\t' || (0x20..=0x7e).contains(&b) || b >= 0x80
+    FIELD_VCHAR_LUT[b as usize]
+}
+
+/// Stack-backed header accumulator for `http.response.start`: avoids heap
+/// allocation for response heads <= 512 bytes, spilling cleanly to a `Vec`
+/// only for larger header blocks.
+#[allow(clippy::large_enum_variant)]
+enum HeadBuf {
+    Stack { buf: [u8; 512], len: usize },
+    Heap(Vec<u8>),
+}
+
+impl HeadBuf {
+    #[inline]
+    fn new() -> Self {
+        HeadBuf::Stack { buf: [0u8; 512], len: 0 }
+    }
+
+    #[inline]
+    fn extend_from_slice(&mut self, s: &[u8]) {
+        match self {
+            HeadBuf::Stack { buf, len } => {
+                let end = *len + s.len();
+                if end <= buf.len() {
+                    buf[*len..end].copy_from_slice(s);
+                    *len = end;
+                } else {
+                    let mut v = Vec::with_capacity(end.max(1024));
+                    v.extend_from_slice(&buf[..*len]);
+                    v.extend_from_slice(s);
+                    *self = HeadBuf::Heap(v);
+                }
+            }
+            HeadBuf::Heap(v) => v.extend_from_slice(s),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            HeadBuf::Stack { buf, len } => &buf[..*len],
+            HeadBuf::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+/// Write an HTTP status line directly without allocating a `String`.
+#[inline]
+fn push_status_line(head: &mut HeadBuf, minor: u8, status: u16) {
+    if minor == 1 {
+        match status {
+            200 => return head.extend_from_slice(b"HTTP/1.1 200 OK\r\n"),
+            201 => return head.extend_from_slice(b"HTTP/1.1 201 Created\r\n"),
+            204 => return head.extend_from_slice(b"HTTP/1.1 204 No Content\r\n"),
+            301 => return head.extend_from_slice(b"HTTP/1.1 301 Moved Permanently\r\n"),
+            302 => return head.extend_from_slice(b"HTTP/1.1 302 Found\r\n"),
+            304 => return head.extend_from_slice(b"HTTP/1.1 304 Not Modified\r\n"),
+            400 => return head.extend_from_slice(b"HTTP/1.1 400 Bad Request\r\n"),
+            401 => return head.extend_from_slice(b"HTTP/1.1 401 Unauthorized\r\n"),
+            403 => return head.extend_from_slice(b"HTTP/1.1 403 Forbidden\r\n"),
+            404 => return head.extend_from_slice(b"HTTP/1.1 404 Not Found\r\n"),
+            500 => return head.extend_from_slice(b"HTTP/1.1 500 Internal Server Error\r\n"),
+            _ => {}
+        }
+    }
+    head.extend_from_slice(if minor == 0 { b"HTTP/1.0 " } else { b"HTTP/1.1 " });
+    let digits =
+        [b'0' + (status / 100) as u8, b'0' + ((status / 10) % 10) as u8, b'0' + (status % 10) as u8, b' '];
+    head.extend_from_slice(&digits);
+    head.extend_from_slice(status_text(status).as_bytes());
+    head.extend_from_slice(b"\r\n");
+}
+
+/// Append a base-10 `usize` directly onto `out` without allocating a `String`.
+#[inline]
+fn push_usize_ascii(out: &mut Vec<u8>, mut n: usize) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[i..]);
+}
+
+/// Extract `(name, value)` byte slices from one ASGI header pair without
+/// allocating `Vec<u8>`s on the common `(bytes, bytes)` / `[bytes, bytes]` shape.
+#[inline]
+fn visit_header_pair<F>(py: Python<'_>, pair_ptr: *mut ffi::PyObject, f: &mut F) -> PyResult<()>
+where
+    F: FnMut(&[u8], &[u8]) -> PyResult<()>,
+{
+    unsafe {
+        let (k, v) = if ffi::PyTuple_CheckExact(pair_ptr) != 0 && ffi::PyTuple_GET_SIZE(pair_ptr) >= 2 {
+            (ffi::PyTuple_GET_ITEM(pair_ptr, 0), ffi::PyTuple_GET_ITEM(pair_ptr, 1))
+        } else if ffi::PyList_CheckExact(pair_ptr) != 0 && ffi::PyList_GET_SIZE(pair_ptr) >= 2 {
+            (ffi::PyList_GET_ITEM(pair_ptr, 0), ffi::PyList_GET_ITEM(pair_ptr, 1))
+        } else {
+            (std::ptr::null_mut(), std::ptr::null_mut())
+        };
+        if !k.is_null() && ffi::PyBytes_CheckExact(k) != 0 && ffi::PyBytes_CheckExact(v) != 0 {
+            let ks =
+                std::slice::from_raw_parts(ffi::PyBytes_AS_STRING(k).cast::<u8>(), ffi::Py_SIZE(k) as usize);
+            let vs =
+                std::slice::from_raw_parts(ffi::PyBytes_AS_STRING(v).cast::<u8>(), ffi::Py_SIZE(v) as usize);
+            return f(ks, vs);
+        }
+    }
+    let pair = unsafe { Bound::from_borrowed_ptr(py, pair_ptr) };
+    let name: Vec<u8> = pair.get_item(0)?.extract()?;
+    let value: Vec<u8> = pair.get_item(1)?.extract()?;
+    f(&name, &value)
+}
+
+/// Iterate ASGI `headers` without allocating an iterator or `Vec<u8>`s when
+/// `headers` is a standard `list` or `tuple` of `(bytes, bytes)` pairs.
+fn visit_response_headers<F>(py: Python<'_>, headers: &Bound<'_, PyAny>, mut f: F) -> PyResult<()>
+where
+    F: FnMut(&[u8], &[u8]) -> PyResult<()>,
+{
+    let ptr = headers.as_ptr();
+    unsafe {
+        if ffi::PyList_CheckExact(ptr) != 0 {
+            let n = ffi::PyList_GET_SIZE(ptr);
+            for i in 0..n {
+                // Re-check size in case a bizarre fallback mutated the list.
+                if i >= ffi::PyList_GET_SIZE(ptr) {
+                    break;
+                }
+                let item = ffi::PyList_GET_ITEM(ptr, i);
+                visit_header_pair(py, item, &mut f)?;
+            }
+            return Ok(());
+        }
+        if ffi::PyTuple_CheckExact(ptr) != 0 {
+            let n = ffi::PyTuple_GET_SIZE(ptr);
+            for i in 0..n {
+                let item = ffi::PyTuple_GET_ITEM(ptr, i);
+                visit_header_pair(py, item, &mut f)?;
+            }
+            return Ok(());
+        }
+    }
+    for item in headers.try_iter()? {
+        let pair = item?;
+        visit_header_pair(py, pair.as_ptr(), &mut f)?;
+    }
+    Ok(())
 }
 
 /// R-086 protocol violations raise RuntimeError).
-fn process_send(py: Python<'_>, core: &CoreLoop, tid: u64, message: &Bound<'_, PyDict>) -> PyResult<Sent> {
-    let mtype: Bound<'_, PyAny> = message
-        .get_item(intern!(py, "type"))?
-        .ok_or_else(|| PyRuntimeError::new_err("ASGI message missing 'type'"))?;
-    let mtype = mtype.cast::<PyString>().map_err(PyErr::from)?;
-    let kind = mtype.to_str()?;
+fn process_send(
+    py: Python<'_>,
+    core: &CoreLoop,
+    send: &HttpSend,
+    message: &Bound<'_, PyDict>,
+) -> PyResult<Sent> {
+    let tid = send.tid;
+    let epoch = send.epoch;
+    let mtype: Bound<'_, PyAny> = match message.get_item(intern!(py, "type"))? {
+        Some(v) => v,
+        None => {
+            return Err(stale_or_err(
+                core,
+                tid,
+                epoch,
+                PyRuntimeError::new_err("ASGI message missing 'type'"),
+            ));
+        }
+    };
+    let mtype = match mtype.cast::<PyString>() {
+        Ok(s) => s,
+        Err(e) => return Err(stale_or_err(core, tid, epoch, e.into())),
+    };
+    let mptr = mtype.as_ptr();
 
-    // Some(permessage-deflate in effect) on a WebSocket connection.
-    let ws = core.with_net(|net, _| net.http_conn_mut(tid).and_then(|c| c.ws.as_ref().map(|w| w.deflate)))?;
-    if let Some(deflate) = ws {
-        return ws_send(py, core, tid, kind, message, deflate).map(|()| Sent::Done);
+    if send.is_ws {
+        let kind = if mptr == intern!(py, "websocket.send").as_ptr() {
+            "websocket.send"
+        } else if mptr == intern!(py, "websocket.accept").as_ptr() {
+            "websocket.accept"
+        } else if mptr == intern!(py, "websocket.close").as_ptr() {
+            "websocket.close"
+        } else {
+            match mtype.to_str() {
+                Ok(s) => s,
+                Err(e) => return Err(stale_or_err(core, tid, epoch, e)),
+            }
+        };
+        return ws_send(py, core, send, kind, message);
     }
 
+    let is_start = mptr == intern!(py, "http.response.start").as_ptr();
+    let is_body = !is_start && mptr == intern!(py, "http.response.body").as_ptr();
+    let kind = if is_start {
+        "http.response.start"
+    } else if is_body {
+        "http.response.body"
+    } else {
+        match mtype.to_str() {
+            Ok(s) => s,
+            Err(e) => return Err(stale_or_err(core, tid, epoch, e)),
+        }
+    };
+
     if kind == "http.response.start" {
-        let status: u16 = message
-            .get_item(intern!(py, "status"))?
-            .ok_or_else(|| PyRuntimeError::new_err("http.response.start missing 'status'"))?
-            .extract()?;
+        let status: u16 = match message.get_item(intern!(py, "status"))? {
+            Some(v) => match v.extract() {
+                Ok(s) => s,
+                Err(e) => return Err(stale_or_err(core, tid, epoch, e)),
+            },
+            None => {
+                return Err(stale_or_err(
+                    core,
+                    tid,
+                    epoch,
+                    PyRuntimeError::new_err("http.response.start missing 'status'"),
+                ));
+            }
+        };
         // A status line is three digits by grammar; anything else puts a
         // malformed start-line on the wire that clients may discard along
         // with the connection.
         if !(100..=999).contains(&status) {
-            return Err(PyRuntimeError::new_err(format!(
-                "ASGI application sent an invalid response status: {status}"
-            )));
+            return Err(stale_or_err(
+                core,
+                tid,
+                epoch,
+                PyRuntimeError::new_err(format!(
+                    "ASGI application sent an invalid response status: {status}"
+                )),
+            ));
         }
         // 1xx is INTERIM: a client keeps waiting for a final response
         // after one. This path allows a single http.response.start and
@@ -1885,10 +2448,15 @@ fn process_send(py: Python<'_>, core: &CoreLoop, tid: u64, message: &Bound<'_, P
         // this request's final one. Rejected until interim responses are
         // modelled properly.
         if (100..200).contains(&status) {
-            return Err(PyRuntimeError::new_err(format!(
-                "ASGI application sent informational status {status}; interim \
-                 responses are not supported on http.response.start"
-            )));
+            return Err(stale_or_err(
+                core,
+                tid,
+                epoch,
+                PyRuntimeError::new_err(format!(
+                    "ASGI application sent informational status {status}; interim \
+                     responses are not supported on http.response.start"
+                )),
+            ));
         }
         // Serialize caller headers OUTSIDE the cell (arbitrary Python
         // objects), then commit in-cell.
@@ -1896,26 +2464,21 @@ fn process_send(py: Python<'_>, core: &CoreLoop, tid: u64, message: &Bound<'_, P
         // uses HTTP/1.0-compatible close-delimited framing for a 1.0
         // request, but the status line said 1.1 regardless, and a strict
         // 1.0-only client may reject the higher version outright.
-        let minor = core.with_net(|net, _| net.http_conn_mut(tid).map(|c| c.active_minor).unwrap_or(1))?;
-        let mut head: Vec<u8> = Vec::with_capacity(256);
-        head.extend_from_slice(if minor == 0 { b"HTTP/1.0 " } else { b"HTTP/1.1 " });
-        head.extend_from_slice(status.to_string().as_bytes());
-        head.push(b' ');
-        head.extend_from_slice(status_text(status).as_bytes());
-        head.extend_from_slice(b"\r\n");
+        let mut head = HeadBuf::new();
+        push_status_line(&mut head, send.http_minor, status);
         let wants_trailers = match message.get_item(intern!(py, "trailers"))? {
-            Some(v) => v.is_truthy()?,
+            Some(v) => match v.is_truthy() {
+                Ok(b) => b,
+                Err(e) => return Err(stale_or_err(core, tid, epoch, e)),
+            },
             None => false,
         };
         let mut declared_length: Option<u64> = None;
         let mut saw_close = false;
         let mut saw_connection = false;
         if let Some(headers) = message.get_item(intern!(py, "headers"))? {
-            for item in headers.try_iter()? {
-                let pair = item?;
-                let name: Vec<u8> = pair.get_item(0)?.extract()?;
-                let value: Vec<u8> = pair.get_item(1)?.extract()?;
-                if let Err(why) = validate_response_header(&name, &value) {
+            let parsed_headers = visit_response_headers(py, &headers, |name, value| {
+                if let Err(why) = validate_response_header(name, value) {
                     return Err(PyRuntimeError::new_err(format!(
                         "ASGI application sent an invalid response header: {why}"
                     )));
@@ -1932,7 +2495,7 @@ fn process_send(py: Python<'_>, core: &CoreLoop, tid: u64, message: &Bound<'_, P
                     // representation a 200 would have carried. Stripping
                     // it discards valid cache metadata, which my first
                     // pass at this did.
-                    continue;
+                    return Ok(());
                 }
                 if name.eq_ignore_ascii_case(b"content-length") {
                     // Parsed, not merely noted: the body path enforces it,
@@ -1965,7 +2528,7 @@ fn process_send(py: Python<'_>, core: &CoreLoop, tid: u64, message: &Bound<'_, P
                     // a smuggling vector (RFC 9112 6.3), even when they
                     // agree.
                     if declared_length.replace(n).is_some() {
-                        continue;
+                        return Ok(());
                     }
                 }
                 if name.eq_ignore_ascii_case(b"transfer-encoding") {
@@ -1973,55 +2536,82 @@ fn process_send(py: Python<'_>, core: &CoreLoop, tid: u64, message: &Bound<'_, P
                     // app-supplied `chunked` through would either pair it
                     // with our content-length or duplicate our own header,
                     // and the body bytes are not chunk-framed either way.
-                    continue;
+                    return Ok(());
                 }
                 if name.eq_ignore_ascii_case(b"connection") {
                     saw_connection = true;
                     // An option such as x-close-id must not end the pipeline.
-                    saw_close |= has_token(&value, b"close");
+                    saw_close |= has_token(value, b"close");
                 }
                 if name.eq_ignore_ascii_case(b"date") || name.eq_ignore_ascii_case(b"server") {
-                    continue; // ours (R-084)
+                    return Ok(()); // ours (R-084)
                 }
-                head.extend_from_slice(&name);
+                head.extend_from_slice(name);
                 head.extend_from_slice(b": ");
-                head.extend_from_slice(&value);
+                head.extend_from_slice(value);
                 head.extend_from_slice(b"\r\n");
+                Ok(())
+            });
+            if let Err(e) = parsed_headers {
+                return Err(stale_or_err(core, tid, epoch, e));
             }
         }
         head.extend_from_slice(b"server: cadeloop\r\n");
-        core.with_net(|net, reactor| {
-            let unix = {
-                let now_ns = reactor.time_cached();
-                net.unix_now_secs(now_ns)
-            };
-            head.extend_from_slice(date_line(net, unix));
-            let Some(conn) = net.http_conn_mut(tid) else { return Err(SendErr::Gone) };
-            if conn.resp != RespPhase::Idle {
-                return Err(SendErr::Proto("http.response.start sent twice"));
-            }
-            conn.resp_head = std::mem::take(&mut head);
-            conn.resp_trailers = wants_trailers;
-            conn.resp_started_with_length = declared_length.is_some();
-            conn.resp_declared_length = declared_length;
-            conn.resp_body_sent = 0;
-            conn.resp_bodyless = status_forbids_body(status);
-            conn.resp_empty = status_requires_empty_body(status);
-            if saw_close {
-                conn.keep_alive = false;
-            }
-            conn.resp_app_connection = saw_connection;
-            conn.resp = RespPhase::Started;
-            conn.log_status = status;
-            Ok(())
-        })?
-        .map_err(send_err)?;
-        return Ok(Sent::Done);
+        let head_slice = head.as_slice();
+        let over = core
+            .with_net(|net, reactor| {
+                let unix = {
+                    let now_ns = reactor.time_cached();
+                    net.unix_now_secs(now_ns)
+                };
+                // Copy into a pooled buffer so start -> body -> on_send_done
+                // runs with zero heap allocations in steady state.
+                let date_len = date_line(net, unix).len();
+                let mut buf = net.take_write_buf(head_slice.len() + date_len + 64);
+                buf.extend_from_slice(head_slice);
+                buf.extend_from_slice(date_line(net, unix));
+                let Some(entry) = net.transports.get_mut(&tid) else {
+                    net.put_write_buf(buf);
+                    return Err(SendErr::Gone);
+                };
+                let net::ProtoKind::Http(conn) = &mut entry.proto else {
+                    net.put_write_buf(buf);
+                    return Err(SendErr::Gone);
+                };
+                if conn.req_epoch != epoch {
+                    net.put_write_buf(buf);
+                    return Err(SendErr::Gone);
+                }
+                if conn.resp != RespPhase::Idle {
+                    net.put_write_buf(buf);
+                    return Err(SendErr::Proto("http.response.start sent twice"));
+                }
+                conn.resp_head = buf;
+                conn.resp_trailers = wants_trailers;
+                conn.resp_started_with_length = declared_length.is_some();
+                conn.resp_declared_length = declared_length;
+                conn.resp_body_sent = 0;
+                conn.resp_bodyless = status_forbids_body(status);
+                conn.resp_empty = status_requires_empty_body(status);
+                if saw_close {
+                    conn.keep_alive = false;
+                }
+                conn.resp_app_connection = saw_connection;
+                conn.resp = RespPhase::Started;
+                conn.log_status = status;
+                let staged = conn.tls.as_ref().map(|t| t.staged.len()).unwrap_or(0);
+                Ok(entry.queued_bytes + staged > entry.high_water)
+            })?
+            .map_err(send_err)?;
+        return Ok(Sent::Done { over_pressure: over });
     }
 
     if kind == "http.response.body" {
         let more = match message.get_item(intern!(py, "more_body"))? {
-            Some(v) => v.is_truthy()?,
+            Some(v) => match v.is_truthy() {
+                Ok(b) => b,
+                Err(e) => return Err(stale_or_err(core, tid, epoch, e)),
+            },
             None => false,
         };
         // Borrowed from the bytes object (the GIL is held for as long as
@@ -2037,201 +2627,218 @@ fn process_send(py: Python<'_>, core: &CoreLoop, tid: u64, message: &Bound<'_, P
                     bytes_obj = Some(b);
                     b.as_bytes()
                 }
-                Err(_) => {
-                    owned = v.extract()?;
-                    &owned
-                }
+                Err(_) => match v.extract() {
+                    Ok(vec) => {
+                        owned = vec;
+                        &owned
+                    }
+                    Err(e) => return Err(stale_or_err(core, tid, epoch, e)),
+                },
             },
             _ => &[],
         };
-        core.with_net(|net, reactor| {
-            let backend = reactor.backend_mut();
-            let Some(conn) = net.http_conn_mut(tid) else { return Err(SendErr::Gone) };
-            // A large body is not copied at all: the head (and any chunk
-            // framing) is queued as before, and the kernel reads the body
-            // out of the application's own bytes object, which the write
-            // queue holds until it has (`http_enqueue_retained`). Copied
-            // behind the head, a 64 KiB response paid for a 64 KiB buffer
-            // and a memcpy into it -- a tenth of the server's CPU -- to
-            // carry bytes that were already sitting still in memory. Not
-            // under TLS, whose output is encrypted out of a staging buffer.
-            let retain = bytes_obj.filter(|_| body.len() >= net::HTTP_BODY_RETAIN_MIN && conn.tls.is_none());
-            // Set where a branch below leaves the body out of `out`, to be
-            // queued by reference behind it; `post` is what follows the
-            // body on the wire then (chunk framing).
-            let mut by_ref = false;
-            let mut post: &'static [u8] = b"";
-            match conn.resp {
-                RespPhase::Idle => Err(SendErr::Proto("http.response.body before http.response.start")),
-                RespPhase::Done => Err(SendErr::Proto("http.response.body after the response completed")),
-                RespPhase::AwaitingTrailers => Err(SendErr::Proto(
-                    "http.response.body after the body completed; send http.response.trailers",
-                )),
-                RespPhase::Started => {
-                    // A message the declared length refuses leaves the
-                    // response as it was. Checked after the head had been
-                    // taken, the refusal dropped the head: an application
-                    // that caught the error and sent a body that did fit
-                    // put that body on the wire with no status line or
-                    // headers in front of it.
-                    if let Some(e) = length_mismatch(conn, body.len() as u64, !more) {
-                        return Err(e);
+        let over = core
+            .with_net(|net, reactor| {
+                let backend = reactor.backend_mut();
+                let Some(conn) = net.http_conn_mut(tid) else { return Err(SendErr::Gone) };
+                if conn.req_epoch != epoch {
+                    return Err(SendErr::Gone);
+                }
+                // A large body is not copied at all: the head (and any chunk
+                // framing) is queued as before, and the kernel reads the body
+                // out of the application's own bytes object, which the write
+                // queue holds until it has (`http_enqueue_retained`). Copied
+                // behind the head, a 64 KiB response paid for a 64 KiB buffer
+                // and a memcpy into it -- a tenth of the server's CPU -- to
+                // carry bytes that were already sitting still in memory. Not
+                // under TLS, whose output is encrypted out of a staging buffer.
+                let retain =
+                    bytes_obj.filter(|_| body.len() >= net::HTTP_BODY_RETAIN_MIN && conn.tls.is_none());
+                // Set where a branch below leaves the body out of `out`, to be
+                // queued by reference behind it; `post` is what follows the
+                // body on the wire then (chunk framing).
+                let mut by_ref = false;
+                let mut post: &'static [u8] = b"";
+                match conn.resp {
+                    RespPhase::Idle => {
+                        return Err(SendErr::Proto("http.response.body before http.response.start"))
                     }
-                    // First body chunk decides the framing (R-084).
-                    let mut out = std::mem::take(&mut conn.resp_head);
-                    // Framing headers and the chunk-size line need < 64.
-                    out.reserve(if retain.is_some() { 64 } else { body.len() + 64 });
-                    let saw_length = conn.resp_started_with_length;
-                    // A bodyless status must not carry body bytes AND must
-                    // not carry framing headers: a client reading a 204/304
-                    // starts the next response immediately, so a stray
-                    // content-length/chunked header (or body) desynchronizes
-                    // the keep-alive stream.
-                    let bodyless = conn.resp_bodyless;
-                    let empty = conn.resp_empty;
-                    let head_req = conn.active_head || bodyless || empty;
-                    let minor = conn.active_minor;
-                    // A 205 frames up front even when the application
-                    // means to stream: it is not in rule 1's self-framing
-                    // set, so the client needs an explicit length, and no
-                    // body byte will ever follow to justify chunked.
-                    // Trailers ride in the chunked terminator and nowhere
-                    // else, so a promised-trailers response has to stream
-                    // even when the body arrives in one message.
-                    let trailers = conn.resp_trailers && !head_req && minor >= 1 && !saw_length;
-                    if (!more && !trailers) || empty {
-                        if !saw_length && !bodyless {
-                            out.extend_from_slice(b"content-length: ");
-                            let framed = if empty { 0 } else { body.len() };
-                            out.extend_from_slice(framed.to_string().as_bytes());
-                            out.extend_from_slice(b"\r\n");
+                    RespPhase::Done => {
+                        return Err(SendErr::Proto("http.response.body after the response completed"))
+                    }
+                    RespPhase::AwaitingTrailers => {
+                        return Err(SendErr::Proto(
+                            "http.response.body after the body completed; send http.response.trailers",
+                        ));
+                    }
+                    RespPhase::Started => {
+                        // A message the declared length refuses leaves the
+                        // response as it was. Checked after the head had been
+                        // taken, the refusal dropped the head: an application
+                        // that caught the error and sent a body that did fit
+                        // put that body on the wire with no status line or
+                        // headers in front of it.
+                        if let Some(e) = length_mismatch(conn, body.len() as u64, !more) {
+                            return Err(e);
                         }
-                        announce_keep_alive_10(conn, &mut out);
-                        out.extend_from_slice(b"\r\n");
-                        if !head_req {
-                            if retain.is_some() {
-                                by_ref = true;
-                            } else {
-                                out.extend_from_slice(body);
+                        // First body chunk decides the framing (R-084).
+                        let mut out = std::mem::take(&mut conn.resp_head);
+                        // Framing headers and the chunk-size line need < 64.
+                        out.reserve(if retain.is_some() { 64 } else { body.len() + 64 });
+                        let saw_length = conn.resp_started_with_length;
+                        // A bodyless status must not carry body bytes AND must
+                        // not carry framing headers: a client reading a 204/304
+                        // starts the next response immediately, so a stray
+                        // content-length/chunked header (or body) desynchronizes
+                        // the keep-alive stream.
+                        let bodyless = conn.resp_bodyless;
+                        let empty = conn.resp_empty;
+                        let head_req = conn.active_head || bodyless || empty;
+                        let minor = conn.active_minor;
+                        // A 205 frames up front even when the application
+                        // means to stream: it is not in rule 1's self-framing
+                        // set, so the client needs an explicit length, and no
+                        // body byte will ever follow to justify chunked.
+                        // Trailers ride in the chunked terminator and nowhere
+                        // else, so a promised-trailers response has to stream
+                        // even when the body arrives in one message.
+                        let trailers = conn.resp_trailers && !head_req && minor >= 1 && !saw_length;
+                        if (!more && !trailers) || empty {
+                            if !saw_length && !bodyless {
+                                out.extend_from_slice(b"content-length: ");
+                                let framed = if empty { 0 } else { body.len() };
+                                push_usize_ascii(&mut out, framed);
+                                out.extend_from_slice(b"\r\n");
                             }
-                        }
-                        conn.resp_body_sent = if head_req { 0 } else { body.len() as u64 };
-                        if more {
+                            announce_keep_alive_10(conn, &mut out);
+                            out.extend_from_slice(b"\r\n");
+                            if !head_req {
+                                if retain.is_some() {
+                                    by_ref = true;
+                                } else {
+                                    out.extend_from_slice(body);
+                                }
+                            }
+                            conn.resp_body_sent = if head_req { 0 } else { body.len() as u64 };
+                            if more {
+                                conn.raw_stream = true;
+                                conn.resp = RespPhase::Streaming;
+                            } else {
+                                conn.resp = RespPhase::Done;
+                            }
+                        } else if !trailers && (saw_length || head_req || minor == 0) {
+                            // Raw streaming: caller-framed (their CL), a HEAD
+                            // response (no body bytes at all), or HTTP/1.0
+                            // (close-delimited — chunked needs 1.1).
+                            if minor == 0 && !saw_length && !head_req {
+                                // Close-delimited only when the body length is
+                                // genuinely implicit; HEAD and bodyless statuses
+                                // are self-framing, so the connection survives.
+                                conn.keep_alive = false;
+                            }
+                            announce_keep_alive_10(conn, &mut out);
+                            out.extend_from_slice(b"\r\n");
+                            if !head_req {
+                                if retain.is_some() {
+                                    by_ref = true;
+                                } else {
+                                    out.extend_from_slice(body);
+                                }
+                            }
+                            conn.resp_body_sent = body.len() as u64;
                             conn.raw_stream = true;
                             conn.resp = RespPhase::Streaming;
                         } else {
-                            conn.resp = RespPhase::Done;
-                        }
-                    } else if !trailers && (saw_length || head_req || minor == 0) {
-                        // Raw streaming: caller-framed (their CL), a HEAD
-                        // response (no body bytes at all), or HTTP/1.0
-                        // (close-delimited — chunked needs 1.1).
-                        if minor == 0 && !saw_length && !head_req {
-                            // Close-delimited only when the body length is
-                            // genuinely implicit; HEAD and bodyless statuses
-                            // are self-framing, so the connection survives.
-                            conn.keep_alive = false;
-                        }
-                        announce_keep_alive_10(conn, &mut out);
-                        out.extend_from_slice(b"\r\n");
-                        if !head_req {
+                            out.extend_from_slice(b"transfer-encoding: chunked\r\n\r\n");
                             if retain.is_some() {
+                                push_chunk_size(&mut out, body.len());
                                 by_ref = true;
+                                post = b"\r\n";
+                            } else if !body.is_empty() {
+                                push_chunk(&mut out, body);
+                            }
+                            conn.raw_stream = false;
+                            conn.resp_body_sent = body.len() as u64;
+                            conn.resp = if !more {
+                                // Body done in one message, but the terminator
+                                // waits for the trailers it has to carry.
+                                RespPhase::AwaitingTrailers
                             } else {
-                                out.extend_from_slice(body);
+                                RespPhase::Streaming
+                            };
+                        }
+                        enqueue_body(py, net, backend, tid, out, retain.filter(|_| by_ref), post);
+                        release_after_response(net, tid);
+                    }
+                    RespPhase::Streaming => {
+                        // (Before anything is counted, as above: a refused
+                        // message is not part of the body.)
+                        let sent = conn.resp_body_sent.saturating_add(body.len() as u64);
+                        if let Some(e) = length_mismatch(conn, sent, !more) {
+                            return Err(e);
+                        }
+                        let raw = conn.raw_stream;
+                        let head_req = conn.active_head || conn.resp_bodyless || conn.resp_empty;
+                        let trailers = conn.resp_trailers;
+                        conn.resp_body_sent = sent;
+                        let mut finish_chunked = false;
+                        if !more {
+                            if !raw && !head_req && trailers {
+                                // Terminator withheld: it and the trailer
+                                // fields are one unit on the wire.
+                                conn.resp = RespPhase::AwaitingTrailers;
+                            } else {
+                                finish_chunked = !raw && !head_req;
+                                conn.resp = RespPhase::Done;
                             }
                         }
-                        conn.resp_body_sent = body.len() as u64;
-                        conn.raw_stream = true;
-                        conn.resp = RespPhase::Streaming;
-                    } else {
-                        out.extend_from_slice(b"transfer-encoding: chunked\r\n\r\n");
-                        if retain.is_some() {
-                            push_chunk_size(&mut out, body.len());
+                        let cap = if retain.is_some() { 16 } else { body.len() + 16 };
+                        let mut out = net.take_write_buf(cap);
+                        if head_req {
+                            // body bytes suppressed
+                        } else if retain.is_some() {
                             by_ref = true;
-                            post = b"\r\n";
+                            if !raw {
+                                push_chunk_size(&mut out, body.len());
+                                post = b"\r\n";
+                            }
+                        } else if raw {
+                            out.extend_from_slice(body);
                         } else if !body.is_empty() {
                             push_chunk(&mut out, body);
                         }
-                        conn.raw_stream = false;
-                        conn.resp_body_sent = body.len() as u64;
-                        conn.resp = if !more {
-                            // Body done in one message, but the terminator
-                            // waits for the trailers it has to carry.
-                            RespPhase::AwaitingTrailers
-                        } else {
-                            RespPhase::Streaming
-                        };
-                    }
-                    enqueue_body(py, net, backend, tid, out, retain.filter(|_| by_ref), post);
-                    release_after_response(net, tid);
-                    Ok(())
-                }
-                RespPhase::Streaming => {
-                    // (Before anything is counted, as above: a refused
-                    // message is not part of the body.)
-                    let sent = conn.resp_body_sent.saturating_add(body.len() as u64);
-                    if let Some(e) = length_mismatch(conn, sent, !more) {
-                        return Err(e);
-                    }
-                    let raw = conn.raw_stream;
-                    let head_req = conn.active_head || conn.resp_bodyless || conn.resp_empty;
-                    let mut out = Vec::with_capacity(if retain.is_some() { 16 } else { body.len() + 16 });
-                    if head_req {
-                        // body bytes suppressed
-                    } else if retain.is_some() {
-                        by_ref = true;
-                        if !raw {
-                            push_chunk_size(&mut out, body.len());
-                            post = b"\r\n";
-                        }
-                    } else if raw {
-                        out.extend_from_slice(body);
-                    } else if !body.is_empty() {
-                        push_chunk(&mut out, body);
-                    }
-                    conn.resp_body_sent = sent;
-                    if !more {
-                        if !raw && !head_req && conn.resp_trailers {
-                            // Terminator withheld: it and the trailer
-                            // fields are one unit on the wire.
-                            conn.resp = RespPhase::AwaitingTrailers;
-                        } else {
-                            if !raw && !head_req {
-                                if by_ref {
-                                    // Behind the body, which `out` precedes.
-                                    post = b"\r\n0\r\n\r\n";
-                                } else {
-                                    out.extend_from_slice(b"0\r\n\r\n");
-                                }
+                        if finish_chunked {
+                            if by_ref {
+                                // Behind the body, which `out` precedes.
+                                post = b"\r\n0\r\n\r\n";
+                            } else {
+                                out.extend_from_slice(b"0\r\n\r\n");
                             }
-                            conn.resp = RespPhase::Done;
                         }
+                        enqueue_body(py, net, backend, tid, out, retain.filter(|_| by_ref), post);
+                        release_after_response(net, tid);
                     }
-                    enqueue_body(py, net, backend, tid, out, retain.filter(|_| by_ref), post);
-                    release_after_response(net, tid);
-                    Ok(())
                 }
-            }
-        })?
-        .map_err(send_err)?;
-        return Ok(Sent::Done);
+                Ok(finish_send_in_cell(net, tid, epoch))
+            })?
+            .map_err(send_err)?;
+        return Ok(Sent::Done { over_pressure: over });
     }
 
     if kind == "http.response.trailers" {
         let more = match message.get_item(intern!(py, "more_trailers"))? {
-            Some(v) => v.is_truthy()?,
+            Some(v) => match v.is_truthy() {
+                Ok(b) => b,
+                Err(e) => return Err(stale_or_err(core, tid, epoch, e)),
+            },
             None => false,
         };
         let mut fields: Vec<u8> = Vec::new();
         if let Some(headers) = message.get_item(intern!(py, "headers"))? {
-            for item in headers.try_iter()? {
-                let pair = item?;
-                let name: Vec<u8> = pair.get_item(0)?.extract()?;
-                let value: Vec<u8> = pair.get_item(1)?.extract()?;
+            let parsed_trailers = visit_response_headers(py, &headers, |name, value| {
                 // Same guard as the response head: a CR/LF here would
                 // forge the end of the message and start a new one.
-                if let Err(why) = validate_response_header(&name, &value) {
+                if let Err(why) = validate_response_header(name, value) {
                     return Err(PyRuntimeError::new_err(format!(
                         "ASGI application sent an invalid trailer: {why}"
                     )));
@@ -2239,69 +2846,87 @@ fn process_send(py: Python<'_>, core: &CoreLoop, tid: u64, message: &Bound<'_, P
                 // RFC 7230 4.1.2 forbids these in trailers: a recipient
                 // that merges trailers into the header set would otherwise
                 // have its framing or routing decided after the fact.
-                if is_forbidden_trailer(&name) {
+                if is_forbidden_trailer(name) {
                     return Err(PyRuntimeError::new_err(format!(
                         "ASGI application sent a trailer that is not allowed in trailers: {}",
-                        String::from_utf8_lossy(&name)
+                        String::from_utf8_lossy(name)
                     )));
                 }
-                fields.extend_from_slice(&name);
+                fields.extend_from_slice(name);
                 fields.extend_from_slice(b": ");
-                fields.extend_from_slice(&value);
+                fields.extend_from_slice(value);
                 fields.extend_from_slice(b"\r\n");
+                Ok(())
+            });
+            if let Err(e) = parsed_trailers {
+                return Err(stale_or_err(core, tid, epoch, e));
             }
         }
-        core.with_net(|net, reactor| {
-            let backend = reactor.backend_mut();
-            let Some(conn) = net.http_conn_mut(tid) else { return Err(SendErr::Gone) };
-            if conn.resp == RespPhase::Done && conn.resp_trailers {
-                // Promised in http.response.start and sent as the extension
-                // requires, on a response that has no place for them: to a
-                // HEAD request, to an HTTP/1.0 client, or behind a declared
-                // content-length (trailers ride in the chunked terminator
-                // and nowhere else). The response is complete; they are
-                // dropped. Refusing them raised in an application that had
-                // done nothing wrong.
-                return Ok(());
-            }
-            if conn.resp != RespPhase::AwaitingTrailers {
-                return Err(SendErr::Proto(
-                    "http.response.trailers without a preceding body that promised them",
-                ));
-            }
-            let mut out = Vec::with_capacity(fields.len() + 8);
-            if conn.trailers_started {
-                out.extend_from_slice(&fields);
-            } else {
-                // The terminating zero-length chunk introduces the
-                // trailer section; it was withheld until now.
-                conn.trailers_started = true;
-                out.extend_from_slice(b"0\r\n");
-                out.extend_from_slice(&fields);
-            }
-            if !more {
-                out.extend_from_slice(b"\r\n");
-                conn.resp = RespPhase::Done;
-            }
-            net::http_enqueue(py, net, backend, tid, out);
-            release_after_response(net, tid);
-            Ok(())
-        })?
-        .map_err(send_err)?;
-        return Ok(Sent::Done);
+        let over = core
+            .with_net(|net, reactor| {
+                let backend = reactor.backend_mut();
+                let Some(conn) = net.http_conn_mut(tid) else { return Err(SendErr::Gone) };
+                if conn.req_epoch != epoch {
+                    return Err(SendErr::Gone);
+                }
+                if conn.resp == RespPhase::Done && conn.resp_trailers {
+                    // Promised in http.response.start and sent as the extension
+                    // requires, on a response that has no place for them: to a
+                    // HEAD request, to an HTTP/1.0 client, or behind a declared
+                    // content-length (trailers ride in the chunked terminator
+                    // and nowhere else). The response is complete; they are
+                    // dropped. Refusing them raised in an application that had
+                    // done nothing wrong.
+                    return Ok(finish_send_in_cell(net, tid, epoch));
+                }
+                if conn.resp != RespPhase::AwaitingTrailers {
+                    return Err(SendErr::Proto(
+                        "http.response.trailers without a preceding body that promised them",
+                    ));
+                }
+                let mut out = Vec::with_capacity(fields.len() + 8);
+                if conn.trailers_started {
+                    out.extend_from_slice(&fields);
+                } else {
+                    // The terminating zero-length chunk introduces the
+                    // trailer section; it was withheld until now.
+                    conn.trailers_started = true;
+                    out.extend_from_slice(b"0\r\n");
+                    out.extend_from_slice(&fields);
+                }
+                if !more {
+                    out.extend_from_slice(b"\r\n");
+                    conn.resp = RespPhase::Done;
+                }
+                net::http_enqueue(py, net, backend, tid, out);
+                release_after_response(net, tid);
+                Ok(finish_send_in_cell(net, tid, epoch))
+            })?
+            .map_err(send_err)?;
+        return Ok(Sent::Done { over_pressure: over });
     }
 
     if kind == "http.response.pathsend" {
+        let stale =
+            core.with_net(|net, _| net.http_conn_mut(tid).map(|c| c.req_epoch != epoch).unwrap_or(true))?;
+        if stale {
+            return Err(send_err(SendErr::Gone));
+        }
         return Ok(Sent::FileToSend);
     }
-    Err(PyRuntimeError::new_err(format!("unsupported ASGI message type: {mtype}")))
+    Err(stale_or_err(
+        core,
+        tid,
+        epoch,
+        PyRuntimeError::new_err(format!("unsupported ASGI message type: {mtype}")),
+    ))
 }
 
 /// What `process_send` did with a message.
 #[derive(PartialEq, Eq)]
 enum Sent {
     /// Handled: validated, serialized, queued.
-    Done,
+    Done { over_pressure: bool },
     /// An `http.response.pathsend`: the caller sends the file.
     FileToSend,
 }
@@ -2406,10 +3031,22 @@ fn push_chunk(out: &mut Vec<u8>, body: &[u8]) {
 }
 
 /// The chunk-size line that opens a chunk of `len` bytes.
-fn push_chunk_size(out: &mut Vec<u8>, len: usize) {
-    use std::io::Write;
-    // Writing to a Vec cannot fail.
-    let _ = write!(out, "{len:x}\r\n");
+#[inline]
+fn push_chunk_size(out: &mut Vec<u8>, mut len: usize) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 18];
+    let mut i = 16;
+    buf[16] = b'\r';
+    buf[17] = b'\n';
+    loop {
+        i -= 1;
+        buf[i] = HEX[len & 0xf];
+        len >>= 4;
+        if len == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[i..]);
 }
 
 /// Queue one `http.response.body`'s wire bytes: `out`, then -- when the
@@ -2477,23 +3114,30 @@ impl TlsState {
         TlsState { session, handshaking: true, staged: Vec::new(), close_after: false, shutdown_sent: false }
     }
 
-    /// Encrypt `data` here, in the cell, if this is a rustls session that
-    /// can send now (handshake done, nothing staged ahead of it, no
-    /// `close_notify` sent): the ciphertext, and whether some of `data`
-    /// was left staged for a flush to settle. `None`: stage it all.
     #[cfg(feature = "rustls")]
-    pub(crate) fn encrypt_now(&mut self, data: &[u8]) -> Option<(Vec<u8>, bool)> {
+    #[inline]
+    pub(crate) fn can_encrypt_now(&self) -> bool {
+        !self.handshaking
+            && self.staged.is_empty()
+            && !self.shutdown_sent
+            && matches!(self.session, TlsSession::Rustls(_))
+    }
+
+    /// Encrypt `data` directly into caller-supplied pooled `out` buffer here,
+    /// in the cell, if this is a rustls session ready to send now. Returns
+    /// `Some(rest_staged)` on inline encryption, `None` to stage all.
+    #[cfg(feature = "rustls")]
+    pub(crate) fn encrypt_now_into(&mut self, data: &[u8], out: &mut Vec<u8>) -> Option<bool> {
         if self.handshaking || !self.staged.is_empty() || self.shutdown_sent {
             return None;
         }
         let TlsSession::Rustls(sess) = &mut self.session else { return None };
-        let mut out = Vec::with_capacity(data.len() + data.len() / 256 + 64);
-        let taken = crate::rustls_tls::encrypt(sess, data, &mut out);
+        let taken = crate::rustls_tls::encrypt(sess, data, out);
         let rest = taken < data.len();
         if rest {
             self.staged.extend_from_slice(&data[taken..]);
         }
-        Some((out, rest))
+        Some(rest)
     }
 }
 
@@ -3010,16 +3654,20 @@ fn tls_send_close_notify(
 fn ws_send(
     py: Python<'_>,
     core: &CoreLoop,
-    tid: u64,
+    send: &HttpSend,
     kind: &str,
     message: &Bound<'_, PyDict>,
-    deflate: bool,
-) -> PyResult<()> {
+) -> PyResult<Sent> {
     use cadeloop_core::ws;
+    let tid = send.tid;
+    let epoch = send.epoch;
     match kind {
         "websocket.accept" => {
             let subprotocol: Option<String> = match message.get_item(intern!(py, "subprotocol"))? {
-                Some(v) if !v.is_none() => Some(v.extract()?),
+                Some(v) if !v.is_none() => match v.extract() {
+                    Ok(s) => Some(s),
+                    Err(e) => return Err(stale_or_err(core, tid, epoch, e)),
+                },
                 _ => None,
             };
             // The 101 is a real HTTP response head, so it needs the same
@@ -3029,21 +3677,27 @@ fn ws_send(
             // leaves `wsc.accepted` clear and the app can retry.
             if let Some(sp) = &subprotocol {
                 if let Err(why) = validate_response_header(b"sec-websocket-protocol", sp.as_bytes()) {
-                    return Err(PyRuntimeError::new_err(format!(
-                        "websocket.accept sent an invalid subprotocol: {why}"
-                    )));
+                    return Err(stale_or_err(
+                        core,
+                        tid,
+                        epoch,
+                        PyRuntimeError::new_err(format!(
+                            "websocket.accept sent an invalid subprotocol: {why}"
+                        )),
+                    ));
                 }
                 // RFC 6455 4.1: the selected subprotocol must be one the
                 // client offered. Sending an unoffered one produced a
                 // handshake that looked clean here and made browsers fail
                 // the connection immediately -- a disconnect with nothing
                 // on the server side to explain it.
-                let offered = core.with_net(|net, _| {
-                    net.http_conn_mut(tid)
-                        .and_then(|c| c.ws.as_ref())
-                        .map(|w| w.offered.clone())
-                        .unwrap_or_default()
+                let offered = core.with_net(|net, _| match net.http_conn_mut(tid) {
+                    Some(c) if c.req_epoch == epoch => {
+                        Ok(c.ws.as_ref().map(|w| w.offered.clone()).unwrap_or_default())
+                    }
+                    _ => Err(SendErr::Gone),
                 })?;
+                let offered = offered.map_err(send_err)?;
                 if !offered.iter().any(|o| o == sp) {
                     return Err(PyRuntimeError::new_err(format!(
                         "websocket.accept selected subprotocol {sp:?}, which the client \
@@ -3053,11 +3707,8 @@ fn ws_send(
             }
             let mut extra: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
             if let Some(headers) = message.get_item(intern!(py, "headers"))? {
-                for item in headers.try_iter()? {
-                    let pair = item?;
-                    let name: Vec<u8> = pair.get_item(0)?.extract()?;
-                    let value: Vec<u8> = pair.get_item(1)?.extract()?;
-                    if let Err(why) = validate_response_header(&name, &value) {
+                let parsed = visit_response_headers(py, &headers, |name, value| {
+                    if let Err(why) = validate_response_header(name, value) {
                         return Err(PyRuntimeError::new_err(format!(
                             "websocket.accept sent an invalid response header: {why}"
                         )));
@@ -3073,7 +3724,7 @@ fn ws_send(
                         return Err(PyRuntimeError::new_err(format!(
                             "websocket.accept may not set {:?}; it is part of the handshake \
                              the server generates (use 'subprotocol' to select one)",
-                            String::from_utf8_lossy(&name)
+                            String::from_utf8_lossy(name)
                         )));
                     }
                     // Extensions are negotiated, not declared, and by the
@@ -3094,13 +3745,20 @@ fn ws_send(
                              reserved bit",
                         ));
                     }
-                    extra.push((name, value));
+                    extra.push((name.to_vec(), value.to_vec()));
+                    Ok(())
+                });
+                if let Err(e) = parsed {
+                    return Err(stale_or_err(core, tid, epoch, e));
                 }
             }
-            let trailing = core
+            let (deflate_enabled, over, dirty) = core
                 .with_net(|net, reactor| {
                     let backend = reactor.backend_mut();
                     let Some(conn) = net.http_conn_mut(tid) else { return Err(SendErr::Gone) };
+                    if conn.req_epoch != epoch {
+                        return Err(SendErr::Gone);
+                    }
                     let Some(wsc) = conn.ws.as_mut() else { return Err(SendErr::Gone) };
                     if wsc.accepted {
                         return Err(SendErr::Proto("websocket.accept sent twice"));
@@ -3117,6 +3775,7 @@ fn ws_send(
                         head.extend_from_slice(sp.as_bytes());
                         head.extend_from_slice(b"\r\n");
                     }
+                    let mut deflate_enabled = false;
                     if let Some(response) = wsc.deflate_response.take() {
                         // The client offered permessage-deflate and it is
                         // enabled: from the 101 on, either side may send
@@ -3126,6 +3785,7 @@ fn ws_send(
                         head.extend_from_slice(b"\r\n");
                         wsc.deflate = true;
                         wsc.rx.allow_deflate();
+                        deflate_enabled = true;
                     }
                     for (n, v) in &extra {
                         head.extend_from_slice(n);
@@ -3137,112 +3797,178 @@ fn ws_send(
                     conn.log_status = 101;
                     let trailing = std::mem::take(&mut conn.ws_trailing);
                     net::http_enqueue(py, net, backend, tid, head);
-                    Ok(trailing)
+                    if !trailing.is_empty() {
+                        // Client frames that raced ahead of the accept.
+                        ws_ingest(py, net, backend, tid, &trailing);
+                    }
+                    let over = finish_send_in_cell(net, tid, epoch);
+                    let dirty = net.has_graveyards() || net.has_special_graveyards();
+                    Ok((deflate_enabled, over, dirty))
                 })?
                 .map_err(send_err)?;
-            if !trailing.is_empty() {
-                // Client frames that raced ahead of the accept.
-                core.with_net(|net, reactor| ws_ingest(py, net, reactor.backend_mut(), tid, &trailing))?;
+            if deflate_enabled {
+                send.ws_deflate.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            core.drain_graveyards(py)?;
-            Ok(())
+            if dirty {
+                core.drain_graveyards(py)?;
+            }
+            Ok(Sent::Done { over_pressure: over })
         }
         "websocket.send" => {
+            let deflate = send.ws_deflate.load(std::sync::atomic::Ordering::Relaxed);
             // The frame is built straight from the message's own storage
-            // (the str's UTF-8, the bytes object's buffer): extracting it
-            // into a String or a Vec first copied every message twice. A
-            // large bytes payload is not copied at all -- `large` keeps the
-            // object, `payload` is then the frame's header alone, and the
-            // kernel reads the rest from the object (as a large HTTP body
-            // is sent; `http_enqueue_retained`).
+            // (the str's UTF-8, the bytes object's buffer) directly into a
+            // pooled write buffer inside `with_net` (zero heap allocation for
+            // un-deflated frames). A large plain `bytes` payload is not copied
+            // at all -- `Large` keeps the object and the kernel gathers the
+            // header and body straight out of it (`http_enqueue_retained`).
+            enum WsFrameOut<'a, 'py> {
+                Inline { hdr: [u8; 10], hlen: usize, data: &'a [u8] },
+                Large { hdr: [u8; 10], hlen: usize, pb: &'a Bound<'py, PyBytes> },
+                Owned(Vec<u8>),
+            }
             let text_obj = message.get_item(intern!(py, "text"))?;
-            let bytes_obj = message.get_item(intern!(py, "bytes"))?;
-            let mut large: Option<&Bound<'_, PyBytes>> = None;
-            let payload: Vec<u8> = match &text_obj {
+            let bytes_obj = match &text_obj {
+                Some(t) if !t.is_none() => None,
+                _ => message.get_item(intern!(py, "bytes"))?,
+            };
+            let frame_out: WsFrameOut<'_, '_> = match &text_obj {
                 Some(t) if !t.is_none() => {
-                    let s = t.cast::<PyString>().map_err(PyErr::from)?;
-                    let text = s.to_str()?.as_bytes();
-                    ws_frame_maybe_deflated(py, core, deflate, ws::OP_TEXT, text)
-                        .unwrap_or_else(|| ws::frame(ws::OP_TEXT, text))
+                    let s = match t.cast::<PyString>() {
+                        Ok(s) => s,
+                        Err(e) => return Err(stale_or_err(core, tid, epoch, e.into())),
+                    };
+                    let text = match s.to_str() {
+                        Ok(s) => s.as_bytes(),
+                        Err(e) => return Err(stale_or_err(core, tid, epoch, e)),
+                    };
+                    match ws_frame_maybe_deflated(py, core, deflate, ws::OP_TEXT, text) {
+                        Some(frame) => WsFrameOut::Owned(frame),
+                        None => {
+                            let mut hdr = [0u8; 10];
+                            let hlen = ws::write_frame_header(&mut hdr, ws::OP_TEXT, text.len());
+                            WsFrameOut::Inline { hdr, hlen, data: text }
+                        }
+                    }
                 }
                 _ => match &bytes_obj {
                     Some(b) if !b.is_none() => match b.cast::<PyBytes>() {
                         Ok(pb) => {
                             let data = pb.as_bytes();
                             match ws_frame_maybe_deflated(py, core, deflate, ws::OP_BINARY, data) {
-                                Some(frame) => frame,
+                                Some(frame) => WsFrameOut::Owned(frame),
                                 None if data.len() >= net::HTTP_BODY_RETAIN_MIN => {
-                                    large = Some(pb);
-                                    ws::frame_header(ws::OP_BINARY, data.len())
+                                    let mut hdr = [0u8; 10];
+                                    let hlen = ws::write_frame_header(&mut hdr, ws::OP_BINARY, data.len());
+                                    WsFrameOut::Large { hdr, hlen, pb }
                                 }
-                                None => ws::frame(ws::OP_BINARY, data),
+                                None => {
+                                    let mut hdr = [0u8; 10];
+                                    let hlen = ws::write_frame_header(&mut hdr, ws::OP_BINARY, data.len());
+                                    WsFrameOut::Inline { hdr, hlen, data }
+                                }
                             }
                         }
                         Err(_) => {
-                            let v: Vec<u8> = b.extract()?;
-                            ws_frame_maybe_deflated(py, core, deflate, ws::OP_BINARY, &v)
-                                .unwrap_or_else(|| ws::frame(ws::OP_BINARY, &v))
+                            let v: Vec<u8> = match b.extract() {
+                                Ok(v) => v,
+                                Err(e) => return Err(stale_or_err(core, tid, epoch, e)),
+                            };
+                            WsFrameOut::Owned(
+                                ws_frame_maybe_deflated(py, core, deflate, ws::OP_BINARY, &v)
+                                    .unwrap_or_else(|| ws::frame(ws::OP_BINARY, &v)),
+                            )
                         }
                     },
-                    _ => return Err(PyRuntimeError::new_err("websocket.send needs 'text' or 'bytes'")),
+                    _ => {
+                        return Err(stale_or_err(
+                            core,
+                            tid,
+                            epoch,
+                            PyRuntimeError::new_err("websocket.send needs 'text' or 'bytes'"),
+                        ));
+                    }
                 },
             };
-            core.with_net(|net, reactor| {
-                let backend = reactor.backend_mut();
-                let state = net.http_conn_mut(tid).and_then(|c| {
-                    c.ws.as_ref().map(|w| (w.accepted, w.closing, w.app_closed, c.tls.is_some()))
-                });
-                match state {
-                    Some((true, false, _, tls)) => {
-                        match large {
-                            Some(pb) if !tls => {
-                                let data = pb.as_bytes();
-                                let keep = pb.clone().into_any().unbind();
-                                net::http_enqueue_retained(
-                                    py,
-                                    net,
-                                    backend,
-                                    tid,
-                                    payload,
-                                    keep,
-                                    data.as_ptr(),
-                                    data.len(),
-                                    b"",
-                                );
-                            }
-                            // TLS encrypts out of a staging buffer: the
-                            // frame goes there whole.
-                            Some(pb) => {
-                                let mut whole = payload;
-                                whole.extend_from_slice(pb.as_bytes());
-                                net::http_enqueue(py, net, backend, tid, whole);
-                            }
-                            None => net::http_enqueue(py, net, backend, tid, payload),
+            let over = core
+                .with_net(|net, reactor| {
+                    let backend = reactor.backend_mut();
+                    let state = net.http_conn_mut(tid).and_then(|c| {
+                        if c.req_epoch != epoch {
+                            return None;
                         }
-                        Ok(())
+                        c.ws.as_ref().map(|w| (w.accepted, w.closing, w.app_closed, c.tls.is_some()))
+                    });
+                    match state {
+                        None => Err(SendErr::Gone),
+                        Some((true, false, _, tls)) => {
+                            match frame_out {
+                                WsFrameOut::Inline { hdr, hlen, data } => {
+                                    let mut buf = net.take_write_buf(hlen + data.len());
+                                    buf.extend_from_slice(&hdr[..hlen]);
+                                    buf.extend_from_slice(data);
+                                    net::http_enqueue(py, net, backend, tid, buf);
+                                }
+                                WsFrameOut::Large { hdr, hlen, pb } if !tls => {
+                                    let data = pb.as_bytes();
+                                    let keep = pb.clone().into_any().unbind();
+                                    let mut pre = net.take_write_buf(hlen);
+                                    pre.extend_from_slice(&hdr[..hlen]);
+                                    net::http_enqueue_retained(
+                                        py,
+                                        net,
+                                        backend,
+                                        tid,
+                                        pre,
+                                        keep,
+                                        data.as_ptr(),
+                                        data.len(),
+                                        b"",
+                                    );
+                                }
+                                // TLS encrypts out of a staging buffer: the
+                                // frame goes there whole.
+                                WsFrameOut::Large { hdr, hlen, pb } => {
+                                    let data = pb.as_bytes();
+                                    let mut whole = net.take_write_buf(hlen + data.len());
+                                    whole.extend_from_slice(&hdr[..hlen]);
+                                    whole.extend_from_slice(data);
+                                    net::http_enqueue(py, net, backend, tid, whole);
+                                }
+                                WsFrameOut::Owned(payload) => {
+                                    net::http_enqueue(py, net, backend, tid, payload)
+                                }
+                            }
+                            Ok(net::write_pressure(net, tid).map(|(q, h, _)| q > h).unwrap_or(false))
+                        }
+                        // Closing without the app having closed it: the peer's
+                        // close frame, a protocol failure or the shutdown 1012
+                        // got there first. That is a disconnected client, which
+                        // ASGI reports from send() as an OSError -- the error
+                        // the same send raises a moment later, once the
+                        // connection is torn down. A RuntimeError here read as
+                        // an application bug (Starlette maps only OSError to
+                        // WebSocketDisconnect).
+                        Some((true, true, false, _)) => Err(SendErr::Gone),
+                        _ => Err(SendErr::Proto("websocket.send before accept or after close")),
                     }
-                    // Closing without the app having closed it: the peer's
-                    // close frame, a protocol failure or the shutdown 1012
-                    // got there first. That is a disconnected client, which
-                    // ASGI reports from send() as an OSError -- the error
-                    // the same send raises a moment later, once the
-                    // connection is torn down. A RuntimeError here read as
-                    // an application bug (Starlette maps only OSError to
-                    // WebSocketDisconnect).
-                    Some((true, true, false, _)) => Err(SendErr::Gone),
-                    _ => Err(SendErr::Proto("websocket.send before accept or after close")),
-                }
-            })?
-            .map_err(send_err)?;
-            Ok(())
+                })?
+                .map_err(send_err)?;
+            Ok(Sent::Done { over_pressure: over })
         }
         "websocket.close" => {
             let code: u16 = match message.get_item(intern!(py, "code"))? {
-                Some(v) if !v.is_none() => v.extract()?,
+                Some(v) if !v.is_none() => match v.extract() {
+                    Ok(c) => c,
+                    Err(e) => return Err(stale_or_err(core, tid, epoch, e)),
+                },
                 _ => 1000,
             };
             let reason: String = match message.get_item(intern!(py, "reason"))? {
-                Some(v) if !v.is_none() => v.extract()?,
+                Some(v) if !v.is_none() => match v.extract() {
+                    Ok(r) => r,
+                    Err(e) => return Err(stale_or_err(core, tid, epoch, e)),
+                },
                 _ => String::new(),
             };
             // RFC 6455 §7.4: 1005/1006/1015 are "not present on the wire"
@@ -3250,37 +3976,55 @@ fn ws_send(
             // frame carrying one as a protocol error rather than the
             // shutdown the application asked for.
             if !ws::valid_close_code(code) {
-                return Err(PyRuntimeError::new_err(format!(
-                    "websocket.close sent a reserved or invalid close code: {code}"
-                )));
+                return Err(stale_or_err(
+                    core,
+                    tid,
+                    epoch,
+                    PyRuntimeError::new_err(format!(
+                        "websocket.close sent a reserved or invalid close code: {code}"
+                    )),
+                ));
             }
-            core.with_net(|net, reactor| {
-                let backend = reactor.backend_mut();
-                let Some(conn) = net.http_conn_mut(tid) else { return };
-                let Some(wsc) = conn.ws.as_mut() else { return };
-                wsc.app_closed = true;
-                if wsc.accepted {
-                    if !wsc.closing {
-                        wsc.closing = true;
-                        let f = ws::close_frame(code, &reason);
-                        net::http_enqueue(py, net, backend, tid, f);
+            let (over, dirty) = core
+                .with_net(|net, reactor| {
+                    let backend = reactor.backend_mut();
+                    let Some(conn) = net.http_conn_mut(tid) else { return Err(SendErr::Gone) };
+                    if conn.req_epoch != epoch {
+                        return Err(SendErr::Gone);
                     }
-                } else {
-                    // ASGI: closing before accept REJECTS the handshake.
-                    wsc.accepted = true;
-                    wsc.closing = true;
-                    conn.log_status = 403;
-                    let body = error_response_for(conn, ParseError { status: 403, reason: "forbidden" });
-                    net::http_enqueue(py, net, backend, tid, body);
-                }
-                net::http_close_after_write(py, net, backend, tid);
-            })?;
-            core.drain_graveyards(py)?;
-            Ok(())
+                    let Some(wsc) = conn.ws.as_mut() else { return Err(SendErr::Gone) };
+                    wsc.app_closed = true;
+                    if wsc.accepted {
+                        if !wsc.closing {
+                            wsc.closing = true;
+                            let f = ws::close_frame(code, &reason);
+                            net::http_enqueue(py, net, backend, tid, f);
+                        }
+                    } else {
+                        // ASGI: closing before accept REJECTS the handshake.
+                        wsc.accepted = true;
+                        wsc.closing = true;
+                        conn.log_status = 403;
+                        let body = error_response_for(conn, ParseError { status: 403, reason: "forbidden" });
+                        net::http_enqueue(py, net, backend, tid, body);
+                    }
+                    net::http_close_after_write(py, net, backend, tid);
+                    let over = net::write_pressure(net, tid).map(|(q, h, _)| q > h).unwrap_or(false);
+                    let dirty = net.has_graveyards() || net.has_special_graveyards();
+                    Ok((over, dirty))
+                })?
+                .map_err(send_err)?;
+            if dirty {
+                core.drain_graveyards(py)?;
+            }
+            Ok(Sent::Done { over_pressure: over })
         }
-        other => Err(PyRuntimeError::new_err(format!(
-            "unsupported ASGI message {other:?} on a websocket connection"
-        ))),
+        other => Err(stale_or_err(
+            core,
+            tid,
+            epoch,
+            PyRuntimeError::new_err(format!("unsupported ASGI message {other:?} on a websocket connection")),
+        )),
     }
 }
 
@@ -3293,33 +4037,51 @@ pub(crate) fn ws_ingest(
     tid: u64,
     data: &[u8],
 ) {
-    let Some(conn) = net.http_conn_mut(tid) else { return };
-    let Some(wsc) = conn.ws.as_mut() else { return };
-    if !wsc.accepted {
-        // Pre-accept client frames wait for the handshake to finish. The
-        // app may be doing arbitrary work before it accepts (auth, a
-        // database round-trip), and a client is free to stream during that
-        // window, so this needs the same cap the accepted path enforces --
-        // otherwise one connection can grow it until the worker dies.
-        if conn.ws_trailing.len() + data.len() > WS_MAX_MESSAGE {
-            // The 101 has NOT been sent yet -- the app has not accepted --
-            // so the peer is still parsing an HTTP response. Writing a
-            // WebSocket close frame here (which my first version of this
-            // cap did) puts raw binary where a status line belongs. Answer
-            // in the protocol actually in effect.
-            let resp = error_response_for(conn, ParseError { status: 413, reason: "payload too large" });
-            conn.ws_trailing.clear();
+    let mut evs = std::mem::take(&mut net.ws_ev_scratch);
+    evs.clear();
+    let accept_state = match net.http_conn_mut(tid) {
+        Some(conn) => match conn.ws.as_mut() {
+            Some(wsc) if !wsc.accepted => {
+                // Pre-accept client frames wait for the handshake to finish. The
+                // app may be doing arbitrary work before it accepts (auth, a
+                // database round-trip), and a client is free to stream during that
+                // window, so this needs the same cap the accepted path enforces --
+                // otherwise one connection can grow it until the worker dies.
+                if conn.ws_trailing.len() + data.len() > WS_MAX_MESSAGE {
+                    // The 101 has NOT been sent yet -- the app has not accepted --
+                    // so the peer is still parsing an HTTP response. Writing a
+                    // WebSocket close frame here (which my first version of this
+                    // cap did) puts raw binary where a status line belongs. Answer
+                    // in the protocol actually in effect.
+                    let resp =
+                        error_response_for(conn, ParseError { status: 413, reason: "payload too large" });
+                    conn.ws_trailing.clear();
+                    Some(Some(resp))
+                } else {
+                    conn.ws_trailing.extend_from_slice(data);
+                    Some(None)
+                }
+            }
+            Some(wsc) => {
+                wsc.rx_reads = wsc.rx_reads.wrapping_add(1);
+                wsc.rx.push(data, &mut evs);
+                wsc.held.extend(evs.drain(..));
+                None
+            }
+            None => Some(None),
+        },
+        None => Some(None),
+    };
+    if evs.capacity() <= 256 {
+        net.ws_ev_scratch = evs;
+    }
+    if let Some(maybe_resp) = accept_state {
+        if let Some(resp) = maybe_resp {
             net::http_enqueue(py, net, backend, tid, resp);
             net::http_close_after_write(py, net, backend, tid);
-            return;
         }
-        conn.ws_trailing.extend_from_slice(data);
         return;
     }
-    wsc.rx_reads = wsc.rx_reads.wrapping_add(1);
-    let mut evs = Vec::new();
-    wsc.rx.push(data, &mut evs);
-    wsc.held.extend(evs);
     ws_admit(py, net, backend, tid);
 }
 
@@ -3341,82 +4103,83 @@ fn ws_admit(py: Python<'_>, net: &mut NetState, backend: crate::net::Backend<'_>
     let mut enqueues: Vec<Vec<u8>> = Vec::new();
     let mut close_after = false;
     let mut wake = false;
-    while let Some(wsc) = net.http_conn_mut(tid).and_then(|c| c.ws.as_mut()) {
-        if wsc.inbox_bytes >= WS_MAX_INBOX {
-            break;
-        }
-        let Some(ev) = wsc.held.pop_front() else { break };
-        // A compressed message becomes the message it holds, or the
-        // reason the connection fails: too big once inflated (the limit
-        // is on what comes out), not DEFLATE, or text that is not UTF-8.
-        let ev = match ev {
-            WsEvent::Deflated { text, payload } => {
-                let inflater = net.ws_inflater.get_or_insert_with(ws::Inflater::new);
-                match inflater.message(&payload, WS_MAX_MESSAGE) {
-                    Ok(data) if !text => WsEvent::Binary(data),
-                    Ok(data) => match String::from_utf8(data) {
-                        Ok(s) => WsEvent::Text(s),
-                        Err(_) => WsEvent::Fail(1007, "text message not utf-8"),
-                    },
-                    Err((code, reason)) => WsEvent::Fail(code, reason),
+    if let Some(net::TransportEntry { proto: net::ProtoKind::Http(conn), .. }) = net.transports.get_mut(&tid)
+    {
+        if let Some(wsc) = conn.ws.as_mut() {
+            while wsc.inbox_bytes < WS_MAX_INBOX {
+                let Some(ev) = wsc.held.pop_front() else { break };
+                // A compressed message becomes the message it holds, or the
+                // reason the connection fails: too big once inflated (the limit
+                // is on what comes out), not DEFLATE, or text that is not UTF-8.
+                let ev = match ev {
+                    WsEvent::Deflated { text, payload } => {
+                        let inflater = net.ws_inflater.get_or_insert_with(ws::Inflater::new);
+                        match inflater.message(&payload, WS_MAX_MESSAGE) {
+                            Ok(data) if !text => WsEvent::Binary(data),
+                            Ok(data) => match String::from_utf8(data) {
+                                Ok(s) => WsEvent::Text(s),
+                                Err(_) => WsEvent::Fail(1007, "text message not utf-8"),
+                            },
+                            Err((code, reason)) => WsEvent::Fail(code, reason),
+                        }
+                    }
+                    other => other,
+                };
+                let failed = matches!(ev, WsEvent::Fail(..));
+                if failed {
+                    // A failure the parser did not see (a message that would not
+                    // inflate) leaves it parsing; nothing behind a failed message
+                    // is to be delivered, from this read or a later one.
+                    wsc.rx.end();
+                    wsc.held.clear();
+                }
+                match ev {
+                    WsEvent::Text(s) => {
+                        let m = WsMsg::Text(s);
+                        wsc.inbox_bytes += m.charge();
+                        wsc.inbox.push_back(m);
+                        wake = true;
+                    }
+                    WsEvent::Binary(b) => {
+                        let m = WsMsg::Binary(b);
+                        wsc.inbox_bytes += m.charge();
+                        wsc.inbox.push_back(m);
+                        wake = true;
+                    }
+                    WsEvent::Ping(p) => enqueues.push(ws::frame(ws::OP_PONG, &p)),
+                    WsEvent::Pong => {}
+                    WsEvent::Close(code, _reason) => {
+                        if !wsc.closing {
+                            wsc.closing = true;
+                            // Echo the close (1005 = no code on the wire -> bare frame).
+                            enqueues.push(if code == 1005 {
+                                ws::frame(ws::OP_CLOSE, b"")
+                            } else {
+                                ws::close_frame(code, "")
+                            });
+                        }
+                        wsc.close_code = Some(code);
+                        wsc.inbox.push_back(WsMsg::Disconnect(code));
+                        wake = true;
+                        close_after = true;
+                    }
+                    WsEvent::Fail(code, reason) => {
+                        if !wsc.closing {
+                            wsc.closing = true;
+                            enqueues.push(ws::close_frame(code, reason));
+                        }
+                        wsc.close_code = Some(code);
+                        wsc.inbox.push_back(WsMsg::Disconnect(code));
+                        wake = true;
+                        close_after = true;
+                    }
+                    // Turned into the message it held, or a failure, above.
+                    WsEvent::Deflated { .. } => {}
+                }
+                if failed {
+                    break;
                 }
             }
-            other => other,
-        };
-        let failed = matches!(ev, WsEvent::Fail(..));
-        let Some(wsc) = net.http_conn_mut(tid).and_then(|c| c.ws.as_mut()) else { break };
-        if failed {
-            // A failure the parser did not see (a message that would not
-            // inflate) leaves it parsing; nothing behind a failed message
-            // is to be delivered, from this read or a later one.
-            wsc.rx.end();
-            wsc.held.clear();
-        }
-        match ev {
-            WsEvent::Text(s) => {
-                let m = WsMsg::Text(s);
-                wsc.inbox_bytes += m.charge();
-                wsc.inbox.push_back(m);
-                wake = true;
-            }
-            WsEvent::Binary(b) => {
-                let m = WsMsg::Binary(b);
-                wsc.inbox_bytes += m.charge();
-                wsc.inbox.push_back(m);
-                wake = true;
-            }
-            WsEvent::Ping(p) => enqueues.push(ws::frame(ws::OP_PONG, &p)),
-            WsEvent::Pong => {}
-            WsEvent::Close(code, _reason) => {
-                if !wsc.closing {
-                    wsc.closing = true;
-                    // Echo the close (1005 = no code on the wire -> bare frame).
-                    enqueues.push(if code == 1005 {
-                        ws::frame(ws::OP_CLOSE, b"")
-                    } else {
-                        ws::close_frame(code, "")
-                    });
-                }
-                wsc.close_code = Some(code);
-                wsc.inbox.push_back(WsMsg::Disconnect(code));
-                wake = true;
-                close_after = true;
-            }
-            WsEvent::Fail(code, reason) => {
-                if !wsc.closing {
-                    wsc.closing = true;
-                    enqueues.push(ws::close_frame(code, reason));
-                }
-                wsc.close_code = Some(code);
-                wsc.inbox.push_back(WsMsg::Disconnect(code));
-                wake = true;
-                close_after = true;
-            }
-            // Turned into the message it held, or a failure, above.
-            WsEvent::Deflated { .. } => {}
-        }
-        if failed {
-            break;
         }
     }
     for buf in enqueues {
@@ -3463,8 +4226,13 @@ pub(crate) fn ws_resume_reading(py: Python<'_>, net: &mut NetState, backend: net
 /// recomputes the answer instead. Hysteresis on both sides, so a
 /// connection sitting near a threshold does not thrash.
 pub(crate) fn ws_sync_read_pause(py: Python<'_>, net: &mut NetState, backend: net::Backend<'_>, tid: u64) {
-    let Some((queued, high, low)) = net::write_pressure(net, tid) else { return };
-    let Some(wsc) = net.http_conn_mut(tid).and_then(|c| c.ws.as_mut()) else { return };
+    let Some(entry) = net.transports.get_mut(&tid) else { return };
+    let net::ProtoKind::Http(conn) = &mut entry.proto else { return };
+    let staged = conn.tls.as_ref().map(|t| t.staged.len()).unwrap_or(0);
+    let queued = entry.queued_bytes + staged;
+    let high = entry.high_water;
+    let low = entry.low_water;
+    let Some(wsc) = conn.ws.as_mut() else { return };
     // Frames held back for want of room are input not yet dealt with:
     // nothing more is read while any are. (They are only ever left behind
     // by a full inbox, so this adds no pause the budget would not ask
@@ -3481,7 +4249,7 @@ pub(crate) fn ws_sync_read_pause(py: Python<'_>, net: &mut NetState, backend: ne
     }
     wsc.inbox_paused = want_pause;
     if want_pause {
-        net::pause_reading_for_backpressure(net, tid);
+        entry.reading_paused = true;
     } else {
         net::resume_reading_after_backpressure(py, net, backend, tid);
     }
@@ -3527,8 +4295,8 @@ fn ws_validate(req: &Request) -> WsVerdict {
     // server does not speak.
     let mut version = None;
     let mut key = None;
-    for (name, value) in &req.headers {
-        match name.as_slice() {
+    for (name, value) in req.headers_iter() {
+        match name {
             // RFC 7230 6.7: Upgrade is a comma-separated list of
             // protocols, and may be split across repeated fields. Testing
             // the whole value for equality rejected `Upgrade: h2c,
@@ -3582,6 +4350,16 @@ const PUMP_QUANTUM: usize = 16;
 /// or `PUMP_QUANTUM` have run. ITERATIVE — a pipelined burst runs in a
 /// loop, not N nested stacks (AppTask::step never pumps).
 pub(crate) fn pump_requests(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64) -> PyResult<()> {
+    let mut scratch = crate::ctxsnap::Scratch::default();
+    pump_requests_with_scratch(py, slf, tid, &mut scratch)
+}
+
+pub(crate) fn pump_requests_with_scratch(
+    py: Python<'_>,
+    slf: &Bound<'_, CoreLoop>,
+    tid: u64,
+    scratch: &mut crate::ctxsnap::Scratch,
+) -> PyResult<()> {
     let core = slf.get();
     let mut ran = 0usize;
     loop {
@@ -3595,110 +4373,132 @@ pub(crate) fn pump_requests(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64)
             });
         }
         ran += 1;
-        // Pop the next request only when no request is active.
+        // Pop the next request AND read peer/local in a single StateCell entry.
         let next = core.with_net(|net, reactor| {
             let logging = net.access_sink.is_some() || net.access.is_some();
             let ws_compression = net.ws_compression;
             let now_ns = reactor.time_cached();
             let native_log = net.access.is_some();
-            let socket = if native_log { net.transports.get(&tid).map(|e| e.socket) } else { None };
-            let conn = net.http_conn_mut(tid)?;
+            let entry = net.transports.get_mut(&tid)?;
+            let socket = entry.socket;
+            let peer = entry.peername.as_ref().map(|p| p.clone_ref(py));
+            let local = entry.sockname.as_ref().map(|p| p.clone_ref(py));
+            let net::ProtoKind::Http(conn) = &mut entry.proto else { return None };
             if conn.active {
+                if let Some(p) = peer {
+                    net.graveyard_py.push(p);
+                }
+                if let Some(l) = local {
+                    net.graveyard_py.push(l);
+                }
                 return None;
             }
-            conn.pending.pop_front().map(|mut req| {
-                conn.pending_bytes = conn.pending_bytes.saturating_sub(req.queued_size());
-                conn.active = true;
-                conn.req_epoch = conn.req_epoch.wrapping_add(1);
-                conn.keep_alive = req.keep_alive;
-                conn.resp = RespPhase::Idle;
-                conn.resp_head = Vec::new();
-                conn.resp_started_with_length = false;
-                conn.resp_app_connection = false;
-                conn.resp_declared_length = None;
-                conn.resp_body_sent = 0;
-                conn.raw_stream = false;
-                conn.active_head = req.method == "HEAD";
-                conn.resp_bodyless = false;
-                conn.resp_empty = false;
-                conn.resp_trailers = false;
-                conn.trailers_started = false;
-                conn.active_minor = req.http_minor;
-                if logging {
-                    // R-140: retained only while a sink is installed.
-                    conn.log_method = req.method;
-                    conn.log_target = req.url.clone();
-                    conn.log_status = 0;
-                    conn.log_start_ns = now_ns;
-                    // The native log's client text, once per connection, and
-                    // now: a request whose connection is reset before it is
-                    // logged must still say who it came from, and a reset
-                    // socket no longer has a peer to ask.
-                    if native_log && conn.log_client.is_empty() {
-                        conn.log_client = peer_text(socket);
+            match conn.pending.pop_front() {
+                None => {
+                    if let Some(p) = peer {
+                        net.graveyard_py.push(p);
                     }
-                }
-                // R-087: a valid WebSocket upgrade flips the connection
-                // into WS mode BEFORE dispatch (the scope/receive/send
-                // surfaces all branch on it). An upgrade we can't take
-                // (missing key, wrong version, non-websocket protocol) is
-                // answered 400 below.
-                let ws_verdict = if req.upgrade { ws_validate(&req) } else { WsVerdict::NotWs };
-                match &ws_verdict {
-                    WsVerdict::Ok(key) => {
-                        conn.keep_alive = false;
-                        conn.ws = Some(Box::new(WsConn {
-                            rx: cadeloop_core::ws::WsRx::new(WS_MAX_MESSAGE),
-                            inbox: std::collections::VecDeque::new(),
-                            inbox_bytes: 0,
-                            held: std::collections::VecDeque::new(),
-                            inbox_paused: false,
-                            accepted: false,
-                            closing: false,
-                            app_closed: false,
-                            connect_sent: false,
-                            key: key.clone(),
-                            offered: offered_subprotocols(&req),
-                            close_code: None,
-                            deflate_response: if ws_compression {
-                                cadeloop_core::ws::negotiate_deflate(
-                                    req.headers
-                                        .iter()
-                                        .filter(|(n, _)| n.as_slice() == b"sec-websocket-extensions")
-                                        .map(|(_, v)| v.as_slice()),
-                                )
-                            } else {
-                                None
-                            },
-                            deflate: false,
-                            rx_reads: 0,
-                            ping_seen: 0,
-                            ping_anchor_ns: 0,
-                            ping_sent_ns: 0,
-                        }));
+                    if let Some(l) = local {
+                        net.graveyard_py.push(l);
                     }
-                    WsVerdict::Bad(_) => {}
-                    WsVerdict::NotWs => {}
+                    None
                 }
-                let bad_upgrade = match ws_verdict {
-                    WsVerdict::Bad(status) => Some(status),
-                    _ => None,
-                };
-                conn.req_body = Some(std::mem::take(&mut req.body));
-                (
-                    req,
-                    conn.app.clone_ref(py),
-                    conn.state.clone_ref(py),
-                    conn.pyloop.clone_ref(py),
-                    conn.eager,
-                    conn.ws.is_some(),
-                    conn.tls.is_some(),
-                    bad_upgrade,
-                    conn.req_epoch,
-                )
-            })
+                Some(mut req) => {
+                    conn.pending_bytes = conn.pending_bytes.saturating_sub(req.queued_size());
+                    conn.active = true;
+                    conn.req_epoch = conn.req_epoch.wrapping_add(1);
+                    conn.keep_alive = req.keep_alive;
+                    conn.resp = RespPhase::Idle;
+                    conn.resp_head = Vec::new();
+                    conn.resp_started_with_length = false;
+                    conn.resp_app_connection = false;
+                    conn.resp_declared_length = None;
+                    conn.resp_body_sent = 0;
+                    conn.raw_stream = false;
+                    conn.active_head = req.method == "HEAD";
+                    conn.resp_bodyless = false;
+                    conn.resp_empty = false;
+                    conn.resp_trailers = false;
+                    conn.trailers_started = false;
+                    conn.active_minor = req.http_minor;
+                    if logging {
+                        // R-140: retained only while a sink is installed.
+                        conn.log_method = req.method;
+                        conn.log_target = req.url.clone();
+                        conn.log_status = 0;
+                        conn.log_start_ns = now_ns;
+                        // The native log's client text, once per connection, and
+                        // now: a request whose connection is reset before it is
+                        // logged must still say who it came from, and a reset
+                        // socket no longer has a peer to ask.
+                        if native_log && conn.log_client.is_empty() {
+                            conn.log_client = peer_text(Some(socket));
+                        }
+                    }
+                    // R-087: a valid WebSocket upgrade flips the connection
+                    // into WS mode BEFORE dispatch (the scope/receive/send
+                    // surfaces all branch on it). An upgrade we can't take
+                    // (missing key, wrong version, non-websocket protocol) is
+                    // answered 400 below.
+                    let ws_verdict = if req.upgrade { ws_validate(&req) } else { WsVerdict::NotWs };
+                    match &ws_verdict {
+                        WsVerdict::Ok(key) => {
+                            conn.keep_alive = false;
+                            conn.ws = Some(Box::new(WsConn {
+                                rx: cadeloop_core::ws::WsRx::new(WS_MAX_MESSAGE),
+                                inbox: std::collections::VecDeque::new(),
+                                inbox_bytes: 0,
+                                held: std::collections::VecDeque::new(),
+                                inbox_paused: false,
+                                accepted: false,
+                                closing: false,
+                                app_closed: false,
+                                connect_sent: false,
+                                key: key.clone(),
+                                offered: offered_subprotocols(&req),
+                                close_code: None,
+                                deflate_response: if ws_compression {
+                                    cadeloop_core::ws::negotiate_deflate(
+                                        req.headers_iter()
+                                            .filter(|(n, _)| *n == b"sec-websocket-extensions")
+                                            .map(|(_, v)| v),
+                                    )
+                                } else {
+                                    None
+                                },
+                                deflate: false,
+                                rx_reads: 0,
+                                ping_seen: 0,
+                                ping_anchor_ns: 0,
+                                ping_sent_ns: 0,
+                            }));
+                        }
+                        WsVerdict::Bad(_) => {}
+                        WsVerdict::NotWs => {}
+                    }
+                    let bad_upgrade = match ws_verdict {
+                        WsVerdict::Bad(status) => Some(status),
+                        _ => None,
+                    };
+                    conn.req_body = Some(std::mem::take(&mut req.body));
+                    Some((
+                        req,
+                        peer,
+                        local,
+                        conn.app.clone_ref(py),
+                        conn.state.clone_ref(py),
+                        conn.pyloop.clone_ref(py),
+                        conn.eager,
+                        conn.ws.is_some(),
+                        conn.tls.is_some(),
+                        bad_upgrade,
+                        conn.req_epoch,
+                    ))
+                }
+            }
         })?;
-        let Some((req, app, state, pyloop, eager, is_ws, is_tls, bad_upgrade, epoch)) = next else {
+        let Some((req, peer, local, app, state, pyloop, eager, is_ws, is_tls, bad_upgrade, epoch)) = next
+        else {
             return Ok(());
         };
         if let Some(status) = bad_upgrade {
@@ -3730,9 +4530,9 @@ pub(crate) fn pump_requests(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64)
             return Ok(());
         }
 
-        let (peer, local) = core.with_net(|net, _| net.peer_local(py, tid))?;
+        let http_minor = req.http_minor;
         let scope = build_scope(py, &req, peer.as_ref(), local.as_ref(), &state, is_ws, is_tls)?;
-        drop(req);
+        let mut recycle_req = Some(req);
 
         // Fresh receive/send per request (R-083 note in `req_epoch`): each
         // captures `epoch`, so a callable the app retains past its request
@@ -3740,41 +4540,77 @@ pub(crate) fn pump_requests(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64)
         // small allocations are dwarfed by the scope dict and the
         // coroutine the app call creates.
         let recv_obj = Py::new(py, HttpReceive { core: slf.clone().unbind(), tid, epoch })?;
-        let send_obj = Py::new(py, HttpSend { core: slf.clone().unbind(), tid, epoch })?;
+        let send_obj = Py::new(
+            py,
+            HttpSend {
+                core: slf.clone().unbind(),
+                tid,
+                epoch,
+                is_ws,
+                http_minor,
+                ws_deflate: std::sync::atomic::AtomicBool::new(false),
+            },
+        )?;
 
         // The application is called inside the context its request then
-        // runs in, as uvicorn calls it inside the request's Task. Called
-        // in the loop's own context, whatever the synchronous part of the
-        // call set there -- an ASGI middleware whose plain `__call__` sets
-        // the user from a header, then returns the inner app's coroutine
-        // -- stayed set for every request after it, on any connection.
-        let ctx = crate::coreloop::copy_context(py)?;
-        let coro = match in_context(py, &ctx, || app.bind(py).call1((scope, recv_obj, send_obj))) {
+        // runs in, as uvicorn calls it inside the request's Task. Using the
+        // loop's scratch context avoids a GC-tracked PyContext allocation on
+        // every synchronous request, and entering it ONCE around app() + the
+        // initial eager step eliminates a second PyContext_Enter/Exit pair.
+        let ctx_ptr = unsafe { scratch.acquire_current(py)? };
+        if unsafe { ffi::PyContext_Enter(ctx_ptr) } != 0 {
+            let err = PyErr::fetch(py);
+            unsafe { scratch.give_back(py, ctx_ptr) };
+            return Err(err);
+        }
+        let coro =
+            net::call_three_args(py, app.as_ptr(), scope.as_ptr(), recv_obj.as_ptr(), send_obj.as_ptr());
+        let coro = match coro {
             Ok(c) => c,
             Err(e) => {
+                if unsafe { ffi::PyContext_Exit(ctx_ptr) } != 0 {
+                    let exit_err = PyErr::fetch(py);
+                    unsafe { scratch.give_back(py, ctx_ptr) };
+                    return Err(exit_err);
+                }
+                unsafe { scratch.give_back(py, ctx_ptr) };
                 app_failure(py, core, tid, epoch, e)?;
                 continue;
             }
         };
 
         if eager {
-            // R-056: step inline; only a suspension allocates a driver.
-            let task = AppTask::spawn(py, slf, tid, epoch, coro.unbind(), pyloop, ctx)?;
-            // An error out of the step itself (not the coroutine's, which
-            // the step routes to app_failure) is this request's: answered
-            // as a failed one, not carried out of the tick, where it
-            // stopped the worker's loop. Process exits still go on out.
-            let initial = match AppTask::step(task.bind(py), py, None) {
-                Ok(initial) => initial,
+            // Move ownership of `ctx_ptr` into AppTask while `ctx_ptr` stays
+            // entered; `step_in_entered_context` exits `ctx_ptr` and returns it
+            // when the request finishes synchronously so `scratch` can reuse it.
+            let ctx = unsafe { Bound::from_owned_ptr(py, ctx_ptr) }.unbind();
+            let task = match AppTask::spawn(py, slf, tid, epoch, coro, pyloop, ctx) {
+                Ok(t) => t,
+                Err(e) => {
+                    let _ = unsafe { ffi::PyContext_Exit(ctx_ptr) };
+                    return Err(e);
+                }
+            };
+            let (initial, returned_ctx) = match AppTask::step_in_entered_context(task.bind(py), py, ctx_ptr) {
+                Ok(pair) => pair,
                 Err(e) if is_process_exit(py, &e) => return Err(e),
                 Err(e) => {
                     app_failure(py, core, tid, epoch, e)?;
                     continue;
                 }
             };
+            if let Some(c) = returned_ctx {
+                unsafe { scratch.give_back(py, c.into_ptr()) };
+            }
             match initial {
                 StepOutcome::Suspended => {
-                    let parked = core.with_net(|net, _| park_driver(py, net, tid, epoch, &task))?;
+                    let req_back = recycle_req.take();
+                    let parked = core.with_net(|net, _| {
+                        if let (Some(r), Some(c)) = (req_back, net.http_conn_mut(tid)) {
+                            c.parser.recycle_request(r);
+                        }
+                        park_driver(py, net, tid, epoch, &task)
+                    })?;
                     if parked == Parked::Released {
                         // Its response is complete; it runs on detached,
                         // and the next pipelined request goes now.
@@ -3783,34 +4619,34 @@ pub(crate) fn pump_requests(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64)
                     }
                     return Ok(()); // resumes via future callbacks
                 }
-                StepOutcome::Finished => on_coro_finished(py, core, tid, epoch)?,
+                StepOutcome::Finished => {
+                    on_coro_finished_with_recycle(py, core, tid, epoch, recycle_req.take())?;
+                }
                 StepOutcome::Failed => {} // app_failure already ran in step
             }
         } else {
             // §16 escape hatch: full stdlib Task semantics
             // (asyncio.current_task() is a real Task; contextvars isolated).
-            //
-            // Spawning can fail on the application's account -- an ASGI
-            // callable that returns a non-coroutine, or an installed task
-            // factory that rejects it. Propagating that out of
-            // pump_requests took the error through the native tick and
-            // stopped the whole worker's loop, where the eager branch
-            // turns the same per-request mistake into a 500 and keeps
-            // serving everyone else. Route it the same way.
+            let task_res = pyloop.bind(py).call_method1(intern!(py, "create_task"), (coro,));
+            if unsafe { ffi::PyContext_Exit(ctx_ptr) } != 0 {
+                let exit_err = PyErr::fetch(py);
+                unsafe { scratch.give_back(py, ctx_ptr) };
+                return Err(exit_err);
+            }
+            unsafe { scratch.give_back(py, ctx_ptr) };
             let spawned = (|| -> PyResult<()> {
-                // Created in the call's context, so the Task copies it. Its
-                // done callback, below, is not: that pumps the connection's
-                // next request, which must not start in this one's context.
-                let task = in_context(py, &ctx, || {
-                    pyloop.bind(py).call_method1(intern!(py, "create_task"), (coro,))
-                })?;
+                let task = task_res?;
                 let cb = Py::new(py, HttpTaskDone { core: slf.clone().unbind(), tid, epoch })?;
                 task.call_method1(intern!(py, "add_done_callback"), (cb,))?;
                 let stored = task.unbind();
+                let req_back = recycle_req.take();
                 // Handed back when the connection is gone, so the reference
                 // drops out of the cell (ADR-5).
                 let unstored = core.with_net(move |net, _| match net.http_conn_mut(tid) {
                     Some(c) => {
+                        if let Some(r) = req_back {
+                            c.parser.recycle_request(r);
+                        }
                         c.task = Some(stored);
                         None
                     }
@@ -3825,18 +4661,6 @@ pub(crate) fn pump_requests(py: Python<'_>, slf: &Bound<'_, CoreLoop>, tid: u64)
             return Ok(());
         }
     }
-}
-
-/// Run `f` with `ctx` entered as the current context.
-fn in_context<'py, T>(py: Python<'py>, ctx: &Py<PyAny>, f: impl FnOnce() -> PyResult<T>) -> PyResult<T> {
-    if unsafe { ffi::PyContext_Enter(ctx.as_ptr()) } != 0 {
-        return Err(PyErr::fetch(py));
-    }
-    let out = f();
-    if unsafe { ffi::PyContext_Exit(ctx.as_ptr()) } != 0 {
-        return Err(PyErr::fetch(py));
-    }
-    out
 }
 
 /// Is request `epoch` still the one running on its connection? Not once it
@@ -3932,32 +4756,50 @@ pub(crate) fn release_request(
 /// completed (R-086) and finish the request cycle -- unless the request was
 /// released already, in which case its connection has moved on.
 fn on_coro_finished(py: Python<'_>, core: &CoreLoop, tid: u64, epoch: u64) -> PyResult<()> {
-    let state = core.with_net(|net, _| match net.http_conn_mut(tid) {
-        Some(c) if !owns(c, epoch) => None,
-        Some(c) => Some((c.resp == RespPhase::Done, c.ws.is_some(), c.disconnected)),
-        None => Some((true, false, false)),
-    })?;
-    let Some((complete, is_ws, disconnected)) = state else { return Ok(()) };
-    if is_ws {
-        return ws_app_done(py, core, tid);
+    on_coro_finished_with_recycle(py, core, tid, epoch, None)
+}
+
+/// Fused `on_coro_finished` + `finish_request` + `Request` recycling in a
+/// single `StateCell` entry on the common HTTP completion path.
+fn on_coro_finished_with_recycle(
+    py: Python<'_>,
+    core: &CoreLoop,
+    tid: u64,
+    epoch: u64,
+    recycle_req: Option<Request>,
+) -> PyResult<()> {
+    enum Outcome {
+        Skip,
+        Ws,
+        Incomplete,
+        Finished { waiters: VecDeque<Py<PyAny>>, ws_code: Option<u16>, log: Option<Logged>, dirty: bool },
     }
-    if complete || disconnected {
-        // A disconnect-triggered early return (StreamingResponse/SSE:
-        // the peer went away mid-stream, so the app coroutine returns
-        // without ever sending the final chunk) is a normal ASGI
-        // outcome, not an application bug — real uvicorn logs nothing
-        // for the identical scenario. Mirrors how app_failure already
-        // treats ConnectionResetError/BrokenPipeError as benign, just
-        // reached from the "returned normally" side instead of a raise.
-        finish_request(py, core, tid)
-    } else {
-        app_failure(
+    let outcome = core.with_net(|net, reactor| {
+        if let (Some(req), Some(c)) = (recycle_req, net.http_conn_mut(tid)) {
+            c.parser.recycle_request(req);
+        }
+        match net.http_conn_mut(tid) {
+            Some(c) if !owns(c, epoch) => return Outcome::Skip,
+            Some(c) if c.ws.is_some() => return Outcome::Ws,
+            Some(c) if c.resp != RespPhase::Done && !c.disconnected => return Outcome::Incomplete,
+            _ => {}
+        }
+        let (waiters, ws_code, log, dirty) = finish_request_in_cell(py, net, reactor, tid);
+        Outcome::Finished { waiters, ws_code, log, dirty }
+    })?;
+    match outcome {
+        Outcome::Skip => Ok(()),
+        Outcome::Ws => ws_app_done(py, core, tid),
+        Outcome::Incomplete => app_failure(
             py,
             core,
             tid,
             epoch,
             PyRuntimeError::new_err("ASGI application returned without completing the response"),
-        )
+        ),
+        Outcome::Finished { waiters, ws_code, log, dirty } => {
+            finish_request_post(py, core, waiters, ws_code, log, dirty)
+        }
     }
 }
 
@@ -4212,79 +5054,104 @@ pub(crate) fn emit_access_record(py: Python<'_>, core: &CoreLoop, logged: Option
     }
 }
 
-pub(crate) fn finish_request(py: Python<'_>, core: &CoreLoop, tid: u64) -> PyResult<()> {
-    let (waiters, ws_code, log) = core.with_net(|net, reactor| {
-        let now_ns = reactor.time_cached();
-        let backend = reactor.backend_mut();
-        let log = take_access_record(py, net, tid, now_ns);
-        let (waiters, ws_code, driver, close, parked_error) = {
-            let Some(conn) = net.http_conn_mut(tid) else { return (VecDeque::new(), None, None) };
-            conn.active = false;
-            conn.req_body = None;
-            conn.activity = conn.activity.wrapping_add(1);
-            // A parse error parked by conn_parse_failed goes out only
-            // once everything ahead of it in the pipeline is answered.
-            let parked_error = if conn.pending.is_empty() { conn.deferred_error.take() } else { None };
-            // A peer that half-closed after pipelining is still owed an
-            // answer to every request it finished sending: the EOF says
-            // it will send no more, not that it stopped reading. The
-            // connection closes after the last of them. (Closing as soon
-            // as the EOF had been seen answered whichever happened to be
-            // dispatched before it was read -- 33 of 40, at the pump's
-            // quantum.) A reset, rather than a FIN, still ends it at once:
-            // the write path sees it.
-            let close = !conn.keep_alive || (conn.disconnected && conn.pending.is_empty());
-            if close {
-                // Requests pipelined behind it are never dispatched. The
-                // pump ran them anyway -- the application and its side
-                // effects included -- for responses the closing
-                // connection then discarded (RFC 7230 6.6: no further
-                // requests are processed after a "close").
-                conn.pending.clear();
-                conn.pending_bytes = 0;
-            }
-            (
-                conn.take_recv_waiters(),
-                // A WebSocket's waiters are owed websocket.disconnect, with
-                // the code a receive() after the teardown reports.
-                conn.ws.as_ref().map(|w| w.close_code.unwrap_or(1006)),
-                conn.driver.take(),
-                close,
-                parked_error,
-            )
+fn finish_request_in_cell(
+    py: Python<'_>,
+    net: &mut NetState,
+    reactor: &mut cadeloop_core::reactor::Reactor<crate::handles::HandleRef>,
+    tid: u64,
+) -> (VecDeque<Py<PyAny>>, Option<u16>, Option<Logged>, bool) {
+    let now_ns = reactor.time_cached();
+    let backend = reactor.backend_mut();
+    let log = take_access_record(py, net, tid, now_ns);
+    let (waiters, ws_code, driver, close, parked_error) = {
+        let Some(conn) = net.http_conn_mut(tid) else {
+            return (VecDeque::new(), None, None, net.has_graveyards() || net.has_special_graveyards());
         };
-        if let Some(d) = driver {
-            net.graveyard_py.push(d.into_any());
-        }
+        conn.active = false;
+        conn.req_body = None;
+        conn.activity = conn.activity.wrapping_add(1);
+        // A parse error parked by conn_parse_failed goes out only
+        // once everything ahead of it in the pipeline is answered.
+        let parked_error = if conn.pending.is_empty() { conn.deferred_error.take() } else { None };
+        // A peer that half-closed after pipelining is still owed an
+        // answer to every request it finished sending: the EOF says
+        // it will send no more, not that it stopped reading. The
+        // connection closes after the last of them. (Closing as soon
+        // as the EOF had been seen answered whichever happened to be
+        // dispatched before it was read -- 33 of 40, at the pump's
+        // quantum.) A reset, rather than a FIN, still ends it at once:
+        // the write path sees it.
+        let close = !conn.keep_alive || (conn.disconnected && conn.pending.is_empty());
         if close {
-            // The response that just finished was close-marked: the
-            // connection ends here, and a parked 400 (if any) has
-            // nowhere valid to go after a close-delimited exchange.
-            net::http_close_after_write(py, net, backend, tid);
-        } else if let Some(resp) = parked_error {
-            net::http_enqueue(py, net, backend, tid, resp);
-            net::http_close_after_write(py, net, backend, tid);
-        } else {
-            // Every response ahead of a deferred 100 Continue is complete
-            // once nothing else is queued: it goes out now, behind them.
-            let owed = net.http_conn_mut(tid).is_some_and(|c| {
+            // Requests pipelined behind it are never dispatched. The
+            // pump ran them anyway -- the application and its side
+            // effects included -- for responses the closing
+            // connection then discarded (RFC 7230 6.6: no further
+            // requests are processed after a "close").
+            conn.pending.clear();
+            conn.pending_bytes = 0;
+        }
+        (
+            conn.take_recv_waiters(),
+            // A WebSocket's waiters are owed websocket.disconnect, with
+            // the code a receive() after the teardown reports.
+            conn.ws.as_ref().map(|w| w.close_code.unwrap_or(1006)),
+            conn.driver.take(),
+            close,
+            parked_error,
+        )
+    };
+    if let Some(d) = driver {
+        net.graveyard_py.push(d.into_any());
+    }
+    if close {
+        // The response that just finished was close-marked: the
+        // connection ends here, and a parked 400 (if any) has
+        // nowhere valid to go after a close-delimited exchange.
+        net::http_close_after_write(py, net, backend, tid);
+    } else if let Some(resp) = parked_error {
+        net::http_enqueue(py, net, backend, tid, resp);
+        net::http_close_after_write(py, net, backend, tid);
+    } else {
+        // Every response ahead of a deferred 100 Continue is complete
+        // once nothing else is queued: it goes out now, behind them.
+        let (owed, pipeline_paused) = net
+            .http_conn_mut(tid)
+            .map(|c| {
                 let now = c.continue_deferred && c.pending.is_empty() && c.parser.expecting_body();
                 if c.pending.is_empty() {
                     c.continue_deferred = false;
                 }
-                now
-            });
-            if owed {
-                net::http_enqueue(py, net, backend, tid, CONTINUE_RESPONSE.to_vec());
-            }
-            // R-085: a request just left the pipeline queue, so the budget
-            // that suppressed reading may have freed up.
+                (now, c.pipeline_paused)
+            })
+            .unwrap_or((false, false));
+        if owed {
+            net::http_enqueue(py, net, backend, tid, CONTINUE_RESPONSE.to_vec());
+        }
+        // R-085: a request just left the pipeline queue, so the budget
+        // that suppressed reading may have freed up.
+        if pipeline_paused {
             net::http_resume_reading(py, net, backend, tid);
         }
-        (waiters, ws_code, log)
-    })?;
-    emit_access_record(py, core, log);
-    core.drain_graveyards(py)?;
+    }
+    let dirty = net.has_graveyards() || net.has_special_graveyards();
+    (waiters, ws_code, log, dirty)
+}
+
+fn finish_request_post(
+    py: Python<'_>,
+    core: &CoreLoop,
+    waiters: VecDeque<Py<PyAny>>,
+    ws_code: Option<u16>,
+    log: Option<Logged>,
+    dirty: bool,
+) -> PyResult<()> {
+    if log.is_some() {
+        emit_access_record(py, core, log);
+    }
+    if dirty {
+        core.drain_graveyards(py)?;
+    }
     for fut in waiters {
         let fut = fut.bind(py);
         let done: bool = fut.call_method0(intern!(py, "done")).and_then(|v| v.extract()).unwrap_or(true);
@@ -4297,6 +5164,12 @@ pub(crate) fn finish_request(py: Python<'_>, core: &CoreLoop, tid: u64) -> PyRes
         }
     }
     Ok(())
+}
+
+pub(crate) fn finish_request(py: Python<'_>, core: &CoreLoop, tid: u64) -> PyResult<()> {
+    let (waiters, ws_code, log, dirty) =
+        core.with_net(|net, reactor| finish_request_in_cell(py, net, reactor, tid))?;
+    finish_request_post(py, core, waiters, ws_code, log, dirty)
 }
 
 /// Drop the stored driver reference (failure paths where finish_request
@@ -4779,9 +5652,12 @@ impl AppTask {
         let pyloop = pyloop.ok_or_else(cleared_task)?;
         // Register as asyncio.current_task() for the duration of the step
         // (anyio/Starlette task groups weakref the current task).
-        task_hook(py, &ENTER_TASK, "_enter_task")?.call1(py, (&pyloop, slf))?;
+        let enter_fn = task_hook(py, &ENTER_TASK, "_enter_task")?;
+        net::call_two_args(py, enter_fn.as_ptr(), pyloop.as_ptr(), slf.as_ptr())?;
         let out = Self::step_inner(slf, py, throw);
-        if let Err(e) = task_hook(py, &LEAVE_TASK, "_leave_task").and_then(|f| f.call1(py, (&pyloop, slf))) {
+        if let Err(e) = task_hook(py, &LEAVE_TASK, "_leave_task")
+            .and_then(|f| net::call_two_args(py, f.as_ptr(), pyloop.as_ptr(), slf.as_ptr()))
+        {
             e.write_unraisable(py, None);
         }
         let finished = match &out {
@@ -4802,6 +5678,64 @@ impl AppTask {
             drop(context);
         }
         out
+    }
+
+    /// Initial eager step when the caller (`pump_requests_with_scratch`) has
+    /// already entered `ctx_ptr` (which is also owned by `self.context`) around
+    /// `app(scope, recv, send)`. Always exits `ctx_ptr` before returning or
+    /// firing done callbacks; on terminal completion returns the taken
+    /// `context` so the caller can hand it back to `ctxsnap::Scratch`.
+    pub(crate) fn step_in_entered_context(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        ctx_ptr: *mut ffi::PyObject,
+    ) -> PyResult<(StepOutcome, Option<Py<PyAny>>)> {
+        let pyloop = match slf.borrow().pyloop.as_ref().map(|l| l.clone_ref(py)) {
+            Some(l) => l,
+            None => {
+                let _ = unsafe { ffi::PyContext_Exit(ctx_ptr) };
+                return Err(cleared_task());
+            }
+        };
+        let enter_res = task_hook(py, &ENTER_TASK, "_enter_task")
+            .and_then(|f| net::call_two_args(py, f.as_ptr(), pyloop.as_ptr(), slf.as_ptr()));
+        if let Err(e) = enter_res {
+            let _ = unsafe { ffi::PyContext_Exit(ctx_ptr) };
+            return Err(e);
+        }
+        let mut out = AppTask::step_body(slf, py, None);
+        if unsafe { ffi::PyContext_Exit(ctx_ptr) } != 0 {
+            // Context-stack corruption is a Rust-side invariant break —
+            // surface it loudly rather than let it silently mis-scope a
+            // later, unrelated step's contextvars.
+            out = Err(PyErr::fetch(py));
+        }
+        if let Err(e) = task_hook(py, &LEAVE_TASK, "_leave_task")
+            .and_then(|f| net::call_two_args(py, f.as_ptr(), pyloop.as_ptr(), slf.as_ptr()))
+        {
+            e.write_unraisable(py, None);
+        }
+        let finished = match &out {
+            Ok(o) => matches!(o, StepOutcome::Finished | StepOutcome::Failed),
+            Err(_) => slf.borrow().finished,
+        };
+        if finished {
+            let context = {
+                let mut this = slf.borrow_mut();
+                this.finished = true;
+                this.context.take()
+            };
+            AppTask::fire_done_callbacks(slf, py)?;
+            match out {
+                Ok(o) => Ok((o, context)),
+                Err(e) => {
+                    drop(context);
+                    Err(e)
+                }
+            }
+        } else {
+            out.map(|o| (o, None))
+        }
     }
 
     /// Enters the Context captured at spawn() around the whole step
@@ -5109,5 +6043,9 @@ impl HttpTaskDone {
             }
         }
         pump_requests(py, core_bound, self.tid)
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.core)
     }
 }

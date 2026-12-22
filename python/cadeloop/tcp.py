@@ -1771,7 +1771,10 @@ class _DatagramTransport(asyncio.DatagramTransport, asyncio.Transport):
 
     def __init__(self, loop, sock, protocol, remote_addr):
         self._loop = loop
+        self._core_sendto = loop._core.udp_sendto
         self._sock_obj = sock
+        self._family = sock.family
+        self._inet = self._family in (socket.AF_INET, socket.AF_INET6)
         self._protocol = protocol
         self._remote_addr = remote_addr
         self._did = None
@@ -1835,37 +1838,42 @@ class _DatagramTransport(asyncio.DatagramTransport, asyncio.Transport):
     # ---- asyncio.DatagramTransport surface ----------------------------
 
     def sendto(self, data, addr=None):
-        if not isinstance(data, (bytes, bytearray, memoryview)):
+        if type(data) is not bytes and not isinstance(data, (bytes, bytearray, memoryview)):
             raise TypeError(f"data argument must be a bytes-like object, not {type(data).__name__!r}")
         if not data and not _PY313:
             return  # before 3.13 asyncio sends no empty datagram
         if self._closing:
             return
-        if self._remote_addr is not None:
-            if addr not in (None, self._remote_addr):
-                raise ValueError(f"Invalid address: must be None or {self._remote_addr}")
+        remote_addr = self._remote_addr
+        if remote_addr is not None:
+            if addr is not None and addr != remote_addr:
+                raise ValueError(f"Invalid address: must be None or {remote_addr}")
             if addr is None and self._extra.get("peername") is None:
                 # remote_addr without connect() (allow_broadcast): the
                 # default destination still has to reach the wire as an
                 # explicit sendto address -- a plain send() on an
                 # unconnected socket is EDESTADDRREQ.
-                addr = self._remote_addr
-        family = self._sock_obj.family
-        if (
-            isinstance(addr, tuple)
-            and len(addr) >= 2
-            and family in (socket.AF_INET, socket.AF_INET6)
-            and _ipaddr_info(addr[0], addr[1], family, socket.SOCK_DGRAM, 0) is None
-        ):
-            # A host name, which the socket module's sendto() resolves
-            # (synchronously) for asyncio; the native send takes a sockaddr.
-            try:
-                addr = socket.getaddrinfo(addr[0], addr[1], family, socket.SOCK_DGRAM)[0][4]
-            except OSError as exc:
-                # Where asyncio's sendto() delivers that lookup's failure.
-                self._protocol.error_received(exc)
-                return
-        self._loop._core.udp_sendto(self._did, bytes(data), addr)
+                addr = remote_addr
+        try:
+            self._core_sendto(self._did, data, addr)
+            return
+        except (ValueError, TypeError):
+            if not (
+                self._inet
+                and isinstance(addr, tuple)
+                and len(addr) >= 2
+                and _ipaddr_info(addr[0], addr[1], self._family, socket.SOCK_DGRAM, 0) is None
+            ):
+                raise
+        # A host name (or family mismatch), which the socket module's sendto()
+        # resolves (synchronously) for asyncio; the native send takes a sockaddr.
+        try:
+            addr = socket.getaddrinfo(addr[0], addr[1], self._family, socket.SOCK_DGRAM)[0][4]
+        except OSError as exc:
+            # Where asyncio's sendto() delivers that lookup's failure.
+            self._protocol.error_received(exc)
+            return
+        self._core_sendto(self._did, data, addr)
 
     def close(self):
         if self._closing:

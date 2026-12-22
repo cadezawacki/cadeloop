@@ -65,7 +65,7 @@ use pyo3::exceptions::{
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyMemoryView, PySlice, PyTuple};
+use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyMemoryView, PySlice};
 use pyo3::{PyTraverseError, PyVisit};
 
 use crate::coreloop::CoreLoop;
@@ -194,9 +194,12 @@ impl App {
 struct Slots {
     app: Option<App>,
     app_transport: Option<Py<SslTransport>>,
-    /// The transport underneath, and its `write`.
+    /// The transport underneath, its `write`, and a direct handle when it is
+    /// cadeloop's native `Transport` (lets `process_outgoing` write straight
+    /// in Rust without Python bound-method dispatch or a 1-tuple allocation).
     transport: Option<Py<PyAny>>,
     transport_write: Option<Py<PyAny>>,
+    native_transport: Option<Py<crate::net::Transport>>,
     waiter: Option<Py<PyAny>>,
     backlog: VecDeque<Py<PyAny>>,
     handshake_handle: Option<Py<PyAny>>,
@@ -258,6 +261,12 @@ pub struct SslProtocol {
     app_writing_paused: AtomicBool,
     app_transport_created: AtomicBool,
     write_buffer_size: AtomicUsize,
+    /// Exact mirror of `slots.backlog.len()` so `write` and `do_read` can
+    /// check for an empty backlog without locking `slots`.
+    backlog_len: AtomicUsize,
+    /// Monotonic counter incremented on every `incoming.write(...)` so
+    /// `do_read` knows whether `incoming` is still empty after `data_received`.
+    incoming_gen: AtomicU64,
     outgoing_high: Limit,
     outgoing_low: Limit,
     incoming_high: Limit,
@@ -297,7 +306,17 @@ fn flowcontrol_defaults<'py>(
 }
 
 /// `len(obj)`, as sslproto counts what it buffers.
+#[inline]
 fn py_len(obj: &Bound<'_, PyAny>) -> PyResult<usize> {
+    let ptr = obj.as_ptr();
+    unsafe {
+        if pyo3::ffi::PyBytes_CheckExact(ptr) != 0 {
+            return Ok(pyo3::ffi::Py_SIZE(ptr) as usize);
+        }
+        if pyo3::ffi::PyByteArray_CheckExact(ptr) != 0 {
+            return Ok(pyo3::ffi::PyByteArray_GET_SIZE(ptr) as usize);
+        }
+    }
     obj.len()
 }
 
@@ -576,6 +595,73 @@ fn abort(slf: Proto<'_, '_>, exc: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
     Ok(())
 }
 
+/// Fast-path single-chunk write for `SslTransport.write(data)`: when `WRAPPED`
+/// and the backlog is empty, calls `ssl_write(data)` directly without building
+/// a 1-tuple, creating an iterator, or locking `slots` three times.
+fn write_one_appdata(slf: Proto<'_, '_>, data: &Bound<'_, PyAny>, len: usize) -> PyResult<()> {
+    let py = slf.py();
+    let this = slf.get();
+    let state = this.state();
+    if matches!(state, FLUSHING | SHUTDOWN | UNWRAPPED) {
+        if this.conn_lost.load(Relaxed) >= LOG_THRESHOLD_FOR_CONNLOST_WRITES {
+            std(py)?.logger.bind(py).call_method1(intern!(py, "warning"), ("SSL connection is closed",))?;
+        }
+        this.conn_lost.fetch_add(1, Relaxed);
+        return Ok(());
+    }
+    if state == WRAPPED && this.backlog_len.load(Relaxed) == 0 {
+        let step = (|| -> PyResult<()> {
+            match crate::net::call_one_arg(py, this.ssl_write.as_ptr(), data.as_ptr()) {
+                Ok(count) => {
+                    let count: usize = count.extract(py)?;
+                    if count < len {
+                        let rest = data.get_item(PySlice::new(py, count as isize, isize::MAX, 1))?;
+                        let rem = len - count;
+                        {
+                            let mut slots = this.lock();
+                            slots.backlog.push_back(rest.unbind());
+                            this.backlog_len.store(slots.backlog.len(), Relaxed);
+                        }
+                        this.write_buffer_size.fetch_add(rem, Relaxed);
+                    }
+                }
+                Err(e) if is_again(py, &e)? => {
+                    {
+                        let mut slots = this.lock();
+                        slots.backlog.push_back(data.clone().unbind());
+                        this.backlog_len.store(slots.backlog.len(), Relaxed);
+                    }
+                    this.write_buffer_size.fetch_add(len, Relaxed);
+                }
+                Err(e) => return Err(e),
+            }
+            process_outgoing(slf)
+        })();
+        if let Err(e) = step {
+            if !is_exception(py, &e) {
+                return Err(e);
+            }
+            return fatal_error(slf, e, "Fatal error on SSL protocol");
+        }
+        return Ok(());
+    }
+    {
+        let mut slots = this.lock();
+        slots.backlog.push_back(data.clone().unbind());
+        this.backlog_len.store(slots.backlog.len(), Relaxed);
+    }
+    this.write_buffer_size.fetch_add(len, Relaxed);
+    if state == WRAPPED {
+        if let Err(e) = do_write(slf) {
+            if !is_exception(py, &e) {
+                return Err(e);
+            }
+            return fatal_error(slf, e, "Fatal error on SSL protocol");
+        }
+    }
+    Ok(())
+}
+
 fn write_appdata(slf: Proto<'_, '_>, list_of_data: &Bound<'_, PyAny>) -> PyResult<()> {
     let py = slf.py();
     let this = slf.get();
@@ -589,7 +675,11 @@ fn write_appdata(slf: Proto<'_, '_>, list_of_data: &Bound<'_, PyAny>) -> PyResul
     for data in list_of_data.try_iter()? {
         let data = data?;
         let len = py_len(&data)?;
-        this.lock().backlog.push_back(data.unbind());
+        {
+            let mut slots = this.lock();
+            slots.backlog.push_back(data.unbind());
+            this.backlog_len.store(slots.backlog.len(), Relaxed);
+        }
         this.write_buffer_size.fetch_add(len, Relaxed);
     }
     if this.state() == WRAPPED {
@@ -606,13 +696,13 @@ fn write_appdata(slf: Proto<'_, '_>, list_of_data: &Bound<'_, PyAny>) -> PyResul
 fn do_write(slf: Proto<'_, '_>) -> PyResult<()> {
     let py = slf.py();
     let this = slf.get();
-    let write = this.ssl_write.bind(py);
+    let write_ptr = this.ssl_write.as_ptr();
     loop {
         let Some(data) = this.lock().backlog.front().map(|d| d.clone_ref(py)) else { break };
         let data = data.bind(py);
-        match write.call1((data,)) {
+        match crate::net::call_one_arg(py, write_ptr, data.as_ptr()) {
             Ok(count) => {
-                let count: usize = count.extract()?;
+                let count: usize = count.extract(py)?;
                 let len = py_len(data)?;
                 if count < len {
                     let rest = data.get_item(PySlice::new(py, count as isize, isize::MAX, 1))?;
@@ -622,7 +712,12 @@ fn do_write(slf: Proto<'_, '_>) -> PyResult<()> {
                     this.write_buffer_size
                         .fetch_sub(count.min(this.write_buffer_size.load(Relaxed)), Relaxed);
                 } else {
-                    let old = this.lock().backlog.pop_front();
+                    let old = {
+                        let mut slots = this.lock();
+                        let old = slots.backlog.pop_front();
+                        this.backlog_len.store(slots.backlog.len(), Relaxed);
+                        old
+                    };
                     drop(old);
                     this.write_buffer_size.fetch_sub(len.min(this.write_buffer_size.load(Relaxed)), Relaxed);
                 }
@@ -639,11 +734,28 @@ fn process_outgoing(slf: Proto<'_, '_>) -> PyResult<()> {
     let this = slf.get();
     let mut drained = false;
     if !this.ssl_writing_paused.load(Relaxed) {
-        let data = this.outgoing_read.bind(py).call0()?;
+        let data = unsafe {
+            let p = pyo3::ffi::compat::PyObject_CallNoArgs(this.outgoing_read.as_ptr());
+            if p.is_null() {
+                return Err(PyErr::fetch(py));
+            }
+            Bound::from_owned_ptr(py, p)
+        };
         if py_len(&data)? > 0 {
-            let write = this.lock().transport_write.as_ref().map(|w| w.clone_ref(py));
-            let write = write.ok_or_else(|| none_has_no("write"))?;
-            write.bind(py).call1((data,))?;
+            let (native, write) = {
+                let slots = this.lock();
+                if let Some(t) = slots.native_transport.as_ref() {
+                    (Some(t.clone_ref(py)), None)
+                } else {
+                    (None, slots.transport_write.as_ref().map(|w| w.clone_ref(py)))
+                }
+            };
+            if let Some(native) = native {
+                native.get().write_bound(py, data)?;
+            } else {
+                let write = write.ok_or_else(|| none_has_no("write"))?;
+                crate::net::call_one_arg(py, write.as_ptr(), data.as_ptr())?;
+            }
         }
         drained = true;
     }
@@ -657,20 +769,22 @@ fn do_read(slf: Proto<'_, '_>) -> PyResult<()> {
         return Ok(());
     }
     let run = || -> PyResult<()> {
+        let mut empty_gen: Option<u64> = None;
         if !this.app_reading_paused.load(Relaxed) {
             let buffered = this.lock().app.as_ref().is_some_and(|a| a.buffered.is_some());
             if buffered {
                 do_read_buffered(slf)?;
             } else {
-                do_read_copied(slf)?;
+                empty_gen = do_read_copied(slf)?;
             }
-            if this.lock().backlog.is_empty() {
+            if this.backlog_len.load(Relaxed) == 0 {
                 process_outgoing(slf)?;
             } else {
                 do_write(slf)?;
             }
         }
-        control_ssl_reading(slf)
+        let known_empty = empty_gen.is_some_and(|g| g == this.incoming_gen.load(Relaxed));
+        control_ssl_reading(slf, known_empty)
     };
     match run() {
         Err(e) if is_exception(py, &e) => fatal_error(slf, e, "Fatal error on SSL protocol"),
@@ -686,7 +800,14 @@ fn more_to_read(slf: Proto<'_, '_>) -> PyResult<bool> {
     if this.incoming.bind(py).getattr(intern!(py, "pending"))?.extract::<usize>()? > 0 {
         return Ok(true);
     }
-    Ok(this.ssl_pending.bind(py).call0()?.extract::<usize>()? > 0)
+    let pending = unsafe {
+        let p = pyo3::ffi::compat::PyObject_CallNoArgs(this.ssl_pending.as_ptr());
+        if p.is_null() {
+            return Err(PyErr::fetch(py));
+        }
+        Bound::from_owned_ptr(py, p)
+    };
+    Ok(pending.extract::<usize>()? > 0)
 }
 
 fn do_read_buffered(slf: Proto<'_, '_>) -> PyResult<()> {
@@ -764,16 +885,23 @@ fn do_read_buffered(slf: Proto<'_, '_>) -> PyResult<()> {
     Ok(())
 }
 
-fn do_read_copied(slf: Proto<'_, '_>) -> PyResult<()> {
+/// Returns `Some(incoming_gen)` when the loop ended after observing
+/// `incoming.pending == 0`, allowing `control_ssl_reading` to skip a second
+/// `incoming.pending` attribute lookup when nothing wrote to `incoming` in
+/// between.
+fn do_read_copied(slf: Proto<'_, '_>) -> PyResult<Option<u64>> {
     let py = slf.py();
     let this = slf.get();
-    let read = this.ssl_read.bind(py);
+    let read_ptr = this.ssl_read.as_ptr();
+    let read_max = READ_MAX.into_pyobject(py)?;
     let mut first: Option<Bound<'_, PyAny>> = None;
     let mut rest: Option<Bound<'_, PyList>> = None;
     let mut eof = false;
+    let mut empty_gen: Option<u64> = None;
     loop {
-        match read.call1((READ_MAX,)) {
+        match crate::net::call_one_arg(py, read_ptr, read_max.as_ptr()) {
             Ok(chunk) => {
+                let chunk = chunk.into_bound(py);
                 if py_len(&chunk)? == 0 {
                     eof = true;
                     break;
@@ -783,7 +911,9 @@ fn do_read_copied(slf: Proto<'_, '_>) -> PyResult<()> {
                     (Some(f), None) => rest = Some(PyList::new(py, [f.clone(), chunk])?),
                     (Some(_), Some(list)) => list.append(chunk)?,
                 }
+                let gen_before = this.incoming_gen.load(Relaxed);
                 if !more_to_read(slf)? {
+                    empty_gen = Some(gen_before);
                     break;
                 }
             }
@@ -804,17 +934,20 @@ fn do_read_copied(slf: Proto<'_, '_>) -> PyResult<()> {
             }
         };
         match rest {
-            None => data_received.bind(py).call1((first,))?,
-            Some(list) => data_received
-                .bind(py)
-                .call1((PyBytes::new(py, b"").call_method1(intern!(py, "join"), (list,))?,))?,
+            None => {
+                crate::net::call_one_arg(py, data_received.as_ptr(), first.as_ptr())?;
+            }
+            Some(list) => {
+                let joined = PyBytes::new(py, b"").call_method1(intern!(py, "join"), (list,))?;
+                crate::net::call_one_arg(py, data_received.as_ptr(), joined.as_ptr())?;
+            }
         };
     }
     if eof {
         call_eof_received(slf)?;
         start_shutdown(slf)?;
     }
-    Ok(())
+    Ok(empty_gen)
 }
 
 fn call_eof_received(slf: Proto<'_, '_>) -> PyResult<()> {
@@ -899,11 +1032,14 @@ fn get_read_buffer_size(slf: Proto<'_, '_>) -> PyResult<usize> {
     slf.get().incoming.bind(py).getattr(intern!(py, "pending"))?.extract()
 }
 
-fn control_ssl_reading(slf: Proto<'_, '_>) -> PyResult<()> {
+fn control_ssl_reading(slf: Proto<'_, '_>, known_empty: bool) -> PyResult<()> {
     let py = slf.py();
     let this = slf.get();
-    let size = get_read_buffer_size(slf)? as f64;
     let paused = this.ssl_reading_paused.load(Relaxed);
+    if known_empty && !paused && this.incoming_high.get() > 0.0 {
+        return Ok(());
+    }
+    let size = if known_empty { 0.0 } else { get_read_buffer_size(slf)? as f64 };
     let method = if size >= this.incoming_high.get() && !paused {
         this.ssl_reading_paused.store(true, Relaxed);
         intern!(py, "pause_reading")
@@ -1083,6 +1219,8 @@ impl SslProtocol {
             app_writing_paused: AtomicBool::new(false),
             app_transport_created: AtomicBool::new(false),
             write_buffer_size: AtomicUsize::new(0),
+            backlog_len: AtomicUsize::new(0),
+            incoming_gen: AtomicU64::new(0),
             outgoing_high: Limit::new(),
             outgoing_low: Limit::new(),
             incoming_high: Limit::new(),
@@ -1111,9 +1249,14 @@ impl SslProtocol {
     fn connection_made(slf: &Bound<'_, Self>, transport: Bound<'_, PyAny>) -> PyResult<()> {
         let py = slf.py();
         let write = transport.getattr(intern!(py, "write"))?.unbind();
+        let native = transport.cast::<crate::net::Transport>().ok().map(|t| t.clone().unbind());
         let old = {
             let mut slots = slf.get().lock();
-            (slots.transport.replace(transport.unbind()), slots.transport_write.replace(write))
+            (
+                slots.transport.replace(transport.unbind()),
+                slots.transport_write.replace(write),
+                std::mem::replace(&mut slots.native_transport, native),
+            )
         };
         drop(old);
         start_handshake(slf)
@@ -1124,7 +1267,12 @@ impl SslProtocol {
         let py = slf.py();
         let this = slf.get();
         let exc = exc.filter(|e| !e.is_none());
-        let backlog = std::mem::take(&mut this.lock().backlog);
+        let backlog = {
+            let mut slots = this.lock();
+            this.backlog_len.store(0, Relaxed);
+            this.write_buffer_size.store(0, Relaxed);
+            std::mem::take(&mut slots.backlog)
+        };
         drop(backlog);
         this.outgoing_read.bind(py).call0()?;
         this.conn_lost.fetch_add(1, Relaxed);
@@ -1146,6 +1294,7 @@ impl SslProtocol {
             (
                 slots.transport.take(),
                 slots.transport_write.take(),
+                slots.native_transport.take(),
                 slots.app_transport.take(),
                 slots.app.take(),
             )
@@ -1164,7 +1313,8 @@ impl SslProtocol {
     fn data_received(slf: &Bound<'_, Self>, data: &Bound<'_, PyAny>) -> PyResult<()> {
         let py = slf.py();
         let this = slf.get();
-        this.incoming_write.bind(py).call1((data,))?;
+        crate::net::call_one_arg(py, this.incoming_write.as_ptr(), data.as_ptr())?;
+        this.incoming_gen.fetch_add(1, Relaxed);
         match this.state() {
             DO_HANDSHAKE => do_handshake(slf),
             WRAPPED => do_read(slf),
@@ -1344,6 +1494,7 @@ impl SslProtocol {
 
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         visit.call(&self.loop_)?;
+        visit.call(&self.extra)?;
         if let Some(core) = &self.core {
             visit.call(core)?;
         }
@@ -1362,6 +1513,9 @@ impl SslProtocol {
         if let Some(t) = &slots.app_transport {
             visit.call(t)?;
         }
+        if let Some(nt) = &slots.native_transport {
+            visit.call(nt)?;
+        }
         for obj in [
             &slots.transport,
             &slots.transport_write,
@@ -1374,10 +1528,15 @@ impl SslProtocol {
         {
             visit.call(obj)?;
         }
+        for chunk in &slots.backlog {
+            visit.call(chunk)?;
+        }
         Ok(())
     }
 
     fn __clear__(&self) {
+        self.backlog_len.store(0, Relaxed);
+        self.write_buffer_size.store(0, Relaxed);
         let slots = std::mem::take(&mut *self.lock());
         drop(slots);
     }
@@ -1570,7 +1729,7 @@ impl SslTransport {
     ) -> PyResult<()> {
         let proto = self.protocol(py, "_set_read_buffer_limits")?;
         set_read_buffer_limits(&proto, high, low)?;
-        control_ssl_reading(&proto)
+        control_ssl_reading(&proto, false)
     }
 
     fn get_read_buffer_limits(&self, py: Python<'_>) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
@@ -1607,20 +1766,29 @@ impl SslTransport {
     /// Encrypt and send. Buffers, and arranges for the sending, without
     /// blocking.
     fn write(&self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<()> {
-        if !(data.is_instance_of::<PyBytes>()
-            || data.is_instance_of::<PyByteArray>()
-            || data.is_instance_of::<PyMemoryView>())
-        {
-            return Err(PyTypeError::new_err(format!(
-                "data: expecting a bytes-like instance, got {}",
-                data.get_type().name()?
-            )));
-        }
-        if py_len(data)? == 0 {
+        let ptr = data.as_ptr();
+        let len = unsafe {
+            if pyo3::ffi::PyBytes_CheckExact(ptr) != 0 {
+                pyo3::ffi::Py_SIZE(ptr) as usize
+            } else if pyo3::ffi::PyByteArray_CheckExact(ptr) != 0 {
+                pyo3::ffi::PyByteArray_GET_SIZE(ptr) as usize
+            } else if data.is_instance_of::<PyBytes>()
+                || data.is_instance_of::<PyByteArray>()
+                || data.is_instance_of::<PyMemoryView>()
+            {
+                py_len(data)?
+            } else {
+                return Err(PyTypeError::new_err(format!(
+                    "data: expecting a bytes-like instance, got {}",
+                    data.get_type().name()?
+                )));
+            }
+        };
+        if len == 0 {
             return Ok(());
         }
         let proto = self.protocol(py, "_write_appdata")?;
-        write_appdata(&proto, PyTuple::new(py, [data])?.as_any())
+        write_one_appdata(&proto, data, len)
     }
 
     fn writelines(&self, py: Python<'_>, list_of_data: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -1634,7 +1802,11 @@ impl SslTransport {
     fn test_append_write_backlog(&self, py: Python<'_>, data: Bound<'_, PyAny>) -> PyResult<()> {
         let proto = self.protocol(py, "_write_backlog")?;
         let len = py_len(&data)?;
-        proto.get().lock().backlog.push_back(data.unbind());
+        {
+            let mut slots = proto.get().lock();
+            slots.backlog.push_back(data.unbind());
+            proto.get().backlog_len.store(slots.backlog.len(), Relaxed);
+        }
         proto.get().write_buffer_size.fetch_add(len, Relaxed);
         Ok(())
     }

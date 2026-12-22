@@ -501,11 +501,20 @@ impl<T: TimerPayload> Reactor<T> {
         self.finish_poll_after(true)
     }
 
-    /// Copy this tick's completions out (transport translation happens in
-    /// the binding layer, which also owns the op->target mapping).
+    /// Hand this tick's completions out (transport translation happens in
+    /// the binding layer, which also owns the op->target mapping). Swaps
+    /// buffers when `out` is empty to avoid copying.
+    #[inline]
     pub fn drain_completions(&mut self, out: &mut Vec<Completion>) {
-        out.extend_from_slice(&self.completions);
-        self.completions.clear();
+        if self.completions.is_empty() {
+            return;
+        }
+        if out.is_empty() {
+            std::mem::swap(&mut self.completions, out);
+        } else {
+            out.extend_from_slice(&self.completions);
+            self.completions.clear();
+        }
     }
 
     /// Lend the spare dispatch buffer to a run (see `take_batch`).
